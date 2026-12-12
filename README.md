@@ -7,6 +7,44 @@
 [![Code Smells](https://sonarcloud.io/api/project_badges/measure?project=k3it_qsorder&metric=code_smells)](https://sonarcloud.io/summary/new_code?id=k3it_qsorder)
                 
 
+# qsorder 3 (Rust)
+
+A single small executable for Windows, Linux and macOS. It needs no lame.exe and no Python, and
+it adds a local web GUI. The 2.x Python version below is kept for reference.
+
+```
+qsorder                 # console mode, system default input, N1MM on UDP 12060
+qsorder -q              # list input devices
+qsorder -i 2 -g         # record from input #2 and open the GUI in the browser
+qsorder -i "USB Audio" -S -C   # input by name, SO2R, plus continuous hourly files
+qsorder --help
+```
+
+How it works: audio goes into a rolling buffer. For each `<contactinfo>` packet the clip
+`[timestamp - pre, timestamp + delay]` is cut using **N1MM's QSO timestamp**, so the audio lines up
+with the log entry. The clip is written as MP3 once the delay has passed. File and folder names
+are the same as 2.x, so playback from the N1MM+ log window keeps working.
+
+| option | default | |
+|---|---|---|
+| `-b, --pre` | 25 | seconds before the QSO (replaces 2.x `-l`, which still works) |
+| `-d, --delay` | 20 | seconds after the QSO |
+| `-i, --device` | system default | input index or part of its name |
+| `-R, --sample-rate` | 11025 | MP3 sample rate (32 kbps CBR) |
+| `-S, --so2r` | off | radio 1 = left channel, radio 2 = right channel |
+| `-s / -r` | all | only this network station / radio number |
+| `-C, --continuous` | off | also record hourly files in `AUDIO_<year>/` |
+| `-k, --hot-key` | O | Ctrl+Alt+key saves the buffer now (Windows, Linux/X11) |
+| `--gui-port`, `-g` | 8073 | web GUI at http://127.0.0.1:8073 (`0` disables it); `-g` opens it |
+
+The GUI shows the input level, lets you switch devices, has a Record now button, and plays back
+recent clips. Each saved clip reports its peak level, and clips that look silent are flagged.
+
+Build from source: `cargo build --release` (Linux also needs `libasound2-dev`). Run the tests with
+`cargo test`; they need no sound card. Tagging `v*` builds release binaries in GitHub Actions.
+
+---
+
 qsorder - audio recordig app for N1MM and TR4W contest QSOs.
 ================================================================
 Download stable windows executable under [Releases](https://github.com/k3it/qsorder/releases)
