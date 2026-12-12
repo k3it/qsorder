@@ -338,7 +338,7 @@ mod tests {
 
     #[test]
     fn file_names_match_2x() {
-        let c = n1mm::parse(include_str!("../test/udp-test-packet.xml"), Utc::now()).unwrap();
+        let c = n1mm::parse(include_str!("../tests/udp-test-packet.xml"), Utc::now()).unwrap();
         assert_eq!(
             clip_path(&c),
             Path::new("OKOMDX_DX_2016").join("UT0UM_de_K3IT_OKOMDX_DX_CW_20160415_024745Z_14MHz.mp3")

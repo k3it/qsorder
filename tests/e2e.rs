@@ -12,7 +12,7 @@ use std::{
 };
 
 const RATE: u32 = 16000;
-const PACKET: &str = include_str!("../test/udp-test-packet.xml");
+const PACKET: &str = include_str!("udp-test-packet.xml");
 
 fn packet(ts: chrono::DateTime<Utc>, call: &str) -> String {
     PACKET.replace("2016-04-15 02:47:45", &ts.format("%Y-%m-%d %H:%M:%S").to_string()).replace("UT0UM", call)

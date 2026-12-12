@@ -89,7 +89,7 @@ impl Dedup {
 mod tests {
     use super::*;
 
-    const PACKET: &str = include_str!("../test/udp-test-packet.xml");
+    const PACKET: &str = include_str!("../tests/udp-test-packet.xml");
 
     fn at(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().to_utc()

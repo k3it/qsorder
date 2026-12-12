@@ -95,7 +95,7 @@ fn main() -> anyhow::Result<()> {
 
     let e = Arc::clone(&engine);
     thread::spawn(move || {
-        let xml = include_str!("../test/udp-test-packet.xml");
+        let xml = include_str!("../tests/udp-test-packet.xml");
         for call in ["UT0UM", "DL1ABC", "W1AW/4", "JA1NUT", "G4XYZ"].into_iter().cycle() {
             thread::sleep(Duration::from_secs(3));
             let now = Utc::now();
