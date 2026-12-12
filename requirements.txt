@@ -1,5 +1,0 @@
-sounddevice
-python-dateutil
-bs4
-chardet
-keyboard
