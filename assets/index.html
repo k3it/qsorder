@@ -3,152 +3,675 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>qsorder</title>
+<title>Qsorder</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='1' y='1' width='30' height='30' fill='%230a246a' stroke='%23fff' stroke-width='1.5'/%3E%3Cpath d='M6 16h2m2-4v8m3-12v16m3-11v6m3-10v14m3-10v6m3-4v2' stroke='%2363e6e6' stroke-width='2'/%3E%3C/svg%3E">
 <style>
+/* OS/2 Warp look. Light is the default, dark follows the system or the toggle. */
 :root {
-  color-scheme: light dark;
-  --bg: #f5f6f8; --card: #fff; --fg: #1c2230; --muted: #687184; --line: #dde1e7;
-  --accent: #2563eb; --ok: #16a34a; --hot: #eab308; --bad: #dc2626;
-  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color-scheme: light;
+  --desktop: #0f7b7b; --pattern: rgba(255,255,255,.05);
+  --face: #cfcfcf; --face-2: #e4e4e4; --face-3: #f6f6f6;
+  --text: #111; --dim: #4a4a4a;
+  --hi: #fff; --lo: #6b6b6b; --lo-2: #262626;
+  --title-a: #0a246a; --title-b: #3a6ea5;
+  --accent: #0a50a8; --focus: #ffb000;
+  --danger: #b3261e; --ok: #1e7b34; --warn: #7a5200; --current: #d3ead9;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, "SF Mono", Menlo, monospace;
 }
-@media (prefers-color-scheme: dark) {
-  :root { --bg: #101317; --card: #191e25; --fg: #e5e8ee; --muted: #8a93a4; --line: #2a313b; --accent: #4f8df7; }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --desktop: #0b2530; --pattern: rgba(255,255,255,.025);
+  --face: #2c3038; --face-2: #353a44; --face-3: #1f2329;
+  --text: #ececec; --dim: #a9b0bb;
+  --hi: #4d5563; --lo: #16191e; --lo-2: #0a0b0d;
+  --title-a: #13306b; --title-b: #2c64b8;
+  --accent: #2f6fc4; --focus: #ffc23d;
+  --danger: #ff8078; --ok: #2c8f4b; --warn: #e6b94a; --current: #1f3a2a;
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--fg); }
-main { max-width: 760px; margin: 0 auto; padding: 16px; display: grid; gap: 12px; }
-header { display: flex; align-items: baseline; justify-content: space-between; }
-h1 { margin: 0; font-size: 22px; letter-spacing: .02em; }
-h2 { display: flex; justify-content: space-between; margin: 0 0 8px; font-size: 12px; font-weight: 600;
-     text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
-.row { display: flex; gap: 8px; }
-select, button { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line);
-                 border-radius: 6px; padding: 5px 10px; }
-select { flex: 1; min-width: 0; }
-button { cursor: pointer; }
-button:hover, select:hover { border-color: var(--accent); }
-button:disabled { opacity: .6; cursor: default; }
-#device { margin-top: 6px; color: var(--muted); overflow-wrap: anywhere; }
-.meter { height: 14px; border-radius: 7px; background: var(--bg); border: 1px solid var(--line); overflow: hidden; }
-#bar { height: 100%; width: 0; background: var(--ok); transition: width .2s linear; }
-#bar.hot { background: var(--hot); }
-#bar.clip { background: var(--bad); }
-.scale { display: flex; justify-content: space-between; margin-top: 2px; font-size: 11px; color: var(--muted); }
-.scale, time, #db { font-variant-numeric: tabular-nums; }
-#db { text-transform: none; }
-dl { display: grid; grid-template-columns: max-content 1fr; gap: 3px 16px; margin: 0; }
-dt { color: var(--muted); }
-dd { margin: 0; overflow-wrap: anywhere; }
-#record { width: 100%; padding: 14px; border: 0; border-radius: 10px; background: var(--bad); color: #fff;
-          font-size: 18px; font-weight: 600; }
-#record small { display: block; font-size: 12px; font-weight: 400; opacity: .85; }
-#record:hover { filter: brightness(1.08); }
-ul { list-style: none; margin: 0; padding: 0; }
-ul:empty::after { content: "Nothing yet."; color: var(--muted); }
-li { padding: 6px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
-li:first-child { border-top: 0; }
-time { margin-right: 8px; color: var(--muted); }
-audio { display: block; width: 100%; height: 32px; margin-top: 4px; }
-.err { color: var(--bad); }
+[hidden] { display: none !important; }
+body {
+  margin: 0; min-height: 100vh; color: var(--text);
+  font: 14px/1.4 system-ui, "Segoe UI", Roboto, sans-serif;
+  background: var(--desktop) radial-gradient(var(--pattern) 1px, transparent 1px) 0 0 / 6px 6px;
+}
+button, input, select { font: inherit; color: inherit; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 1px; }
+.dim { color: var(--dim); }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.grow { flex: 1; min-width: 0; }
+.row { display: flex; align-items: center; gap: 8px; }
+
+.out, .btn { border: 2px solid; border-color: var(--hi) var(--lo-2) var(--lo-2) var(--hi); }
+.out { box-shadow: inset -1px -1px 0 var(--lo), inset 1px 1px 0 var(--face-2); }
+.in { border: 2px solid; border-color: var(--lo) var(--hi) var(--hi) var(--lo); }
+
+.warpcenter {
+  position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 12px; padding: 4px 10px;
+  background: var(--face); border-bottom: 2px solid var(--lo-2);
+  box-shadow: inset 0 1px 0 var(--hi), inset 0 -1px 0 var(--lo);
+}
+.brand { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; font-weight: 800; }
+.brand svg { width: 26px; height: 26px; }
+#conn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#conn.bad { color: var(--danger); font-weight: 700; }
+
+.desktop {
+  display: grid; grid-template-columns: minmax(0, 1fr) 372px; gap: 14px; align-items: start;
+  max-width: 1500px; margin: 0 auto; padding: 14px;
+}
+@media (max-width: 940px) { .desktop { grid-template-columns: minmax(0, 1fr); padding: 8px; } }
+
+.win { background: var(--face); min-width: 0; }
+.title {
+  display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 3px 5px 3px 8px;
+  background: linear-gradient(90deg, var(--title-a), var(--title-b)); color: #fff;
+}
+.title h2 { flex: 1; margin: 0; font-size: 14px; }
+.title button { width: 24px; height: 20px; padding: 0; background: var(--face); color: var(--text); line-height: 1; cursor: pointer; }
+.body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 10px; }
+.win.min .body { display: none; }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 3px 14px;
+  background: var(--face); box-shadow: inset -1px -1px 0 var(--lo); font-weight: 600; white-space: nowrap; cursor: pointer;
+}
+.btn:active:not(:disabled) { border-color: var(--lo-2) var(--hi) var(--hi) var(--lo-2); box-shadow: inset 1px 1px 0 var(--lo); }
+.btn:disabled { color: var(--dim); opacity: .65; cursor: default; }
+.btn.primary { background: var(--accent); color: #fff; opacity: 1; }
+.btn.primary:disabled { background: var(--face); color: var(--dim); opacity: .65; }
+.btn .led { width: 11px; height: 11px; border-radius: 50%; background: #d22; }
+.input {
+  width: 100%; min-height: 30px; padding: 3px 7px; background: var(--face-3); border-radius: 0;
+  border: 2px solid; border-color: var(--lo) var(--hi) var(--hi) var(--lo);
+}
+.input:disabled { background: var(--face); color: var(--dim); }
+input[type=checkbox] { flex: none; width: 17px; height: 17px; margin: 0; accent-color: var(--accent); }
+input[type=range] { accent-color: var(--ok); cursor: pointer; }
+
+/* waterfall */
+.scope { background: #03141a; }
+#wf { display: block; width: 100%; height: 280px; }
+.tools { flex-wrap: wrap; row-gap: 6px; font-size: 13px; }
+.tools label { display: inline-flex; align-items: center; gap: 5px; }
+.tools select { width: auto; min-height: 26px; padding: 0 4px; }
+.tools input { width: 90px; }
+#peak { min-width: 12ch; font-weight: 700; }
+#peak.hot { color: var(--warn); }
+#peak.clip { color: var(--danger); }
+
+/* recordings and player */
+h3 { margin: 0; font-size: 13px; }
+.list { margin: 0; padding: 0; list-style: none; background: var(--face-3); overflow-y: auto; }
+#clips { height: 170px; }
+#clips:empty::after { content: "No recordings yet. Log a QSO, or press Record now."; display: block; padding: 10px; color: var(--dim); }
+.card {
+  display: flex; align-items: center; gap: 9px; width: 100%; padding: 4px 9px; text-align: left;
+  background: none; border: 0; border-bottom: 1px solid var(--face); cursor: pointer;
+}
+.card:hover { background: var(--face-2); }
+.card:focus-visible { outline-offset: -3px; }
+.card.current { background: var(--current); }
+.card b { min-width: 9ch; }
+.disc { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: var(--ok); color: #fff; }
+.disc svg { width: 13px; height: 13px; fill: currentColor; }
+.badge { padding: 0 6px; background: var(--face); font-size: 12px; white-space: nowrap; }
+.badge.warn { background: none; border: 1px solid; color: var(--warn); font-weight: 700; }
+.card time, .card .len { font-size: 12px; color: var(--dim); white-space: nowrap; }
+.badges { display: flex; gap: 5px; overflow: hidden; }
+#player { padding: 5px 9px; background: var(--face-2); }
+#player button { display: grid; place-items: center; padding: 3px; background: none; border: 0; cursor: pointer; }
+#player button:disabled { opacity: .3; cursor: default; }
+#player button svg { width: 20px; height: 20px; fill: currentColor; }
+#player #pp { width: 34px; height: 34px; border-radius: 50%; background: var(--ok); color: #fff; }
+#now { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#player .mono { width: 5ch; font-size: 11px; color: var(--dim); }
+#seek { width: 100%; height: 14px; margin: 0; }
+
+#log { height: 104px; padding: 4px 8px; font: 12px/1.5 var(--mono); }
+#log li { overflow-wrap: anywhere; }
+.warn { color: var(--warn); }
+.error { color: var(--danger); }
+
+/* config */
+fieldset { margin: 0; padding: 2px 10px 7px; border: 1px solid var(--lo); box-shadow: 1px 1px 0 var(--hi), inset 1px 1px 0 var(--hi); display: grid; gap: 4px; min-width: 0; }
+legend { padding: 0 5px; font-weight: 700; color: var(--accent); }
+:root[data-theme="dark"] legend { color: #8bb8f5; }
+.field { display: grid; grid-template-columns: 124px minmax(0, 1fr); gap: 1px 8px; align-items: center; }
+.field .hint { grid-column: 2; font-size: 12px; line-height: 1.3; color: var(--dim); overflow-wrap: anywhere; }
+.field .unit { display: flex; align-items: center; gap: 6px; }
+.field .unit .input { width: 86px; }
+.field .input { min-height: 28px; padding-block: 1px; }
+#groups { gap: 6px; }
+.actions { position: sticky; bottom: 0; padding: 8px 0; background: var(--face); }
+.notice { padding: 7px 10px; background: var(--face-2); border-left: 4px solid var(--ok); overflow-wrap: anywhere; }
+.notice.warn { border-color: #d9a820; color: inherit; }
+.notice.error { border-color: var(--danger); color: inherit; }
 </style>
+<script>
+// Before first paint, so the theme never flashes.
+const systemDark = matchMedia('(prefers-color-scheme: dark)');
+function applyTheme() {
+  const t = localStorage.getItem('theme') ?? (systemDark.matches ? 'dark' : 'light');
+  document.documentElement.dataset.theme = t;
+}
+applyTheme();
+systemDark.onchange = applyTheme;
+</script>
 </head>
 <body>
-<main>
-  <header><h1>qsorder</h1><span id="conn" class="err"></span></header>
-  <section>
-    <h2>Input device</h2>
-    <div class="row">
-      <select id="inputs" aria-label="Input device"><option value="">System default</option></select>
-      <button id="use">Use</button>
+<header class="warpcenter">
+  <h1 class="brand">
+    <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="1" y="1" width="30" height="30" fill="#0a246a" stroke="#fff" stroke-width="1.5"/><path d="M6 16h2m2-4v8m3-12v16m3-11v6m3-10v14m3-10v6m3-4v2" stroke="#63e6e6" stroke-width="2"/></svg>
+    Qsorder
+  </h1>
+  <span id="conn" class="grow dim" role="status"></span>
+  <span id="clock" class="mono"></span>
+  <button id="theme" class="btn" title="Switch between light and dark">Light / dark</button>
+</header>
+
+<main class="desktop">
+  <section class="win out" id="console">
+    <div class="title"><h2>Qsorder Console</h2><button class="out" aria-label="Minimize Qsorder Console" aria-expanded="true">–</button></div>
+    <div class="body">
+      <div class="scope in"><canvas id="wf" role="img" aria-label="Audio spectrum waterfall: time runs left to right, frequency bottom to top"></canvas></div>
+      <div class="row tools">
+        <span>Peak <span id="peak" class="mono"></span></span>
+        <span class="grow"></span>
+        <label>Show <select id="span" class="input"><option value="0">full range</option><option value="3000">0–3 kHz</option><option value="1500">0–1.5 kHz</option></select></label>
+        <label>Channel <select id="ch" class="input"><option value="mix">both</option><option value="left">left</option><option value="right">right</option></select></label>
+        <label title="Waterfall brightness; the noise floor is followed automatically">Gain <input id="gain" type="range" min="-20" max="20" step="1" value="0"></label>
+      </div>
+      <div class="row">
+        <label for="input">Input</label>
+        <select id="input" class="input grow"></select>
+        <button id="rescan" class="btn" title="Look for audio devices again">Rescan</button>
+        <button id="record" class="btn"><span class="led"></span>Record now</button>
+      </div>
+      <div id="device" class="dim"></div>
+      <div class="row"><h3 class="grow">Recordings</h3><span id="pending" class="dim" role="status"></span></div>
+      <ul id="clips" class="list in"></ul>
+      <div id="player" class="row in" hidden>
+        <audio id="audio" preload="none"></audio>
+        <button id="prev" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg></button>
+        <button id="pp" aria-label="Play"></button>
+        <button id="next" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M16 6h2v12h-2zM6 6l8.5 6L6 18z"/></svg></button>
+        <div class="grow">
+          <div id="now"></div>
+          <div class="row"><span id="at" class="mono">0:00</span><input id="seek" type="range" min="0" max="0" step="any" value="0" aria-label="Seek"><span id="len" class="mono">0:00</span></div>
+        </div>
+      </div>
+      <h3>Log</h3>
+      <ul id="log" class="list in" tabindex="0" aria-label="Log"></ul>
     </div>
-    <div id="device">…</div>
   </section>
-  <section>
-    <h2>Level <span id="db"></span></h2>
-    <div class="meter"><div id="bar"></div></div>
-    <div class="scale"><span>-60</span><span>-48</span><span>-36</span><span>-24</span><span>-12</span><span>0 dBFS</span></div>
+
+  <section class="win out" id="settings">
+    <div class="title"><h2>Config Console</h2><button class="out" aria-label="Minimize Config Console" aria-expanded="true">–</button></div>
+    <form class="body" id="form" novalidate>
+      <div id="groups" class="body" style="padding:0"></div>
+      <div id="msg" class="notice" role="status" hidden></div>
+      <div id="restart" class="notice warn row" hidden><span class="grow">Some changes need a restart to take effect.</span><button type="button" class="btn">Restart now</button></div>
+      <div class="row actions">
+        <button class="btn primary grow" id="save">Save</button>
+        <button class="btn" type="button" id="undo">Undo</button>
+        <button class="btn" type="button" id="defaults" title="Fill in the default settings; nothing changes until you save">Defaults</button>
+      </div>
+      <div class="dim" style="font-size:12px;overflow-wrap:anywhere">Saved in <span id="file"></span></div>
+    </form>
   </section>
-  <section><h2>Settings</h2><dl id="config"></dl></section>
-  <button id="record">Record now<small id="span"></small></button>
-  <section><h2>Events</h2><ul id="events"></ul></section>
 </main>
+
 <script>
 const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 const post = (url, body = '') => fetch(url, { method: 'POST', headers: { 'X-Qsorder': '1' }, body });
-const el = (tag, text, cls) => Object.assign(document.createElement(tag), { textContent: text ?? '', className: cls ?? '' });
-let config = null, items = new Map();
+const el = (tag, props = {}, ...kids) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids);
+  return e;
+};
+const remember = (id, event = 'change') => {
+  $(id).value = localStorage.getItem(id) ?? $(id).value;
+  $(id).addEventListener(event, () => localStorage.setItem(id, $(id).value));
+};
 
-async function loadInputs() {
-  const names = await (await fetch('/api/inputs')).json();
-  $('inputs').replaceChildren(new Option('System default', ''), ...names.map((n, i) => new Option(`${i}: ${n}`, i)));
-}
+/* ---------- windows, theme, clock ---------- */
 
-function showConfig(c) {
-  const filters = [c.station != null && `station ${c.station}`, c.radio != null && `radio ${c.radio}`];
-  const rows = {
-    'Pre / post roll': `${c.pre} s / ${c.post} s`,
-    'SO2R': c.so2r ? 'on (radio 1 left, radio 2 right)' : 'off',
-    'Filters': filters.filter(Boolean).join(', ') || 'none',
-    'Output folder': c.dir,
-    'MP3 rate': `${c.rate} Hz`,
+for (const win of document.querySelectorAll('.win')) {
+  const button = win.querySelector('.title button');
+  const set = min => {
+    win.classList.toggle('min', min);
+    button.textContent = min ? '□' : '–';
+    button.ariaExpanded = String(!min);
+    button.ariaLabel = `${min ? 'Restore' : 'Minimize'} ${win.querySelector('h2').textContent}`;
+    localStorage.setItem(`min-${win.id}`, min ? '1' : '');
   };
-  $('config').replaceChildren(...Object.entries(rows).flatMap(([k, v]) => [el('dt', k), el('dd', v)]));
-  $('span').textContent = `saves the last ${c.pre + c.post} s`;
+  set(!!localStorage.getItem(`min-${win.id}`));
+  button.onclick = () => set(!win.classList.contains('min'));
 }
+$('theme').onclick = () => {
+  localStorage.setItem('theme', document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+  applyTheme();
+};
+const tick = () => { $('clock').textContent = new Date().toISOString().slice(11, 19) + 'Z'; };
+setInterval(tick, 1000);
+tick();
 
-function eventItem(e) {
-  const li = el('li', '', /^FAILED|SILENT\?/.test(e.text) ? 'err' : '');
-  li.append(el('time', e.time), e.text);
-  if (e.file) {
-    const audio = Object.assign(document.createElement('audio'), { controls: true, preload: 'none' });
-    audio.src = '/files/' + e.file.split('/').map(encodeURIComponent).join('/');
-    li.append(audio);
+/* ---------- waterfall ---------- */
+
+// The server sends 100 spectra a second, one byte per frequency bin in 0.5 dB steps. Each one is
+// a pixel column. Colours stretch from around the noise floor to the strongest signals, so
+// weak CW shows up without the noise (or the softer parts of speech) being cut away.
+const PALETTE = (() => {
+  const stops = [[3, 20, 26], [7, 48, 58], [16, 112, 124], [58, 206, 214], [236, 255, 240]];
+  return Uint32Array.from({ length: 256 }, (_, i) => {
+    const p = i / 255 * (stops.length - 1), k = Math.min(Math.floor(p), stops.length - 2);
+    const [r, g, b] = stops[k].map((c, j) => Math.round(c + (stops[k + 1][j] - c) * (p - k)));
+    return 0xff000000 | b << 16 | g << 8 | r; // little-endian RGBA
+  });
+})();
+const COLS_PER_SEC = 100, KEEP = 2600, RIGHT = 46, BOTTOM = 16;
+const wf = { next: 0, bins: 0, binHz: 0, shown: [], queue: [], lo: null, hi: null, credit: 0 };
+const view = $('wf').getContext('2d'), store = document.createElement('canvas'), pic = store.getContext('2d');
+
+const rows = () => Math.min(wf.bins, Math.round((+$('span').value || Infinity) / wf.binHz));
+
+async function pollWaterfall() {
+  for (;;) {
+    if (document.hidden || $('console').classList.contains('min')) { await sleep(200); continue; }
+    try {
+      const ch = $('ch').value;
+      const buf = await (await fetch(`/api/waterfall?from=${wf.next}&ch=${ch}`)).arrayBuffer();
+      if (ch === $('ch').value) addColumns(new DataView(buf), new Uint8Array(buf, 12));
+      await sleep(40);
+    } catch {
+      await sleep(500);
+    }
   }
-  return li;
 }
 
-// Reuses existing <li> nodes (and their <audio> players) keyed by time + text.
-function showEvents(events) {
-  const next = new Map(), seen = {};
-  for (const e of events) {
-    const base = e.time + '\n' + e.text, key = base + '\n' + (seen[base] = (seen[base] ?? 0) + 1);
-    next.set(key, items.get(key) ?? eventItem(e));
+function addColumns(head, data) {
+  const next = head.getUint32(0, true), bins = head.getUint32(4, true), binHz = head.getFloat32(8, true);
+  if (bins !== wf.bins || binHz !== wf.binHz || next < wf.next) {
+    Object.assign(wf, { bins, binHz, shown: [], queue: [], lo: null });
+    store.width = 0;
   }
-  const nodes = [...next.values()], list = $('events');
-  if (nodes.length !== list.children.length || nodes.some((n, i) => list.children[i] !== n)) list.replaceChildren(...nodes);
-  items = next;
+  wf.next = next;
+  for (let i = 0; i < data.length; i += bins) wf.queue.push(data.subarray(i, i + bins));
 }
 
-function showLevel(db) {
-  const clamped = Math.max(-60, Math.min(0, db));
-  $('bar').style.width = `${(clamped + 60) / 60 * 100}%`;
-  $('bar').className = clamped > -3 ? 'clip' : clamped > -12 ? 'hot' : '';
-  $('db').textContent = db <= -90 ? 'silence' : `${db.toFixed(0)} dBFS`;
+function updateLevels() {
+  const n = rows(), hist = new Uint32Array(256), recent = wf.shown.slice(-500);
+  if (!recent.length) return;
+  let total = 0;
+  for (let c = 0; c < recent.length; c += 4) for (let i = 1; i < n; i += 2) { hist[recent[c][i]]++; total++; }
+  const percentile = p => { let sum = 0, v = 0; while (v < 255 && (sum += hist[v]) < total * p) v++; return v; };
+  // Show at most the top 45 dB (a narrow receiver filter leaves most bins empty) and at least 25 dB.
+  const top = percentile(.997), lo = Math.max(percentile(.5) - 3, top - 90), hi = Math.max(top, lo + 50);
+  const first = wf.lo === null, k = first ? 1 : .15;
+  wf.lo = first ? lo : wf.lo + (lo - wf.lo) * k;
+  wf.hi = first ? hi : wf.hi + (hi - wf.hi) * k;
+  if (first) store.width = 0; // repaint with proper colours
 }
 
-async function poll() {
-  try {
-    const s = await (await fetch('/api/status')).json();
-    $('device').textContent = s.device;
-    $('device').classList.toggle('err', s.device.startsWith('error'));
-    showLevel(s.level_db);
-    if (!config) showConfig(config = s.config);
-    showEvents(s.events);
-    $('conn').textContent = '';
-  } catch {
-    $('conn').textContent = 'disconnected';
+function paint(columns, x) {
+  const n = rows(), img = pic.createImageData(columns.length, n), px = new Uint32Array(img.data.buffer);
+  const gain = $('gain').value * 2, scale = 255 / (wf.hi - wf.lo);
+  columns.forEach((col, c) => {
+    for (let i = 0; i < n; i++) {
+      px[(n - 1 - i) * columns.length + c] = PALETTE[Math.max(0, Math.min(255, (col[i] + gain - wf.lo) * scale | 0))];
+    }
+  });
+  pic.putImageData(img, x, 0);
+}
+
+function drawWaterfall(now) {
+  requestAnimationFrame(drawWaterfall);
+  const dt = Math.min(1, (now - (wf.time ?? now)) / 1000);
+  wf.time = now;
+  if (!wf.bins) return;
+
+  // Feed columns at a steady pace around a small backlog, so it scrolls smoothly between polls.
+  wf.credit += dt * COLS_PER_SEC * (1 + (wf.queue.length - 12) * .03);
+  let take = Math.max(0, Math.floor(wf.credit));
+  wf.credit -= take;
+  if (wf.queue.length > 100) take = wf.queue.length;
+  const fresh = wf.queue.splice(0, take);
+  wf.shown.push(...fresh);
+  if (wf.shown.length > KEEP) wf.shown.splice(0, wf.shown.length - KEEP);
+  if (wf.lo === null || now - (wf.levelled ?? 0) > 250) { updateLevels(); wf.levelled = now; }
+  if (wf.lo === null) return;
+
+  const canvas = $('wf'), dpr = devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w) return;
+  const pw = Math.max(1, w - RIGHT), ph = h - BOTTOM, n = rows();
+  if (store.width !== pw || store.height !== n) {
+    Object.assign(store, { width: pw, height: n });
+    const last = wf.shown.slice(-pw);
+    paint(last, pw - last.length);
+  } else if (fresh.length) {
+    const add = fresh.slice(-pw);
+    pic.globalCompositeOperation = 'copy';
+    pic.drawImage(store, -add.length, 0);
+    pic.globalCompositeOperation = 'source-over';
+    paint(add, pw - add.length);
   }
-  setTimeout(poll, 250);
+
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    Object.assign(canvas, { width: Math.round(w * dpr), height: Math.round(h * dpr) });
+  }
+  view.setTransform(dpr, 0, 0, dpr, 0, 0);
+  view.fillStyle = '#03141a';
+  view.fillRect(0, 0, w, h);
+  view.drawImage(store, 0, 0, pw, ph);
+
+  view.font = '11px ui-monospace, Consolas, monospace';
+  view.textBaseline = 'middle';
+  const top = n * wf.binHz, step = [100, 200, 500, 1000, 2000, 5000].find(s => top / s <= 8) ?? 10000;
+  for (let f = step; f < top; f += step) {
+    const y = ph * (1 - f / top);
+    view.fillStyle = 'rgba(255,255,255,.1)';
+    view.fillRect(0, y, pw, 1);
+    view.fillStyle = '#9fd4d8';
+    view.fillRect(pw, y, 4, 1);
+    if (y > 6) view.fillText(String(f), pw + 7, y);
+  }
+  view.fillText('Hz', pw + 7, h - BOTTOM / 2);
+  for (let s = 1; s * COLS_PER_SEC < pw - 14; s++) {
+    const x = pw - s * COLS_PER_SEC;
+    view.fillRect(x, ph, 1, 4);
+    view.fillText(`-${s}s`, x - 10, h - 6);
+  }
 }
 
-$('use').onclick = () => post('/api/device', $('inputs').value);
+for (const id of ['span', 'ch']) remember(id);
+remember('gain', 'input');
+$('gain').addEventListener('input', () => { store.width = 0; });
+$('span').addEventListener('change', () => { wf.lo = null; });
+$('ch').addEventListener('change', () => Object.assign(wf, { next: 0, shown: [], queue: [], lo: null }));
+
+function showPeak(db) {
+  $('peak').className = 'mono' + (db > -1 ? ' clip' : db > -6 ? ' hot' : '');
+  $('peak').textContent = db <= -90 ? 'silence' : `${db.toFixed(0)} dBFS${db > -1 ? ' clipping' : ''}`;
+}
+
+/* ---------- recordings and player ---------- */
+
+const ICON = {
+  play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>',
+};
+const NAMES = { HOTKEY: 'Manual', CONTINUOUS: 'Continuous' };
+const audio = $('audio');
+let clips = [], current = null, boot = null, lastEvent = 0; // clips: newest first
+
+const clock = s => Number.isFinite(s) ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}` : '0:00';
+const callOf = c => NAMES[c.call] ?? c.call;
+
+function addClip(e) {
+  const c = e.clip, manual = c.call in NAMES;
+  const badges = el('span', { className: 'badges grow' });
+  if (c.peak_db !== null && c.peak_db < -60) badges.append(el('span', { className: 'badge warn', title: 'Check the input device' }, 'silent?'));
+  if (!manual) badges.append(...[`${c.band} MHz`, c.mode, c.contest].map(t => el('span', { className: 'badge' }, t)));
+  const disc = el('span', { className: 'disc' });
+  const card = el('button', { className: 'card', type: 'button' }, disc, el('b', {}, callOf(c)), badges,
+    el('span', { className: 'len mono' }, c.secs === null ? 'hourly file' : `${Math.round(c.secs)} s`),
+    el('time', { className: 'mono' }, e.time.slice(6) + 'Z'));
+  const clip = { ...c, id: e.id, card, disc };
+  card.onclick = () => current === clip ? toggle() : play(clip);
+  clips.unshift(clip);
+  $('clips').prepend(el('li', {}, card));
+  if (clips.length > 500) { clips.pop(); $('clips').lastChild.remove(); }
+}
+
+function play(clip) {
+  current = clip;
+  audio.src = `/clip/${clip.id}?b=${boot}`;
+  $('player').hidden = false;
+  $('now').replaceChildren(el('b', {}, callOf(clip)), [clip.band !== '0' && clip.band && `${clip.band} MHz`, clip.mode !== 'RF' && clip.mode].filter(Boolean).map(t => ` · ${t}`).join(''));
+  $('seek').value = 0;
+  audio.play().catch(() => {});
+  showPlayer();
+}
+function toggle() {
+  audio.paused ? audio.play().catch(() => {}) : audio.pause();
+}
+const step = by => { const c = clips[clips.indexOf(current) + by]; if (c) play(c); };
+
+function showPlayer() {
+  for (const c of clips) {
+    const on = c === current && !audio.paused;
+    c.card.classList.toggle('current', c === current);
+    c.card.ariaLabel = `${on ? 'Pause' : 'Play'} ${callOf(c)}`;
+    if (c.on !== on) c.disc.innerHTML = ICON[on ? 'pause' : 'play'];
+    c.on = on;
+  }
+  if (!current) return;
+  $('pp').innerHTML = ICON[audio.paused ? 'play' : 'pause'];
+  $('pp').ariaLabel = audio.paused ? 'Play' : 'Pause';
+  const i = clips.indexOf(current);
+  $('prev').disabled = i <= 0;
+  $('next').disabled = i < 0 || i >= clips.length - 1;
+}
+$('pp').onclick = toggle;
+$('prev').onclick = () => step(-1);
+$('next').onclick = () => step(1);
+audio.onplay = audio.onpause = showPlayer;
+audio.onended = () => step(1);
+audio.onerror = () => { if (current) $('now').replaceChildren(el('span', { className: 'error' }, `Can't play ${callOf(current)}: the file is missing or not readable.`)); };
+audio.ondurationchange = () => {
+  if (Number.isFinite(audio.duration)) $('seek').max = audio.duration;
+  $('len').textContent = clock(audio.duration);
+};
+audio.ontimeupdate = () => { $('seek').value = audio.currentTime; $('at').textContent = clock(audio.currentTime); };
+$('seek').oninput = () => { audio.currentTime = $('seek').value; };
+
+/* ---------- status ---------- */
+
+function reset() {
+  audio.pause();
+  audio.removeAttribute('src');
+  Object.assign(wf, { next: 0, shown: [], queue: [], lo: null });
+  clips = []; current = null; lastEvent = 0;
+  $('player').hidden = true;
+  $('clips').replaceChildren();
+  $('log').replaceChildren();
+}
+
+async function pollStatus() {
+  for (;;) {
+    try {
+      const s = await (await fetch(`/api/status?since=${lastEvent}`)).json();
+      if (s.boot !== boot) { // first contact, or the app was restarted
+        reset();
+        boot = s.boot;
+        await loadInputs();
+        await loadConfig();
+        continue;
+      }
+      showPeak(s.level_db);
+      $('device').textContent = s.device.startsWith('error') ? s.device : `Recording from ${s.device}`;
+      $('device').className = s.device.startsWith('error') ? 'error' : 'dim';
+      $('pending').textContent = s.pending ? `${s.pending} clip${s.pending > 1 ? 's' : ''} waiting to be saved` : '';
+      const log = $('log'), atEnd = log.scrollTop + log.clientHeight > log.scrollHeight - 8;
+      for (const e of s.events) {
+        lastEvent = e.id;
+        log.append(el('li', { className: e.level }, `${e.time} ${e.text}`));
+        if (log.childElementCount > 300) log.firstChild.remove();
+        if (e.clip) addClip(e);
+      }
+      if (s.events.length) { if (atEnd) log.scrollTop = log.scrollHeight; showPlayer(); }
+      $('conn').className = 'grow dim';
+      $('conn').textContent = s.restarting ? 'Restarting as soon as waiting clips are saved…' : `v${s.version} · listening on UDP port ${config.port}`;
+    } catch {
+      $('conn').className = 'grow bad';
+      $('conn').textContent = 'Not connected: qsorder is not running';
+    }
+    await sleep(250);
+  }
+}
 $('record').onclick = async () => {
   $('record').disabled = true;
-  try { await post('/api/record'); } finally { setTimeout(() => $('record').disabled = false, 1000); }
+  try { await post('/api/record'); } catch { /* the status line shows it */ } finally { setTimeout(() => $('record').disabled = false, 1000); }
 };
-loadInputs().catch(() => {});
-poll();
+
+/* ---------- config ---------- */
+
+const num = (name, label, unit, hint, max) => ({ name, label, unit, hint, max, type: 'number' });
+const GROUPS = {
+  'Recording': [
+    num('pre', 'Before the QSO', 'seconds', '', 600),
+    num('post', 'After the QSO', 'seconds', 'Clips are saved after this delay.', 600),
+    { name: 'continuous', label: 'Continuous', type: 'checkbox', hint: 'Also record hourly files.' },
+  ],
+  'Audio': [
+    { name: 'device', label: 'Input', type: 'select' },
+    { name: 'so2r', label: 'SO2R', type: 'checkbox', hint: 'Radio 1 left, radio 2 right.' },
+    { name: 'rate', label: 'MP3 sample rate', type: 'select', hint: 'Records pitches up to half of this.' },
+  ],
+  'Logger': [
+    num('port', 'UDP port', '', 'Where N1MM broadcasts contacts.', 65535),
+    { ...num('station', 'Only station', '', 'Station number; empty for all.'), optional: true },
+    { ...num('radio', 'Only radio', '', 'Radio number; empty for all.'), optional: true },
+  ],
+  'Files': [{ name: 'dir', label: 'Output folder', type: 'text' }],
+  'Application': [
+    { name: 'hot_key', label: 'Hotkey', type: 'text', prefix: 'Ctrl+Alt+', maxLength: 1, restart: true },
+    { ...num('gui_port', 'GUI port', '', '', 65535), restart: true },
+    { name: 'debug', label: 'Debug log', type: 'checkbox', hint: 'Writes qsorder-debug-log.txt.', restart: true },
+  ],
+};
+const FIELDS = Object.values(GROUPS).flat();
+const RATES = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
+let config = {}, info = {}, inputs = [];
+
+for (const [title, fields] of Object.entries(GROUPS)) {
+  const set = el('fieldset', {}, el('legend', {}, title));
+  for (const f of fields) {
+    const id = f.input = el(f.type === 'select' ? 'select' : 'input', { id: `f-${f.name}` });
+    if (f.type !== 'select') id.type = f.type;
+    if (f.type !== 'checkbox') id.className = 'input';
+    if (f.type === 'number') Object.assign(id, { min: 0, max: f.max ?? 99999, step: 1 });
+    if (f.maxLength) id.maxLength = f.maxLength;
+    f.note = el('span', { className: 'hint' });
+    const control = f.type === 'checkbox' ? el('span', { className: 'unit' }, id, f.note) : f.unit || f.prefix ? el('span', { className: 'unit' }, f.prefix ?? '', id, f.unit ?? '') : el('span', {}, id);
+    set.append(el('div', { className: 'field' }, el('label', { htmlFor: id.id }, f.label), control, ...(f.type === 'checkbox' ? [] : [f.note])));
+  }
+  $('groups').append(set);
+}
+FIELDS.find(f => f.name === 'rate').input.append(...RATES.map(r => new Option(`${r} Hz`, r)));
+
+function read(f) {
+  const v = f.input.value.trim();
+  if (f.type === 'checkbox') return f.input.checked;
+  if (f.name === 'device') return f.input.value || null;
+  if (f.name === 'rate') return Number(v);
+  if (f.type === 'number') return v === '' ? (f.optional ? null : NaN) : Number(v);
+  return f.name === 'hot_key' ? v.toUpperCase() : v;
+}
+function fill(f, v) {
+  if (f.type === 'checkbox') f.input.checked = v;
+  else if (f.name === 'device') setDevice(f.input, v);
+  else f.input.value = v ?? '';
+}
+const changes = () => Object.fromEntries(FIELDS.map(f => [f.name, read(f)]).filter(([k, v]) => !Object.is(v, config[k])));
+function showDirty() {
+  const dirty = Object.keys(changes()).length > 0;
+  $('save').disabled = $('undo').disabled = !dirty;
+  if (dirty) message();
+}
+function message(text, level = '') {
+  $('msg').hidden = !text;
+  $('msg').className = `notice ${level}`;
+  $('msg').textContent = text ?? '';
+}
+
+/** Lists the devices, keeping a selected one that is missing (unplugged, or given as part of its name). */
+function setDevice(select, value) {
+  const options = [new Option('System default', ''), ...inputs.map((n, i) => new Option(n, inputs.indexOf(n) === inputs.lastIndexOf(n) ? n : i))];
+  if (value && !options.some(o => o.value === value)) {
+    const found = /^\d+$/.test(value) ? inputs[value] : inputs.find(n => n.toLowerCase().includes(value.toLowerCase()));
+    options.push(new Option(found ? `${found} ("${value}")` : `${value} (not found)`, value));
+  }
+  select.replaceChildren(...options);
+  select.value = value ?? '';
+}
+
+function showConfig(next, keepEdits = false) {
+  const edits = keepEdits ? changes() : {};
+  info = next;
+  config = next.config;
+  for (const f of FIELDS) {
+    const locked = info.locked.includes(f.name);
+    f.input.disabled = locked;
+    f.note.textContent = [locked ? 'Set on the command line for this run.' : f.hint, f.restart && !locked && 'Needs a restart.'].filter(Boolean).join(' ');
+    fill(f, f.name in edits ? edits[f.name] : config[f.name]);
+  }
+  const dir = FIELDS.find(f => f.name === 'dir');
+  if (info.dir !== config.dir) dir.note.textContent = `${info.dir} ${dir.note.textContent}`;
+  setDevice($('input'), config.device);
+  $('input').disabled = info.locked.includes('device');
+  $('file').textContent = info.file;
+  $('restart').hidden = !info.restart;
+  showDirty();
+}
+const loadConfig = async () => showConfig(await (await fetch('/api/config')).json());
+const loadInputs = async () => { inputs = await (await fetch('/api/inputs')).json(); };
+
+async function save(patch, keepEdits) {
+  try {
+    const r = await post('/api/config', JSON.stringify(patch));
+    if (!r.ok) throw new Error(await r.text());
+    showConfig(await r.json(), keepEdits);
+    return true;
+  } catch (e) {
+    message(`Not saved: ${e.message}`, 'error');
+    return false;
+  }
+}
+$('form').oninput = showDirty;
+$('form').onsubmit = async e => {
+  e.preventDefault();
+  const patch = changes(), bad = FIELDS.find(f => Number.isNaN(patch[f.name]) || !f.input.checkValidity());
+  if (bad) {
+    message(`${bad.label}: ${bad.input.validationMessage || 'enter a number'}`, 'error');
+    return bad.input.focus();
+  }
+  if (Object.keys(patch).length && await save(patch)) message('Saved.');
+};
+$('undo').onclick = () => showConfig(info);
+$('defaults').onclick = () => {
+  for (const f of FIELDS) if (!f.input.disabled) fill(f, info.defaults[f.name]);
+  showDirty();
+};
+$('input').onchange = async () => {
+  if (!await save({ device: $('input').value || null }, true)) setDevice($('input'), config.device);
+};
+$('rescan').onclick = async () => {
+  $('rescan').disabled = true;
+  try { await loadInputs(); showConfig(info, true); } catch { /* the status line shows it */ } finally { $('rescan').disabled = false; }
+};
+$('restart').querySelector('button').onclick = async e => {
+  e.target.disabled = true;
+  try {
+    const port = config.gui_port, moved = info.gui_moved;
+    await post('/api/restart');
+    // On the same port the status polling notices the new process by itself.
+    while (moved) {
+      await sleep(500);
+      try {
+        await fetch(`http://127.0.0.1:${port}/`, { mode: 'no-cors' });
+        location.href = `http://127.0.0.1:${port}/`;
+        return;
+      } catch { /* not up yet */ }
+    }
+  } finally { e.target.disabled = false; }
+};
+
+pollStatus();
+pollWaterfall();
+requestAnimationFrame(drawWaterfall);
 </script>
 </body>
 </html>

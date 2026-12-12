@@ -1,7 +1,12 @@
-[![CI](https://github.com/k3it/qsorder/actions/workflows/ci.yml/badge.svg)](https://github.com/k3it/qsorder/actions/workflows/ci.yml)
-[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
+<p align="center">
+  <img src="qsorder-mark.png" alt="qsorder — QSO Recorder (K3IT)" width="150">
+</p>
 
 # qsorder 3
+
+[![CI](https://github.com/k3it/qsorder/actions/workflows/ci.yml/badge.svg)](https://github.com/k3it/qsorder/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/k3it/qsorder/branch/master/graph/badge.svg)](https://codecov.io/gh/k3it/qsorder)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 
 Contest QSO audio recorder for **N1MM Logger+** (and TR4W). A single small executable for
 Windows, Linux and macOS — no `lame.exe` and no Python — with a built-in local web GUI.
@@ -20,12 +25,16 @@ you can verify the download.
 ## Usage
 
 ```
-qsorder                 # console mode, system default input, N1MM on UDP 12060
+qsorder                 # opens the GUI; system default input, N1MM on UDP 12060
+qsorder -n              # console only, no GUI
 qsorder -q              # list input devices
-qsorder -i 2 -g         # record from input #2 and open the GUI in the browser
+qsorder -i 2            # record from input #2
 qsorder -i "USB Audio" -S -C   # input by name, SO2R, plus continuous hourly files
 qsorder --help
 ```
+
+Settings changed in the GUI are saved and used from then on. Options given on the command line
+override them for that run.
 
 | option | default | |
 |---|---|---|
@@ -40,7 +49,9 @@ qsorder --help
 | `-k, --hot-key` | O | Ctrl+Alt+key saves the buffer now (Windows, Linux/X11) |
 | `-P, --port` | 12060 | UDP port the logger broadcasts to |
 | `-p, --path` | `.` | output directory |
-| `--gui-port`, `-g` | 8073 | web GUI at http://127.0.0.1:8073 (`0` disables it); `-g` opens it |
+| `-n, --no-gui` | off | console only, don't start the GUI |
+| `--gui-port` | 8873 | the GUI is at http://127.0.0.1:8873 (the next free port if that one is taken) |
+| `--config` | per user | settings file; use separate files to run several copies |
 | `-D, --debug` | off | write a debug log to `qsorder-debug-log.txt` |
 
 How it works: audio goes into a rolling buffer. For each `<contactinfo>` packet the clip
@@ -51,10 +62,20 @@ you hear something interesting, even when N1MM is not running.
 
 ## Web GUI
 
-qsorder serves a small web GUI on `http://127.0.0.1:8073` (change with `--gui-port`, disable with
-`--gui-port 0`, open automatically with `-g`). It shows the input level, lets you switch devices,
-has a **Record now** button, and plays back recent clips. Each saved clip reports its peak level,
-and clips that look silent are flagged.
+qsorder opens its GUI at startup (`-n` turns it off). It is a local web page on
+`http://127.0.0.1:8873`, shown in its own Edge window on Windows and in the default browser elsewhere.
+Closing the window does not stop the recorder; closing the console window does.
+
+- **Qsorder Console**: a live waterfall of the input (time runs left to right, pitch bottom to top,
+  up to half the MP3 sample rate) on which CW can be read by eye, the input device, **Record now**,
+  a player for this session's recordings, and the log. Clips that look silent are flagged.
+- **Config Console**: every setting. Most apply as soon as they are saved; the hotkey, GUI port and
+  debug log need a restart, which the GUI offers. It waits for unfinished clips first.
+
+Settings are saved in `%APPDATA%\qsorder\config.json` on Windows, `~/.config/qsorder/config.json` on
+Linux and `~/Library/Application Support/qsorder/config.json` on macOS.
+
+To work on the GUI without a radio: `cargo run --example gui_demo`.
 
 <!-- TODO: add web GUI screenshot once the new interface is finalized -->
 

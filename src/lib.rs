@@ -1,8 +1,10 @@
 //! qsorder: records N1MM Logger+ contest QSOs from a rolling audio buffer.
 
 pub mod audio;
+pub mod config;
 pub mod encode;
 pub mod engine;
 pub mod n1mm;
 pub mod ring;
+pub mod waterfall;
 pub mod web;

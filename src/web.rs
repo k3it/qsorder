@@ -1,114 +1,249 @@
-//! Local web GUI: one embedded page polling a small JSON API, served on 127.0.0.1 only.
+//! Local web GUI: one embedded page polling a small API, served on 127.0.0.1 only.
 
 use crate::{
-    audio::{self, Capture},
+    audio::{self, Capture, Msg},
+    config::{Config, Store},
     engine::{Engine, lock},
+    ring::Frame,
+    waterfall,
 };
-use anyhow::anyhow;
 use serde::Serialize;
+use serde_json::json;
 use std::{
     fs::File,
-    io::{Cursor, Read},
-    path::{Component, Path, PathBuf},
-    sync::Arc,
+    io::{Cursor, Read, Seek, SeekFrom},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tiny_http::{Header, Method, Request, Response, Server};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 const INDEX: &str = include_str!("../assets/index.html");
 
-/// Serves the GUI forever. Each request gets its own thread so a slow audio download
-/// never stalls the status polling.
-pub fn serve(engine: Arc<Engine>, capture: Arc<Capture>, port: u16) -> anyhow::Result<()> {
-    let server = Server::http(("127.0.0.1", port)).map_err(|e| anyhow!("web GUI on port {port}: {e}"))?;
-    log::info!("web GUI at http://127.0.0.1:{port}/");
-    for req in server.incoming_requests() {
-        let (engine, capture) = (Arc::clone(&engine), Arc::clone(&capture));
-        thread::spawn(move || handle(req, &engine, &capture, port).unwrap_or_else(|e| log::debug!("web: {e}")));
-    }
-    Ok(())
+/// Set in the environment of a process started by the GUI's Restart button.
+pub const RESTARTED: &str = "QSORDER_RESTARTED";
+
+pub struct Gui {
+    pub engine: Arc<Engine>,
+    pub capture: Capture,
+    pub store: Store,
+    /// Settings at startup, to tell which changes still need a restart.
+    started: Config,
+    /// Tells the page that it is talking to a new process.
+    boot: u64,
+    restarting: AtomicBool,
 }
 
-fn handle(mut req: Request, engine: &Arc<Engine>, capture: &Capture, port: u16) -> std::io::Result<()> {
-    let header = |name| req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str());
-    let post = *req.method() == Method::Post;
-    // DNS rebinding guard, and custom-header CSRF guard (cross-site pages can't set it without a preflight).
-    if !host_ok(header("Host"), port) || (post && header("X-Qsorder") != Some("1")) {
-        return req.respond(Response::empty(403));
+impl Gui {
+    pub fn new(engine: Arc<Engine>, capture: Capture, store: Store) -> Arc<Self> {
+        let boot = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        let started = engine.cfg();
+        Arc::new(Self { engine, capture, store, started, boot, restarting: AtomicBool::new(false) })
     }
-    let path = req.url().split('?').next().unwrap_or_default().to_owned();
-    match (post, path.as_str()) {
-        (false, "/") => req.respond(typed(Response::from_string(INDEX), "text/html; charset=utf-8")),
-        (false, "/api/status") => {
-            let level_db = {
-                let ring = lock(&engine.ring);
-                ring.level(ring.rate() as u64 / 10)
-            };
-            let device = lock(&capture.device).clone();
-            let events = engine.events();
-            req.respond(json(
-                serde_json::json!({ "device": device, "level_db": level_db, "config": engine.cfg, "events": events }),
-            ))
+
+    /// Serves forever. Each request gets its own thread so a slow audio download never stalls
+    /// the polling.
+    pub fn serve(self: &Arc<Self>, server: Server) {
+        let port = server.server_addr().to_ip().map_or(0, |a| a.port());
+        for req in server.incoming_requests() {
+            let me = Arc::clone(self);
+            thread::spawn(move || me.handle(req, port).unwrap_or_else(|e| log::debug!("web: {e}")));
         }
-        (false, "/api/inputs") => req.respond(json(audio::inputs())),
-        (true, "/api/record") => {
-            engine.record_now();
-            req.respond(Response::empty(204))
+    }
+
+    fn handle(self: &Arc<Self>, mut req: Request, port: u16) -> std::io::Result<()> {
+        let post = *req.method() == Method::Post;
+        // DNS rebinding guard, and custom-header CSRF guard (cross-site pages can't set it without a preflight).
+        if !host_ok(header(&req, "Host"), port) || (post && header(&req, "X-Qsorder") != Some("1")) {
+            return req.respond(Response::empty(403));
         }
-        (true, "/api/device") => {
-            let mut body = String::new();
-            req.as_reader().take(256).read_to_string(&mut body)?;
-            let sel = Some(body.trim().to_owned()).filter(|s| !s.is_empty());
-            capture.tx.send(audio::Msg::Select(sel)).ok();
-            req.respond(Response::empty(204))
-        }
-        (false, p) if p.starts_with("/files/") => {
-            match safe_path(&decode(&p["/files/".len()..])).and_then(|rel| File::open(engine.cfg.dir.join(rel)).ok()) {
-                Some(f) => req.respond(typed(Response::from_file(f), "audio/mpeg")),
-                None => req.respond(Response::empty(404)),
+        let url = req.url().to_owned();
+        let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+        let param = |name| query.split('&').filter_map(|p| p.split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v);
+        let number = |name| param(name).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        match (post, path) {
+            (false, "/") => req.respond(typed(Response::from_string(INDEX), "text/html; charset=utf-8")),
+            (false, "/api/status") => {
+                let level_db = {
+                    let ring = lock(&self.engine.ring);
+                    ring.level(ring.rate() as u64 / 10)
+                };
+                req.respond(json_response(&json!({
+                    "boot": self.boot,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "device": *lock(&self.capture.device),
+                    "level_db": level_db,
+                    "pending": self.engine.pending(),
+                    "restarting": self.restarting.load(Ordering::SeqCst),
+                    "events": self.engine.events_since(number("since")),
+                })))
             }
+            (false, "/api/waterfall") => {
+                let pick: fn(&Frame) -> f32 = match param("ch") {
+                    Some("left") => |f| f[0] as f32,
+                    Some("right") => |f| f[1] as f32,
+                    _ => |f| (f[0] as f32 + f[1] as f32) / 2.0,
+                };
+                // Shows what ends up in the MP3: everything up to half its sample rate.
+                let max_hz = self.engine.cfg().rate as f32 / 2.0;
+                let c = waterfall::columns(&self.engine.ring, number("from"), max_hz, pick);
+                let mut body = Vec::with_capacity(12 + c.data.len());
+                body.extend((c.next as u32).to_le_bytes());
+                body.extend((c.bins as u32).to_le_bytes());
+                body.extend(c.bin_hz.to_le_bytes());
+                body.extend(c.data);
+                req.respond(typed(Response::from_data(body), "application/octet-stream"))
+            }
+            (false, "/api/inputs") => req.respond(json_response(&audio::inputs())),
+            (false, "/api/config") => req.respond(json_response(&self.config())),
+            (true, "/api/config") => {
+                let mut body = String::new();
+                req.as_reader().take(65536).read_to_string(&mut body)?;
+                match self.update(&body) {
+                    Ok(()) => req.respond(json_response(&self.config())),
+                    Err(e) => req.respond(Response::from_string(format!("{e:#}")).with_status_code(400)),
+                }
+            }
+            (true, "/api/record") => {
+                self.engine.record_now();
+                req.respond(Response::empty(204))
+            }
+            (true, "/api/restart") => {
+                if !self.restarting.swap(true, Ordering::SeqCst) {
+                    let me = Arc::clone(self);
+                    thread::spawn(move || me.restart());
+                }
+                req.respond(Response::empty(204))
+            }
+            (false, p) if p.starts_with("/clip/") => {
+                let file = p["/clip/".len()..].parse().ok().and_then(|id| self.engine.clip_file(id));
+                match file {
+                    Some(f) => send_audio(req, &f),
+                    None => req.respond(Response::empty(404)),
+                }
+            }
+            _ => req.respond(Response::empty(404)),
         }
-        _ => req.respond(Response::empty(404)),
     }
+
+    fn config(&self) -> serde_json::Value {
+        let cfg = self.engine.cfg();
+        json!({
+            "config": cfg,
+            "defaults": Config::default(),
+            "locked": self.store.overrides.keys().collect::<Vec<_>>(),
+            "restart": self.started.needs_restart(&cfg),
+            "gui_moved": self.started.gui_port != cfg.gui_port,
+            "file": self.store.file,
+            "dir": std::path::absolute(&cfg.dir).unwrap_or(cfg.dir.clone()),
+        })
+    }
+
+    fn update(&self, body: &str) -> anyhow::Result<()> {
+        let old = self.engine.cfg();
+        let new = self.store.update(&serde_json::from_str(body)?)?;
+        let device = (new.device != old.device).then(|| new.device.clone());
+        self.engine.set_cfg(new);
+        if let Some(d) = device {
+            self.capture.tx.send(Msg::Select(d)).ok();
+        }
+        Ok(())
+    }
+
+    /// Replaces this process with a fresh one, once no clip is waiting to be written.
+    fn restart(&self) {
+        while self.engine.pending() > 0 {
+            thread::sleep(Duration::from_millis(100));
+        }
+        if self.engine.cfg().continuous {
+            // Lets the hourly file end cleanly.
+            self.engine.set_cfg(Config { continuous: false, ..self.engine.cfg() });
+            thread::sleep(Duration::from_millis(1500));
+        }
+        let err = match std::env::current_exe() {
+            Ok(exe) => {
+                let mut cmd = std::process::Command::new(exe);
+                cmd.args(std::env::args_os().skip(1)).env(RESTARTED, "1");
+                replace_process(cmd)
+            }
+            Err(e) => e,
+        };
+        self.restarting.store(false, Ordering::SeqCst);
+        self.engine.log(crate::engine::Level::Error, format!("restart failed: {err}"), None);
+    }
+}
+
+/// Returns only on failure.
+#[cfg(unix)]
+fn replace_process(mut cmd: std::process::Command) -> std::io::Error {
+    std::os::unix::process::CommandExt::exec(&mut cmd)
+}
+
+/// Returns only on failure.
+#[cfg(not(unix))]
+fn replace_process(mut cmd: std::process::Command) -> std::io::Error {
+    // A console of its own: Windows Terminal closes the old one when this process exits.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x10); // CREATE_NEW_CONSOLE
+    match cmd.spawn() {
+        Ok(_) => std::process::exit(0),
+        Err(e) => e,
+    }
+}
+
+fn header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
+    req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str())
+}
+
+fn field(name: &str, value: &str) -> Header {
+    Header::from_bytes(name, value).expect("valid header")
 }
 
 fn typed<R: Read>(resp: Response<R>, mime: &str) -> Response<R> {
-    resp.with_header(Header::from_bytes("Content-Type", mime).expect("valid header"))
+    resp.with_header(field("Content-Type", mime)).with_header(field("Cache-Control", "no-store"))
 }
 
-fn json(v: impl Serialize) -> Response<Cursor<Vec<u8>>> {
-    typed(Response::from_data(serde_json::to_vec(&v).unwrap_or_default()), "application/json")
+fn json_response(v: &impl Serialize) -> Response<Cursor<Vec<u8>>> {
+    typed(Response::from_data(serde_json::to_vec(v).unwrap_or_default()), "application/json")
+}
+
+/// Sends an MP3, honouring `Range` so the player can seek.
+fn send_audio(req: Request, path: &Path) -> std::io::Result<()> {
+    let Ok(mut file) = File::open(path) else {
+        return req.respond(Response::empty(404));
+    };
+    let len = file.metadata()?.len();
+    let range = header(&req, "Range").and_then(|r| parse_range(r, len));
+    let (from, to) = range.unwrap_or((0, len));
+    file.seek(SeekFrom::Start(from))?;
+    let status = StatusCode(if range.is_some() { 206 } else { 200 });
+    let body = file.take(to - from);
+    let mut resp = typed(Response::new(status, Vec::new(), body, Some((to - from) as usize), None), "audio/mpeg")
+        .with_header(field("Accept-Ranges", "bytes"))
+        .with_chunked_threshold(usize::MAX); // always send Content-Length
+    if range.is_some() {
+        resp = resp.with_header(field("Content-Range", &format!("bytes {from}-{}/{len}", to - 1)));
+    }
+    req.respond(resp)
+}
+
+/// Parses a single `bytes=a-b`, `a-` or `-n` range into `[from, to)`. Anything else means the whole file.
+fn parse_range(r: &str, len: u64) -> Option<(u64, u64)> {
+    let (a, b) = r.strip_prefix("bytes=")?.split_once('-')?;
+    let (from, to) = match (a.trim(), b.trim()) {
+        ("", n) => (len.saturating_sub(n.parse().ok()?), len),
+        (a, "") => (a.parse().ok()?, len),
+        (a, b) => (a.parse().ok()?, b.parse::<u64>().ok()?.saturating_add(1).min(len)),
+    };
+    (from < to).then_some((from, to))
 }
 
 fn host_ok(host: Option<&str>, port: u16) -> bool {
     host.is_some_and(|h| ["127.0.0.1", "localhost"].iter().any(|n| h.eq_ignore_ascii_case(&format!("{n}:{port}"))))
-}
-
-/// Accepts only relative `.mp3` paths made of plain names (no `..`, root or drive prefix).
-fn safe_path(p: &str) -> Option<PathBuf> {
-    let path = Path::new(p);
-    let plain = path.components().all(|c| matches!(c, Component::Normal(_)));
-    let mp3 = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp3"));
-    (plain && mp3).then(|| path.to_path_buf())
-}
-
-/// Decodes `%XX` escapes; malformed escapes are kept as-is.
-fn decode(s: &str) -> String {
-    let (b, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
-    while i < b.len() {
-        let hex = b.get(i + 1..i + 3).filter(|h| h.iter().all(u8::is_ascii_hexdigit));
-        match (b[i], hex) {
-            (b'%', Some(h)) => {
-                out.push(u8::from_str_radix(std::str::from_utf8(h).unwrap(), 16).unwrap());
-                i += 3;
-            }
-            (c, _) => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -116,22 +251,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn paths_stay_inside_the_output_dir() {
-        assert_eq!(safe_path("AUDIO_2026/a b.mp3"), Some(PathBuf::from("AUDIO_2026/a b.mp3")));
-        for bad in ["", "../x.mp3", "a/../../x.mp3", "/etc/x.mp3", "./x.mp3", "a/notes.txt", "a"] {
-            assert_eq!(safe_path(bad), None, "{bad}");
+    fn ranges() {
+        assert_eq!(parse_range("bytes=0-", 100), Some((0, 100)));
+        assert_eq!(parse_range("bytes=10-19", 100), Some((10, 20)));
+        assert_eq!(parse_range("bytes=90-500", 100), Some((90, 100)));
+        assert_eq!(parse_range("bytes=-30", 100), Some((70, 100)));
+        for bad in ["bytes=100-", "bytes=5-2", "bytes=0-1,4-5", "lines=1-2", "bytes=-0", "bytes=0-"] {
+            assert_eq!(parse_range(bad, if bad == "bytes=0-" { 0 } else { 100 }), None, "{bad}");
         }
-        #[cfg(windows)]
-        for bad in [r"C:\x.mp3", r"C:x.mp3", r"..\x.mp3", r"\\srv\share\x.mp3"] {
-            assert_eq!(safe_path(bad), None, "{bad}");
-        }
-    }
-
-    #[test]
-    fn percent_decoding() {
-        assert_eq!(decode("K3IT%20de%2FW1AW.mp3"), "K3IT de/W1AW.mp3");
-        assert_eq!(decode("%C3%A9%2e%2E"), "é..");
-        assert_eq!(decode("100%%zz%4%+1"), "100%%zz%4%+1");
     }
 
     #[test]

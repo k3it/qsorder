@@ -5,7 +5,7 @@ use crate::{engine::lock, ring::Ring};
 use anyhow::{Result, anyhow, bail};
 use chrono::Utc;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, Sample, SampleFormat, SizedSample};
+use cpal::{ErrorKind, FromSample, Sample, SampleFormat, SizedSample};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -27,6 +27,9 @@ fn find(sel: Option<&str>) -> Result<cpal::Device> {
     }
     let want = sel.to_lowercase();
     let mut hits: Vec<_> = devs.filter(|d| d.to_string().to_lowercase().contains(&want)).collect();
+    if let Some(i) = hits.iter().position(|d| d.to_string() == sel) {
+        return Ok(hits.swap_remove(i)); // a full name wins over names that merely contain it
+    }
     match hits.len() {
         1 => Ok(hits.remove(0)),
         0 => bail!("no input device matching \"{sel}\" (use -q to list)"),
@@ -34,17 +37,15 @@ fn find(sel: Option<&str>) -> Result<cpal::Device> {
     }
 }
 
-fn open(
-    sel: Option<&str>,
-    ring: &Arc<Mutex<Ring>>,
-    secs: u32,
-    failed: mpsc::Sender<Msg>,
-) -> Result<(cpal::Stream, String)> {
+fn open(sel: Option<&str>, ring: &Arc<Mutex<Ring>>, failed: mpsc::Sender<Msg>) -> Result<(cpal::Stream, String)> {
     let dev = find(sel)?;
     let name = dev.to_string();
     let cfg = dev.default_input_config()?;
     let (rate, ch) = (cfg.sample_rate(), cfg.channels() as usize);
-    *lock(ring) = Ring::new(rate, secs);
+    {
+        let mut ring = lock(ring);
+        *ring = Ring::new(rate, ring.secs());
+    }
     let stream = match cfg.sample_format() {
         SampleFormat::I16 => build::<i16>(&dev, cfg.config(), ch, ring, failed),
         SampleFormat::I32 => build::<i32>(&dev, cfg.config(), ch, ring, failed),
@@ -76,6 +77,10 @@ where
             lock(&ring).push(frames, Utc::now());
         },
         move |e| {
+            // These leave the stream running; reopening would throw away the buffered audio.
+            if matches!(e.kind(), ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged) {
+                return log::debug!("audio stream: {e}");
+            }
             log::warn!("audio stream error: {e}");
             failed.send(Msg::Failed).ok();
         },
@@ -97,8 +102,9 @@ pub struct Capture {
     pub device: Arc<Mutex<String>>,
 }
 
-/// Opens the selected device and keeps it open. Fails only if the first open fails.
-pub fn spawn(sel: Option<String>, ring: Arc<Mutex<Ring>>, secs: u32) -> Result<Capture> {
+/// Opens the selected device and keeps it open, retrying while it fails. Also returns the result
+/// of the first attempt.
+pub fn spawn(sel: Option<String>, ring: Arc<Mutex<Ring>>) -> (Capture, Result<()>) {
     let (tx, rx) = mpsc::channel();
     let (first_tx, first_rx) = mpsc::channel();
     let device = Arc::new(Mutex::new(String::new()));
@@ -108,7 +114,7 @@ pub fn spawn(sel: Option<String>, ring: Arc<Mutex<Ring>>, secs: u32) -> Result<C
         let mut first = Some(first_tx);
         let mut stream = None;
         loop {
-            match open(sel.as_deref(), &ring, secs, tx2.clone()) {
+            match open(sel.as_deref(), &ring, tx2.clone()) {
                 Ok((s, name)) => {
                     log::info!("recording from {name}");
                     *lock(&dev) = name;
@@ -119,21 +125,25 @@ pub fn spawn(sel: Option<String>, ring: Arc<Mutex<Ring>>, secs: u32) -> Result<C
                     *lock(&dev) = format!("error: {e:#}");
                     if let Some(f) = first.take() {
                         f.send(Err(e)).ok();
-                        return;
                     }
                 }
             }
             // After a failure retry every 2 s; otherwise wait for a request.
             let msg = if stream.is_some() { rx.recv().ok() } else { rx.recv_timeout(Duration::from_secs(2)).ok() };
             // A failing stream may report several errors; handle everything queued at once.
+            let mut failed = false;
             for m in msg.into_iter().chain(rx.try_iter()) {
-                if let Msg::Select(s) = m {
-                    sel = s;
+                match m {
+                    Msg::Select(s) => sel = s,
+                    Msg::Failed => failed = true,
                 }
             }
             stream = None; // drops (closes) the old stream before reopening
+            if failed {
+                std::thread::sleep(Duration::from_secs(1)); // a device that keeps failing must not spin
+            }
         }
     });
-    first_rx.recv()??;
-    Ok(Capture { tx, device })
+    let first = first_rx.recv().unwrap_or_else(|e| Err(e.into()));
+    (Capture { tx, device }, first)
 }

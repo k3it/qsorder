@@ -9,17 +9,39 @@ pub struct Ring {
     buf: Vec<Frame>,
     written: u64,
     rate: u32,
+    secs: u32,
+    /// First frame number that holds audio (only `grow` moves it).
+    floor: u64,
     anchor: Option<(DateTime<Utc>, u64)>,
 }
 
 impl Ring {
     pub fn new(rate: u32, secs: u32) -> Self {
         let len = (rate as usize * secs as usize).max(1);
-        Self { buf: vec![[0; 2]; len], written: 0, rate, anchor: None }
+        Self { buf: vec![[0; 2]; len], written: 0, rate, secs, floor: 0, anchor: None }
     }
 
     pub fn rate(&self) -> u32 {
         self.rate
+    }
+
+    pub fn secs(&self) -> u32 {
+        self.secs
+    }
+
+    /// Makes room for `secs` seconds, keeping the audio and frame numbers. Never shrinks, so clips
+    /// that are still waiting to be written keep their audio.
+    pub fn grow(&mut self, secs: u32) {
+        if secs <= self.secs {
+            return;
+        }
+        let mut new = Ring::new(self.rate, secs);
+        let len = new.buf.len() as u64;
+        self.floor = self.oldest();
+        for (i, f) in (self.floor..).zip(self.read(self.floor, self.written)) {
+            new.buf[(i % len) as usize] = f;
+        }
+        (self.buf, self.secs) = (new.buf, secs);
     }
 
     /// Total frames ever written (the frame number of the next write).
@@ -29,7 +51,7 @@ impl Ring {
 
     /// Oldest frame number still held.
     pub fn oldest(&self) -> u64 {
-        self.written.saturating_sub(self.buf.len() as u64)
+        self.written.saturating_sub(self.buf.len() as u64).max(self.floor)
     }
 
     /// Appends frames. `now` is the time the last frame was captured, and becomes the clock anchor.
@@ -87,6 +109,20 @@ mod tests {
         assert_eq!(got[0], [15, -15]);
         assert_eq!(got[9], [24, -24]);
         assert_eq!(r.read(20, 22), vec![[20, -20], [21, -21]]);
+    }
+
+    #[test]
+    fn grows_without_losing_audio() {
+        let mut r = Ring::new(10, 1);
+        r.push(ramp(25), Utc::now());
+        r.grow(3);
+        assert_eq!((r.oldest(), r.written(), r.secs()), (15, 25, 3));
+        assert_eq!(r.read(0, 100)[0], [15, -15]);
+        r.push(ramp(22), Utc::now());
+        assert_eq!((r.oldest(), r.written()), (17, 47));
+        assert_eq!(r.read(0, 26), [17, 18, 19, 20, 21, 22, 23, 24, 0].map(|i| [i, -i]));
+        r.grow(1);
+        assert_eq!(r.secs(), 3);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Global Ctrl+Alt+<key> hotkey that saves the current buffer.
 
-use qsorder::engine::Engine;
+use qsorder::engine::{Engine, Level};
 use std::sync::Arc;
 
 /// Registers the hotkey on its own thread. Returns an error message if it cannot work here.
@@ -17,7 +17,7 @@ pub fn spawn(key: char, engine: Arc<Engine>) -> Result<(), String> {
         };
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
             if e.state() == HotKeyState::Pressed {
-                engine.log("HOTKEY pressed".into(), None);
+                engine.log(Level::Info, "HOTKEY pressed".into(), None);
                 engine.record_now();
             }
         }));

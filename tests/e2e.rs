@@ -2,10 +2,7 @@
 //! packets go to the engine, and MP3 files must appear with real audio in them.
 
 use chrono::{TimeDelta, Utc};
-use qsorder::{
-    engine::{Config, Engine},
-    ring::Ring,
-};
+use qsorder::{config::Config, engine::Engine, ring::Ring};
 use std::{
     net::UdpSocket,
     path::PathBuf,
@@ -45,7 +42,7 @@ fn feeder(ring: Arc<Mutex<Ring>>) {
 #[test]
 fn records_qsos_from_udp() {
     let dir = std::env::temp_dir().join(format!("qsorder-e2e-{}", std::process::id()));
-    let cfg = Config { pre: 1, post: 1, so2r: true, station: None, radio: None, dir: dir.clone(), rate: 11025 };
+    let cfg = Config { pre: 1, post: 1, so2r: true, dir: dir.clone(), ..Config::default() };
     let ring = Arc::new(Mutex::new(Ring::new(RATE, cfg.buffer_secs())));
     feeder(Arc::clone(&ring));
     let engine = Engine::new(cfg, ring);
@@ -53,7 +50,7 @@ fn records_qsos_from_udp() {
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = sock.local_addr().unwrap();
     let e = Arc::clone(&engine);
-    thread::spawn(move || e.listen(sock));
+    thread::spawn(move || e.listen(&sock, None));
     thread::sleep(Duration::from_millis(1500)); // build up pre-roll
 
     let now = Utc::now();
@@ -82,7 +79,12 @@ fn records_qsos_from_udp() {
     assert_eq!(files(year_dir("OKOMDX_DX")), 2, "only the two valid QSOs are recorded");
     assert_eq!(files(year_dir("AUDIO")), 1, "record_now writes one HOTKEY clip");
 
-    let log: Vec<String> = engine.events().into_iter().map(|e| e.text).collect();
+    let clips: Vec<_> = engine.events_since(0).into_iter().filter_map(|e| e.clip).collect();
+    assert_eq!(clips.len(), 3);
+    assert!(clips.iter().all(|c| c.path.is_file() && c.secs.is_some_and(|s| s > 1.0)));
+    assert_eq!(engine.pending(), 0);
+
+    let log: Vec<String> = engine.events_since(0).into_iter().map(|e| e.text).collect();
     assert!(log.iter().any(|t| t.contains("OLD1") && t.contains("ignored")), "{log:?}");
     assert!(!log.iter().any(|t| t.contains("SILENT") || t.contains("FAILED")), "{log:?}");
     std::fs::remove_dir_all(dir).ok();

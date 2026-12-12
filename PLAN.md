@@ -1,7 +1,7 @@
 # qsorder 3 — Rust rewrite plan
 
 Goal: one small cross-platform binary that does what qsorder 2.13 does, plus a local
-web GUI. The console mode stays the default. Upload to hamradiomap is out of scope for now.
+web GUI, which opens by default (`-n` for console only). Upload to hamradiomap is out of scope for now.
 
 ## Decisions
 | Topic | Choice | Why |
@@ -48,7 +48,10 @@ src/n1mm.rs     packet + timestamp parsing, filters
 src/audio.rs    cpal capture, device listing
 src/encode.rs   MP3 writer (+ channel selection)
 src/engine.rs   QSO scheduling, hotkey/record-now, continuous writer, status
+src/config.rs   settings: defaults < config file < command line
+src/waterfall.rs  spectrogram columns for the GUI
 src/web.rs      local GUI server;  assets/index.html
+examples/gui_demo.rs  the GUI with synthetic CW and voice
 tests/e2e.rs    synthetic audio + real UDP → MP3 on disk, no sound card needed
 .github/workflows/ci.yml   fmt, clippy, test on Linux/Windows/macOS; release binaries on tags
 ```
@@ -65,7 +68,7 @@ station clocks must be synced (N1MM's time sync or NTP).
 
 ## Later
 Upload to qsorder.hamradiomap.com; Tauri wrapper with tray icon and installers; hotkey on macOS;
-HTTP range requests (seeking in the GUI player); disk-space warning.
+disk-space warning.
 
 ## Progress
 - [x] Plan, scheduled auto-resume
@@ -76,3 +79,4 @@ HTTP range requests (seeking in the GUI player); disk-space warning.
 - [x] e2e test, CI workflow
 - [x] README section, fix the two bugs in legacy Python (missing write, buffer copy)
 - [x] Final review, push
+- [x] OS/2-style GUI: waterfall, player, config console with saved settings
