@@ -121,7 +121,7 @@ def dump_audio(call, contest, mode, freq, qso_time, radio_nr, sampwidth):
     BASENAME = call + "_" + contest + "_" + mode
     BASENAME = BASENAME.replace('/', '-')
     w = wave_file(RATE, freq, BASENAME, qso_time, contest, mode, sampwidth)
-    __data = (b''.join(frames))
+    w.write(b''.join(frames))
     w.close_wave()
 
     # try to convert to mp3
@@ -402,9 +402,10 @@ def main(argslist=None):
 
     # define callback
     def callback(in_data, frame_count, time_info, status):
-        frames.append(in_data)
-        # add code for continous recording here
-        replay_frames.append(in_data)
+        # in_data points into PortAudio's buffer and is only valid during this call: copy it
+        data = bytes(in_data)
+        frames.append(data)
+        replay_frames.append(data)
         # return None, pyaudio.paContinue
 
     stream = sd.RawInputStream(dtype=FORMAT,
