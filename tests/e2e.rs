@@ -21,18 +21,23 @@ fn packet(ts: chrono::DateTime<Utc>, call: &str) -> String {
     PACKET.replace("2016-04-15 02:47:45", &ts.format("%Y-%m-%d %H:%M:%S").to_string()).replace("UT0UM", call)
 }
 
-/// Pushes a 440 Hz tone in 20 ms blocks in real time, as an audio device would.
+/// Pushes a 440 Hz tone at the true wall-clock rate, as an audio device would. Each wake-up
+/// delivers exactly the frames that should exist by `now`, back-filling any the OS overslept
+/// through, so `written` tracks the clock even on a loaded runner where `sleep` overshoots.
 fn feeder(ring: Arc<Mutex<Ring>>) {
     thread::spawn(move || {
+        let start = Utc::now();
         let mut n = 0u64;
         loop {
-            let block = (0..RATE / 50).map(|_| {
+            thread::sleep(Duration::from_millis(20));
+            let now = Utc::now();
+            let target = (now - start).num_milliseconds().max(0) as u64 * RATE as u64 / 1000;
+            let block = (n..target).map(|_| {
                 n += 1;
                 let s = ((n as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin() * 10000.0) as i16;
                 [s, s / 2]
             });
-            ring.lock().unwrap().push(block, Utc::now());
-            thread::sleep(Duration::from_millis(20));
+            ring.lock().unwrap().push(block, now);
         }
     });
 }
