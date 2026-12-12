@@ -42,19 +42,18 @@ impl Ring {
         self.anchor = Some((now, self.written));
     }
 
-    /// Frame number that was (or will be) captured at wall-clock time `t`.
+    /// Frame number that was (or will be) captured at wall-clock time `t`; times before the
+    /// first frame map to 0. `None` until audio has arrived.
     pub fn frame_at(&self, t: DateTime<Utc>) -> Option<u64> {
         let (at, frame) = self.anchor?;
         let delta = (t - at).num_milliseconds() * self.rate as i64 / 1000;
-        u64::try_from(frame as i64 + delta).ok()
+        Some((frame as i64 + delta).max(0) as u64)
     }
 
     /// Copies frames `[from, to)`, clamped to what the ring holds.
     pub fn read(&self, from: u64, to: u64) -> Vec<Frame> {
         let len = self.buf.len() as u64;
-        (from.max(self.oldest())..to.min(self.written))
-            .map(|i| self.buf[(i % len) as usize])
-            .collect()
+        (from.max(self.oldest())..to.min(self.written)).map(|i| self.buf[(i % len) as usize]).collect()
     }
 
     /// Peak level of the last `frames` frames in dBFS.
@@ -99,7 +98,7 @@ mod tests {
         assert_eq!(r.frame_at(t), Some(3000));
         assert_eq!(r.frame_at(t - TimeDelta::seconds(2)), Some(1000));
         assert_eq!(r.frame_at(t + TimeDelta::milliseconds(500)), Some(3500));
-        assert_eq!(r.frame_at(t - TimeDelta::seconds(10)), None);
+        assert_eq!(r.frame_at(t - TimeDelta::seconds(10)), Some(0));
     }
 
     #[test]

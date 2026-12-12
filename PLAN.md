@@ -8,11 +8,11 @@ web GUI. The console mode stays the default. Upload to hamradiomap is out of sco
 |---|---|---|
 | Language | Rust (stable) | small single exe, memory-safe audio path, good cross-platform crates |
 | Audio | `cpal` (WASAPI / ALSA / CoreAudio) | replaces PortAudio; UTF-8 device names |
-| Encoding | `mp3lame-encoder` (LAME linked in) | no external lame.exe; keeps .mp3 output for N1MM playback |
-| Sample rate | device native, mono/stereo i16; LAME picks the output rate | no resampler code |
-| N1MM packets | `roxmltree`, `<contactinfo>` only | edits/deletes (contactreplace/delete) never trigger a recording |
-| GUI | local web page (`tiny_http`, polling JSON), HTML embedded in the binary | no GUI toolkit; any OS browser; Tauri wrapper possible later |
-| Hotkey | `global-hotkey`, behind a cargo feature | console-safe; Linux X11 only |
+| Encoding | `mp3lame-encoder` 0.2 (LAME 3.100 linked in), 32 kbps CBR | no external lame.exe; keeps .mp3 output for N1MM playback |
+| Sample rate | capture at the device rate (any sample format converted to i16); LAME resamples to `-R` (11025) | no resampler code, 2.x file sizes |
+| N1MM packets | `roxmltree`; any packet with call+timestamp except `contactreplace`/`contactdelete` | edits/deletes never trigger; TR4W-style look-alikes work |
+| GUI | local web page (`tiny_http`, polling JSON) on 127.0.0.1, Host check + `X-Qsorder` header on POSTs | no GUI toolkit; any OS browser; Tauri wrapper possible later |
+| Hotkey | `global-hotkey` (default feature); Windows thread with its own message loop, Linux X11; not macOS | macOS needs the main-thread run loop |
 | CLI | `clap` derive, same short flags as 2.x where meaning is unchanged | migration is easy for users |
 
 ## Audio timing (anchored on the N1MM timestamp)
@@ -36,8 +36,9 @@ Delay (= post-roll), buffer, device selection (index **or name substring**), por
 SO2R (radio 1 → left channel mono, radio 2 → right channel mono), station/radio filters,
 duplicate-packet suppression, hotkey dump, continuous hourly recording, same file and folder
 names (N1MM log playback keeps working).
-Changed: `-l/--buffer-length` is replaced by `-b/--pre` (pre-roll seconds, default 25).
-`-R` sample rate is dropped: the device's native rate is used and LAME downsamples.
+Changed: `-b/--pre` (pre-roll seconds, default 25) replaces `-l` (still accepted, hidden: pre = l − d).
+`-i` accepts an index or a unique name substring (cpal indices differ from PortAudio's).
+`-R` is now the MP3 output rate.
 
 ## Layout (target ≲1000 lines of Rust plus tests)
 ```
@@ -52,12 +53,26 @@ tests/e2e.rs    synthetic audio + real UDP → MP3 on disk, no sound card needed
 .github/workflows/ci.yml   fmt, clippy, test on Linux/Windows/macOS; release binaries on tags
 ```
 
+## Contrarian review (applied)
+Applied: explicit MP3 output rate and bitrate (LAME's default would have made files 4× larger); `-R`/`-l`
+kept for compatibility; a Windows hotkey thread with its own message loop; device reconnect after
+failure; per-clip peak dBFS with a SILENT warning; ambiguous device names refused; TR4W-style packets
+accepted; 64 KB UDP buffer; LAME pinned to 3.100; the ring lock is never held while encoding; CBR with
+no VBR tag, so continuous files play even after a crash.
+Rejected: anchoring clips on packet arrival instead of the N1MM timestamp. The owner requires the
+timestamp so audio matches the log the way N1MM's own recorder does. Caveat: in multi-PC setups,
+station clocks must be synced (N1MM's time sync or NTP).
+
+## Later
+Upload to qsorder.hamradiomap.com; Tauri wrapper with tray icon and installers; hotkey on macOS;
+HTTP range requests (seeking in the GUI player); disk-space warning.
+
 ## Progress
 - [x] Plan, scheduled auto-resume
-- [ ] Contrarian review, plan amended
-- [ ] Core: ring, n1mm, encode (+ unit tests)
-- [ ] Audio capture + engine + CLI (console parity)
-- [ ] Web GUI
-- [ ] e2e test, CI workflow
-- [ ] README section, fix the two bugs in legacy Python (missing write, buffer copy)
-- [ ] Final review, push
+- [x] Contrarian review, plan amended
+- [x] Core: ring, n1mm, encode (+ unit tests)
+- [x] Audio capture + engine + CLI (console parity)
+- [x] Web GUI
+- [x] e2e test, CI workflow
+- [x] README section, fix the two bugs in legacy Python (missing write, buffer copy)
+- [x] Final review, push

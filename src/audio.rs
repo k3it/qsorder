@@ -2,11 +2,11 @@
 //! fails (unplugged, driver reset) and switches devices on request.
 
 use crate::{engine::lock, ring::Ring};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use chrono::Utc;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 /// Names of the input devices, in the order `--device <index>` uses.
@@ -34,7 +34,12 @@ fn find(sel: Option<&str>) -> Result<cpal::Device> {
     }
 }
 
-fn open(sel: Option<&str>, ring: &Arc<Mutex<Ring>>, secs: u32, failed: mpsc::Sender<Msg>) -> Result<(cpal::Stream, String)> {
+fn open(
+    sel: Option<&str>,
+    ring: &Arc<Mutex<Ring>>,
+    secs: u32,
+    failed: mpsc::Sender<Msg>,
+) -> Result<(cpal::Stream, String)> {
     let dev = find(sel)?;
     let name = dev.to_string();
     let cfg = dev.default_input_config()?;
@@ -51,7 +56,13 @@ fn open(sel: Option<&str>, ring: &Arc<Mutex<Ring>>, secs: u32, failed: mpsc::Sen
     Ok((stream, format!("{name} ({rate} Hz, {ch} ch)")))
 }
 
-fn build<T>(dev: &cpal::Device, cfg: cpal::StreamConfig, ch: usize, ring: &Arc<Mutex<Ring>>, failed: mpsc::Sender<Msg>) -> Result<cpal::Stream>
+fn build<T>(
+    dev: &cpal::Device,
+    cfg: cpal::StreamConfig,
+    ch: usize,
+    ring: &Arc<Mutex<Ring>>,
+    failed: mpsc::Sender<Msg>,
+) -> Result<cpal::Stream>
 where
     T: SizedSample,
     i16: FromSample<T>,

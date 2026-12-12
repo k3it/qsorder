@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>qsorder</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f5f6f8; --card: #fff; --fg: #1c2230; --muted: #687184; --line: #dde1e7;
+  --accent: #2563eb; --ok: #16a34a; --hot: #eab308; --bad: #dc2626;
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #101317; --card: #191e25; --fg: #e5e8ee; --muted: #8a93a4; --line: #2a313b; --accent: #4f8df7; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); }
+main { max-width: 760px; margin: 0 auto; padding: 16px; display: grid; gap: 12px; }
+header { display: flex; align-items: baseline; justify-content: space-between; }
+h1 { margin: 0; font-size: 22px; letter-spacing: .02em; }
+h2 { display: flex; justify-content: space-between; margin: 0 0 8px; font-size: 12px; font-weight: 600;
+     text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+.row { display: flex; gap: 8px; }
+select, button { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line);
+                 border-radius: 6px; padding: 5px 10px; }
+select { flex: 1; min-width: 0; }
+button { cursor: pointer; }
+button:hover, select:hover { border-color: var(--accent); }
+button:disabled { opacity: .6; cursor: default; }
+#device { margin-top: 6px; color: var(--muted); overflow-wrap: anywhere; }
+.meter { height: 14px; border-radius: 7px; background: var(--bg); border: 1px solid var(--line); overflow: hidden; }
+#bar { height: 100%; width: 0; background: var(--ok); transition: width .2s linear; }
+#bar.hot { background: var(--hot); }
+#bar.clip { background: var(--bad); }
+.scale { display: flex; justify-content: space-between; margin-top: 2px; font-size: 11px; color: var(--muted); }
+.scale, time, #db { font-variant-numeric: tabular-nums; }
+#db { text-transform: none; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 3px 16px; margin: 0; }
+dt { color: var(--muted); }
+dd { margin: 0; overflow-wrap: anywhere; }
+#record { width: 100%; padding: 14px; border: 0; border-radius: 10px; background: var(--bad); color: #fff;
+          font-size: 18px; font-weight: 600; }
+#record small { display: block; font-size: 12px; font-weight: 400; opacity: .85; }
+#record:hover { filter: brightness(1.08); }
+ul { list-style: none; margin: 0; padding: 0; }
+ul:empty::after { content: "Nothing yet."; color: var(--muted); }
+li { padding: 6px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+li:first-child { border-top: 0; }
+time { margin-right: 8px; color: var(--muted); }
+audio { display: block; width: 100%; height: 32px; margin-top: 4px; }
+.err { color: var(--bad); }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>qsorder</h1><span id="conn" class="err"></span></header>
+  <section>
+    <h2>Input device</h2>
+    <div class="row">
+      <select id="inputs" aria-label="Input device"><option value="">System default</option></select>
+      <button id="use">Use</button>
+    </div>
+    <div id="device">…</div>
+  </section>
+  <section>
+    <h2>Level <span id="db"></span></h2>
+    <div class="meter"><div id="bar"></div></div>
+    <div class="scale"><span>-60</span><span>-48</span><span>-36</span><span>-24</span><span>-12</span><span>0 dBFS</span></div>
+  </section>
+  <section><h2>Settings</h2><dl id="config"></dl></section>
+  <button id="record">Record now<small id="span"></small></button>
+  <section><h2>Events</h2><ul id="events"></ul></section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const post = (url, body = '') => fetch(url, { method: 'POST', headers: { 'X-Qsorder': '1' }, body });
+const el = (tag, text, cls) => Object.assign(document.createElement(tag), { textContent: text ?? '', className: cls ?? '' });
+let config = null, items = new Map();
+
+async function loadInputs() {
+  const names = await (await fetch('/api/inputs')).json();
+  $('inputs').replaceChildren(new Option('System default', ''), ...names.map((n, i) => new Option(`${i}: ${n}`, i)));
+}
+
+function showConfig(c) {
+  const filters = [c.station != null && `station ${c.station}`, c.radio != null && `radio ${c.radio}`];
+  const rows = {
+    'Pre / post roll': `${c.pre} s / ${c.post} s`,
+    'SO2R': c.so2r ? 'on (radio 1 left, radio 2 right)' : 'off',
+    'Filters': filters.filter(Boolean).join(', ') || 'none',
+    'Output folder': c.dir,
+    'MP3 rate': `${c.rate} Hz`,
+  };
+  $('config').replaceChildren(...Object.entries(rows).flatMap(([k, v]) => [el('dt', k), el('dd', v)]));
+  $('span').textContent = `saves the last ${c.pre + c.post} s`;
+}
+
+function eventItem(e) {
+  const li = el('li', '', /^FAILED|SILENT\?/.test(e.text) ? 'err' : '');
+  li.append(el('time', e.time), e.text);
+  if (e.file) {
+    const audio = Object.assign(document.createElement('audio'), { controls: true, preload: 'none' });
+    audio.src = '/files/' + e.file.split('/').map(encodeURIComponent).join('/');
+    li.append(audio);
+  }
+  return li;
+}
+
+// Reuses existing <li> nodes (and their <audio> players) keyed by time + text.
+function showEvents(events) {
+  const next = new Map(), seen = {};
+  for (const e of events) {
+    const base = e.time + '\n' + e.text, key = base + '\n' + (seen[base] = (seen[base] ?? 0) + 1);
+    next.set(key, items.get(key) ?? eventItem(e));
+  }
+  const nodes = [...next.values()], list = $('events');
+  if (nodes.length !== list.children.length || nodes.some((n, i) => list.children[i] !== n)) list.replaceChildren(...nodes);
+  items = next;
+}
+
+function showLevel(db) {
+  const clamped = Math.max(-60, Math.min(0, db));
+  $('bar').style.width = `${(clamped + 60) / 60 * 100}%`;
+  $('bar').className = clamped > -3 ? 'clip' : clamped > -12 ? 'hot' : '';
+  $('db').textContent = db <= -90 ? 'silence' : `${db.toFixed(0)} dBFS`;
+}
+
+async function poll() {
+  try {
+    const s = await (await fetch('/api/status')).json();
+    $('device').textContent = s.device;
+    $('device').classList.toggle('err', s.device.startsWith('error'));
+    showLevel(s.level_db);
+    if (!config) showConfig(config = s.config);
+    showEvents(s.events);
+    $('conn').textContent = '';
+  } catch {
+    $('conn').textContent = 'disconnected';
+  }
+  setTimeout(poll, 250);
+}
+
+$('use').onclick = () => post('/api/device', $('inputs').value);
+$('record').onclick = async () => {
+  $('record').disabled = true;
+  try { await post('/api/record'); } finally { setTimeout(() => $('record').disabled = false, 1000); }
+};
+loadInputs().catch(() => {});
+poll();
+</script>
+</body>
+</html>

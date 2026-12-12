@@ -1,8 +1,8 @@
 //! Streaming MP3 writer.
 
 use crate::ring::Frame;
-use anyhow::{anyhow, Result};
-use mp3lame_encoder::{Bitrate, Builder, DualPcm, Encoder, FlushNoGap, Id3Tag, MonoPcm, Mode};
+use anyhow::{Result, anyhow};
+use mp3lame_encoder::{Bitrate, Builder, DualPcm, Encoder, FlushNoGap, Id3Tag, Mode, MonoPcm};
 use std::{fs::File, io::Write, num::NonZeroU32, path::Path};
 
 /// Which input channels go into the file. SO2R uses one channel per radio.
@@ -72,7 +72,15 @@ impl Mp3 {
 }
 
 /// Writes a complete clip in one go.
-pub fn write_clip(path: &Path, rate: u32, out_rate: u32, ch: Channels, frames: &[Frame], title: &str, year: &str) -> Result<()> {
+pub fn write_clip(
+    path: &Path,
+    rate: u32,
+    out_rate: u32,
+    ch: Channels,
+    frames: &[Frame],
+    title: &str,
+    year: &str,
+) -> Result<()> {
     let mut mp3 = Mp3::create(path, rate, out_rate, ch, title, year)?;
     for chunk in frames.chunks(rate as usize) {
         mp3.write(chunk)?;

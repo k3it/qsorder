@@ -58,11 +58,7 @@ pub fn parse_time(s: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         .collect::<Option<_>>()?;
     let [a, b, c, h, m, sec] = n[..] else { return None };
     let year = |y: u32| if y < 100 { y + 2000 } else { y } as i32;
-    let candidates = if a > 999 {
-        vec![(year(a), b, c)]
-    } else {
-        vec![(year(c), a, b), (year(c), b, a)]
-    };
+    let candidates = if a > 999 { vec![(year(a), b, c)] } else { vec![(year(c), a, b), (year(c), b, a)] };
     candidates
         .into_iter()
         .filter_map(|(y, mo, d)| NaiveDate::from_ymd_opt(y, mo, d)?.and_hms_opt(h, m, sec))

@@ -1,9 +1,9 @@
 //! Turns N1MM packets and manual triggers into MP3 clips; optional continuous recording.
 
 use crate::{
-    encode::{write_clip, Channels, Mp3},
+    encode::{Channels, Mp3, write_clip},
     n1mm::{self, Contact, Dedup},
-    ring::{peak_db, Ring},
+    ring::{Ring, peak_db},
 };
 use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::Serialize;
@@ -223,11 +223,11 @@ impl Engine {
                     Err(e) => self.log(format!("continuous: {e:#}"), None),
                 }
             }
-            if let Some((mp3, ..)) = cur.as_mut() {
-                if let Err(e) = mp3.write(&frames) {
-                    self.log(format!("continuous: {e:#}"), None);
-                    cur = None;
-                }
+            if let Some((mp3, ..)) = cur.as_mut()
+                && let Err(e) = mp3.write(&frames)
+            {
+                self.log(format!("continuous: {e:#}"), None);
+                cur = None;
             }
         }
     }
