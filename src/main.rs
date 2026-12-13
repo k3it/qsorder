@@ -44,7 +44,7 @@ struct Args {
     /// UDP port the logger broadcasts to [default: 12060].
     #[arg(short = 'P', long)]
     port: Option<u16>,
-    /// Output directory [default: the current directory].
+    /// Output directory [default: the folder the qsorder executable is in].
     #[arg(short, long)]
     path: Option<PathBuf>,
     /// SO2R: radio 1 QSOs from the left channel, radio 2 from the right (mono files).
@@ -65,7 +65,7 @@ struct Args {
     /// Config file [default: qsorder/config.json in the user's application data folder].
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Write a debug log to qsorder-debug-log.txt.
+    /// Write a debug log to qsorder-debug-log.txt, next to the config file.
     #[arg(short = 'D', long)]
     debug: bool,
 }
@@ -111,10 +111,18 @@ fn main() -> Result<()> {
     }
     let c = store.effective()?;
 
+    // Next to the config file: the current directory may not be writable (often C:\Windows\System32).
+    let debug_log = store.file.with_file_name("qsorder-debug-log.txt");
     let mut log = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"));
+    let mut log_failed = None;
     if c.debug {
-        let file = std::fs::File::create("qsorder-debug-log.txt")?;
-        log.filter_module("qsorder", log::LevelFilter::Debug).target(env_logger::Target::Pipe(Box::new(file)));
+        let dir = debug_log.parent().map_or(Ok(()), std::fs::create_dir_all);
+        match dir.and_then(|()| std::fs::File::create(&debug_log)) {
+            Ok(file) => {
+                log.filter_module("qsorder", log::LevelFilter::Debug).target(env_logger::Target::Pipe(Box::new(file)));
+            }
+            Err(e) => log_failed = Some(format!("no debug log: {}: {e}", debug_log.display())),
+        }
     }
     log.init();
 
@@ -148,8 +156,15 @@ fn main() -> Result<()> {
     if c.continuous {
         println!("  continuous hourly files in AUDIO_<year>/");
     }
-    if let Some(w) = warning {
+    if c.debug && log_failed.is_none() {
+        println!("  debug log  {}", debug_log.display());
+    }
+    for w in [warning, log_failed].into_iter().flatten() {
         engine.log(Level::Warn, w, None);
+    }
+    let e = Arc::clone(&engine);
+    if let Err(err) = on_terminate(move || e.shutdown(true)) {
+        engine.log(Level::Warn, format!("Ctrl+C will not save waiting clips: {err:#}"), None);
     }
 
     if gui {
@@ -198,6 +213,57 @@ fn bind_gui(port: u16, restarted: bool) -> Result<Server> {
         }
     }
     Err(anyhow!("no free GUI port from {port} up, pick another with --gui-port: {}", last.expect("tried one")))
+}
+
+/// On Ctrl+C, a closed console window, logoff or system shutdown, runs `f` (saving what can be
+/// saved quickly) and exits. A second Ctrl+C exits at once.
+#[cfg(unix)]
+fn on_terminate(f: impl Fn() + Send + Sync + 'static) -> Result<()> {
+    let f = Arc::new(f);
+    let mut first = true;
+    ctrlc::set_handler(move || {
+        if std::mem::take(&mut first) {
+            let f = Arc::clone(&f);
+            thread::spawn(move || {
+                f();
+                std::process::exit(0);
+            });
+        } else {
+            std::process::exit(130);
+        }
+    })?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn on_terminate(f: impl Fn() + Send + Sync + 'static) -> Result<()> {
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    };
+    use windows_sys::Win32::{Foundation::BOOL, System::Console::SetConsoleCtrlHandler};
+    static HANDLER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    // Windows calls this on a thread of its own and, for a closed window, waits about 5 s.
+    unsafe extern "system" fn handler(_event: u32) -> BOOL {
+        if !STARTED.swap(true, Ordering::SeqCst)
+            && let Some(f) = HANDLER.get()
+        {
+            f();
+        }
+        std::process::exit(0)
+    }
+    HANDLER.set(Box::new(f)).map_err(|_| anyhow!("already set"))?;
+    // SAFETY: `handler` has the signature Windows expects and only touches statics.
+    if unsafe { SetConsoleCtrlHandler(Some(handler), 1) } == 0 {
+        bail!(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn on_terminate(_f: impl Fn() + Send + Sync + 'static) -> Result<()> {
+    Ok(())
 }
 
 /// Opens the GUI as a normal tab in the user's default browser.

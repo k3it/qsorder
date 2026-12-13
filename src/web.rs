@@ -14,11 +14,11 @@ use std::{
     io::{Cursor, Read, Seek, SeekFrom},
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
@@ -38,13 +38,17 @@ pub struct Gui {
     /// Tells the page that it is talking to a new process.
     boot: u64,
     restarting: AtomicBool,
+    exiting: AtomicBool,
+    /// One settings change at a time, so the running settings always match the saved ones.
+    saving: Mutex<()>,
 }
 
 impl Gui {
     pub fn new(engine: Arc<Engine>, capture: Capture, store: Store) -> Arc<Self> {
         let boot = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let started = engine.cfg();
-        Arc::new(Self { engine, capture, store, started, boot, restarting: AtomicBool::new(false) })
+        let (restarting, exiting, saving) = (AtomicBool::new(false), AtomicBool::new(false), Mutex::new(()));
+        Arc::new(Self { engine, capture, store, started, boot, restarting, exiting, saving })
     }
 
     /// Serves forever. Each request gets its own thread so a slow audio download never stalls
@@ -83,6 +87,7 @@ impl Gui {
                     "level_db": level_db,
                     "pending": self.engine.pending(),
                     "restarting": self.restarting.load(Ordering::SeqCst),
+                    "exiting": self.exiting.load(Ordering::SeqCst),
                     "events": self.engine.events_since(number("since")),
                 })))
             }
@@ -125,13 +130,13 @@ impl Gui {
                 }
             }
             (true, "/api/exit") => {
-                let me = Arc::clone(self);
-                thread::spawn(move || {
-                    while me.engine.pending() > 0 {
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                    std::process::exit(0);
-                });
+                if !self.exiting.swap(true, Ordering::SeqCst) {
+                    let me = Arc::clone(self);
+                    thread::spawn(move || {
+                        me.engine.shutdown(false);
+                        std::process::exit(0);
+                    });
+                }
                 req.respond(Response::empty(204))
             }
             (true, "/api/restart") => {
@@ -166,6 +171,7 @@ impl Gui {
     }
 
     fn update(&self, body: &str) -> anyhow::Result<()> {
+        let _one_at_a_time = lock(&self.saving);
         let old = self.engine.cfg();
         let new = self.store.update(&serde_json::from_str(body)?)?;
         let device = (new.device != old.device).then(|| new.device.clone());
@@ -176,16 +182,10 @@ impl Gui {
         Ok(())
     }
 
-    /// Replaces this process with a fresh one, once no clip is waiting to be written.
+    /// Replaces this process with a fresh one, once waiting clips are written and the hourly
+    /// file has ended.
     fn restart(&self) {
-        while self.engine.pending() > 0 {
-            thread::sleep(Duration::from_millis(100));
-        }
-        if self.engine.cfg().continuous {
-            // Lets the hourly file end cleanly.
-            self.engine.set_cfg(Config { continuous: false, ..self.engine.cfg() });
-            thread::sleep(Duration::from_millis(1500));
-        }
+        self.engine.shutdown(false);
         let err = match std::env::current_exe() {
             Ok(exe) => {
                 let mut cmd = std::process::Command::new(exe);
@@ -194,6 +194,7 @@ impl Gui {
             }
             Err(e) => e,
         };
+        self.engine.resume();
         self.restarting.store(false, Ordering::SeqCst);
         self.engine.log(crate::engine::Level::Error, format!("restart failed: {err}"), None);
     }
@@ -222,16 +223,15 @@ fn replace_process(mut cmd: std::process::Command) -> std::io::Error {
 #[cfg(windows)]
 fn pick_folder(start: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
-    // FolderBrowserDialog needs a single-threaded apartment, so run PowerShell with -STA.
-    let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms | Out-Null; \
+    // FolderBrowserDialog needs a single-threaded apartment, so run PowerShell with -STA. The
+    // start folder goes in through the environment: no quoting can break the script.
+    let script = "Add-Type -AssemblyName System.Windows.Forms | Out-Null; \
          $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-         $d.Description = 'qsorder output folder'; $d.SelectedPath = '{}'; \
-         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($d.SelectedPath) }}",
-        start.replace('\'', "''"),
-    );
+         $d.Description = 'qsorder output folder'; $d.SelectedPath = $env:QSORDER_START; \
+         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }";
     let out = std::process::Command::new("powershell")
-        .args(["-STA", "-NoProfile", "-NonInteractive", "-Command", &script])
+        .args(["-STA", "-NoProfile", "-NonInteractive", "-Command", script])
+        .env("QSORDER_START", start)
         .creation_flags(0x08000000) // CREATE_NO_WINDOW: no flashing console
         .output()
         .ok()?;

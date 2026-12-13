@@ -533,7 +533,9 @@ async function pollStatus() {
       }
       if (s.events.length) { if (atEnd) log.scrollTop = log.scrollHeight; showPlayer(); }
       $('conn').className = 'grow dim';
-      $('conn').textContent = s.restarting ? 'Restarting as soon as waiting clips are saved…' : `v${s.version} · listening on UDP port ${config.port}`;
+      $('conn').textContent = s.exiting ? 'Quitting as soon as waiting clips are saved…'
+        : s.restarting ? 'Restarting as soon as waiting clips are saved…'
+        : `v${s.version} · listening on UDP port ${config.port}`;
     } catch {
       $('conn').className = 'grow bad';
       $('conn').textContent = 'Not connected: qsorder is not running';
@@ -569,7 +571,7 @@ const GROUPS = {
   'Application': [
     { name: 'hot_key', label: 'Hotkey', type: 'text', prefix: 'Ctrl+Alt+', maxLength: 1, restart: true },
     { ...num('gui_port', 'GUI port', '', '', 65535), restart: true },
-    { name: 'debug', label: 'Debug log', type: 'checkbox', hint: 'Writes qsorder-debug-log.txt.', restart: true },
+    { name: 'debug', label: 'Debug log', type: 'checkbox', hint: 'Writes qsorder-debug-log.txt next to the settings file.', restart: true },
   ],
 };
 const FIELDS = Object.values(GROUPS).flat();

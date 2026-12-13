@@ -12,14 +12,22 @@ pub struct Contact {
     pub station: u32,
     pub radio: u32,
     pub time: DateTime<Utc>,
+    /// False when another networked N1MM computer relays a contact logged elsewhere.
+    pub original: bool,
 }
 
+/// N1MM broadcasts that are not new contacts. Some of them (call lookups, score reports)
+/// also carry a call and a timestamp.
+const NOT_CONTACTS: [&str; 7] =
+    ["contactreplace", "contactdelete", "lookupinfo", "dynamicresults", "spot", "radioinfo", "appinfo"];
+
 /// Parses a new-contact packet: N1MM's `<contactinfo>` or a look-alike from another logger.
-/// Edits, deletes, radio info and junk yield `None`.
+/// Edits, deletes, lookups, scores, spots, radio info and junk yield `None`. Like 2.x, a contact
+/// needs a call, my call, band and mode.
 pub fn parse(xml: &str, now: DateTime<Utc>) -> Option<Contact> {
     let doc = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}')).ok()?;
     let root = doc.root_element();
-    if ["contactreplace", "contactdelete"].contains(&root.tag_name().name()) {
+    if NOT_CONTACTS.iter().any(|t| root.tag_name().name().eq_ignore_ascii_case(t)) {
         return None;
     }
     let get = |tag: &str| {
@@ -31,24 +39,25 @@ pub fn parse(xml: &str, now: DateTime<Utc>) -> Option<Contact> {
             .to_string()
     };
     let num = |tag: &str| get(tag).parse().unwrap_or(0);
-    let call = get("call");
-    if call.is_empty() {
+    let (call, mycall, mode, band) = (get("call"), get("mycall"), get("mode"), get("band"));
+    if [&call, &mycall, &mode, &band].iter().any(|v| v.is_empty()) {
         return None;
     }
     Some(Contact {
         call,
-        mycall: get("mycall"),
-        mode: get("mode"),
-        band: get("band"),
+        mycall,
+        mode,
+        band,
         contest: get("contestname"),
         station: num("NetworkedCompNr"),
         radio: num("radionr"),
         time: parse_time(&get("timestamp"), now)?,
+        original: !get("IsOriginal").eq_ignore_ascii_case("false"),
     })
 }
 
 /// Parses N1MM timestamps whatever the Windows locale: `2016-04-15 02:47:45`,
-/// `15.04.2016 02.47.45`, `4/15/16 2:47:45`... Ambiguous day/month orders resolve to the
+/// `15.04.2016 02.47.45`, `4/15/16 2:47:45 PM`... Ambiguous day/month orders resolve to the
 /// candidate closest to `now`. Timestamps are UTC.
 pub fn parse_time(s: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let n: Vec<u32> = s
@@ -57,6 +66,13 @@ pub fn parse_time(s: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         .map(|p| p.parse().ok())
         .collect::<Option<_>>()?;
     let [a, b, c, h, m, sec] = n[..] else { return None };
+    // 12-hour clocks: `2:47:45 PM`, `2:47:45 p.m.`
+    let letters: String = s.chars().filter(char::is_ascii_alphabetic).collect::<String>().to_ascii_lowercase();
+    let h = match (h, letters.as_str()) {
+        (1..=11, "pm") => h + 12,
+        (12, "am") => 0,
+        _ => h,
+    };
     let year = |y: u32| if y < 100 { y + 2000 } else { y } as i32;
     let candidates = if a > 999 { vec![(year(a), b, c)] } else { vec![(year(c), a, b), (year(c), b, a)] };
     candidates
@@ -102,15 +118,26 @@ mod tests {
         assert_eq!((c.mode.as_str(), c.band.as_str()), ("CW", "14"));
         assert_eq!((c.contest.as_str(), c.station, c.radio), ("OKOMDX_DX", 0, 1));
         assert_eq!(c.time, at("2016-04-15T02:47:45Z"));
+        assert!(c.original);
+        let relayed = parse(&PACKET.replace("<IsOriginal>True", "<IsOriginal>False"), Utc::now()).unwrap();
+        assert!(!relayed.original);
     }
 
     #[test]
     fn rejects_other_packets() {
         let now = Utc::now();
-        assert!(parse(&PACKET.replace("contactinfo", "contactreplace"), now).is_none());
+        for root in ["contactreplace", "contactdelete", "lookupinfo", "dynamicresults"] {
+            assert!(parse(&PACKET.replace("contactinfo", root), now).is_none(), "{root}");
+        }
+        // N1MM's score report carries the station's own call and a timestamp.
+        let score = "<dynamicresults><contest>CQ-WW-CW</contest><call>K3IT</call><ops>K3IT</ops>\
+                     <score>1234</score><timestamp>2016-04-15 02:47:45</timestamp></dynamicresults>";
+        assert!(parse(score, now).is_none());
+        assert!(parse(&score.replace("dynamicresults", "scorereport"), now).is_none(), "needs mycall, band, mode");
         assert!(parse("<RadioInfo><Freq>1</Freq></RadioInfo>", now).is_none());
         assert!(parse("garbage", now).is_none());
         assert!(parse(&PACKET.replace("2016-04-15 02:47:45", "blah"), now).is_none());
+        assert!(parse(&PACKET.replace("<mycall>K3IT</mycall>", "<mycall></mycall>"), now).is_none());
     }
 
     #[test]
@@ -121,6 +148,14 @@ mod tests {
             assert_eq!(parse_time(s, now), Some(want), "{s}");
         }
         assert_eq!(parse_time("13/5/2024 1:2:3", now), Some(at("2024-05-13T01:02:03Z")));
+        for (s, want) in [
+            ("3/5/2024 11:59:30 AM", "2024-03-05T11:59:30Z"),
+            ("3/5/2024 1:02:03 PM", "2024-03-05T13:02:03Z"),
+            ("3/5/2024 12:00:00 p.m.", "2024-03-05T12:00:00Z"),
+            ("3/5/2024 12:30:00 AM", "2024-03-05T00:30:00Z"),
+        ] {
+            assert_eq!(parse_time(s, now), Some(at(want)), "{s}");
+        }
         assert_eq!(parse_time("2024-03-05", now), None);
     }
 

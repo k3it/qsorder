@@ -4,21 +4,21 @@ use crate::{
     config::Config,
     encode::{Channels, Mp3, write_clip},
     n1mm::{self, Contact, Dedup},
-    ring::{Ring, peak_db},
+    ring::{Frame, Ring, peak_db},
 };
 use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::Serialize;
 use std::{
-    collections::VecDeque,
-    io::ErrorKind,
+    collections::{HashSet, VecDeque},
+    io::{ErrorKind, Write},
     net::UdpSocket,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -30,7 +30,7 @@ pub enum Level {
 }
 
 /// A recording, as listed in the GUI.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Clip {
     pub call: String,
     pub band: String,
@@ -54,6 +54,11 @@ pub struct Event {
 }
 
 const MAX_EVENTS: usize = 500;
+/// N1MM timestamps are whole seconds, so a QSO may look up to a second older than it is. Also
+/// allows for small clock differences between networked PCs.
+const CLOCK_SLACK: i64 = 2;
+/// How long shutting down may take when the console is closed (Windows allows about 5 s).
+const QUICK_EXIT: Duration = Duration::from_secs(2);
 
 pub struct Engine {
     cfg: Mutex<Config>,
@@ -61,6 +66,17 @@ pub struct Engine {
     events: Mutex<VecDeque<Event>>,
     dedup: Mutex<Dedup>,
     pending: AtomicUsize,
+    /// Files being written, so two clips never share a name.
+    writing: Mutex<HashSet<PathBuf>>,
+    /// Set when quitting: waiting clips save at once with the audio captured so far.
+    flush: Mutex<bool>,
+    wake: Condvar,
+    /// No new clips are started (quitting or restarting).
+    closing: AtomicBool,
+    /// Continuous recording is asked to end its file and pause, and confirms with `paused`.
+    hold: AtomicBool,
+    paused: AtomicBool,
+    continuous_running: AtomicBool,
 }
 
 /// Locks a mutex even if another thread panicked while holding it.
@@ -96,6 +112,13 @@ impl Engine {
             events: Mutex::default(),
             dedup: Mutex::default(),
             pending: AtomicUsize::new(0),
+            writing: Mutex::default(),
+            flush: Mutex::new(false),
+            wake: Condvar::new(),
+            closing: AtomicBool::new(false),
+            hold: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            continuous_running: AtomicBool::new(false),
         })
     }
 
@@ -105,7 +128,16 @@ impl Engine {
 
     /// Applies new settings right away (except those only read at startup).
     pub fn set_cfg(&self, cfg: Config) {
-        lock(&self.ring).grow(cfg.buffer_secs());
+        let secs = cfg.buffer_secs();
+        let rate = {
+            let ring = lock(&self.ring);
+            (ring.secs() < secs).then(|| ring.rate())
+        };
+        if let Some(rate) = rate {
+            // The new buffer is made outside the lock, so the capture callback waits only for the copy.
+            let buf = Ring::buffer(rate, secs);
+            lock(&self.ring).grow_into(buf, secs);
+        }
         *lock(&self.cfg) = cfg;
     }
 
@@ -117,7 +149,8 @@ impl Engine {
     /// Prints a console line and keeps it for the GUI.
     pub fn log(&self, level: Level, text: String, clip: Option<Clip>) {
         let time = Utc::now().format("%m-%d %H:%M:%S").to_string();
-        println!("{time} {text}");
+        // Not println!, which panics (and so aborts) when the console is gone.
+        writeln!(std::io::stdout(), "{time} {text}").ok();
         let mut ev = lock(&self.events);
         if ev.len() == MAX_EVENTS {
             ev.pop_front();
@@ -148,12 +181,16 @@ impl Engine {
         let cfg = self.cfg();
         let what = format!("{} {} {}", c.call, c.band, c.mode);
         let age = (now - c.time).num_seconds();
-        if cfg.station.is_some_and(|s| s != c.station) {
+        if !c.original {
+            // Networked N1MM computers pass on each other's contacts; the audio here is not theirs.
+            self.log(Level::Info, format!("{what} ignored: relayed from station {}", c.station), None);
+        } else if cfg.station.is_some_and(|s| s != c.station) {
             self.log(Level::Info, format!("{what} ignored: station {}", c.station), None);
         } else if cfg.radio.is_some_and(|r| r != c.radio) {
             self.log(Level::Info, format!("{what} ignored: radio {}", c.radio), None);
-        } else if age.abs() > cfg.post as i64 {
-            self.log(Level::Warn, format!("{what} ignored: logged {age}s from now, check the PC clock"), None);
+        } else if age.abs() > cfg.post as i64 + CLOCK_SLACK {
+            let when = if age > 0 { format!("{age}s ago") } else { format!("{}s in the future", -age) };
+            self.log(Level::Warn, format!("{what} ignored: logged {when}, check the PC clock"), None);
         } else {
             let ch = match (cfg.so2r, c.radio) {
                 (true, 1) => Channels::Left,
@@ -179,6 +216,7 @@ impl Engine {
             station: 0,
             radio: 0,
             time: now,
+            original: true,
         };
         let start = now - TimeDelta::seconds((cfg.pre + cfg.post) as i64);
         self.clip(start, now, c, Channels::Stereo);
@@ -186,24 +224,22 @@ impl Engine {
 
     /// Writes `[start, end)` to the contact's file once the wall clock has passed `end`.
     fn clip(self: &Arc<Self>, start: DateTime<Utc>, end: DateTime<Utc>, c: Contact, ch: Channels) {
+        if self.closing.load(Ordering::SeqCst) {
+            self.log(Level::Warn, format!("{} not recorded: qsorder is shutting down", c.call), None);
+            return;
+        }
         let me = Arc::clone(self);
         let rel = clip_path(&c);
         self.pending.fetch_add(1, Ordering::SeqCst);
         thread::spawn(move || {
             // Half a second of margin so the capture callback has delivered `end`.
-            let wait = end + TimeDelta::milliseconds(500) - Utc::now();
-            thread::sleep(wait.to_std().unwrap_or_default());
-            let (frames, rate) = {
-                let ring = lock(&me.ring);
-                match (ring.frame_at(start), ring.frame_at(end)) {
-                    (Some(a), Some(b)) => (ring.read(a, b), ring.rate()),
-                    _ => (Vec::new(), ring.rate()),
-                }
-            };
+            me.nap((end + TimeDelta::milliseconds(500) - Utc::now()).to_std().unwrap_or_default());
+            let (frames, rate) = me.read_span(start, end);
             let secs = frames.len() as f32 / rate as f32;
             let db = peak_db(&frames);
             let cfg = me.cfg();
-            let path = cfg.dir.join(&rel);
+            let path = me.claim(cfg.dir.join(&rel));
+            let shown = path.strip_prefix(&cfg.dir).unwrap_or(&path).display().to_string();
             let silent = db < -60.0;
             let warn = if silent { " SILENT? check the input device" } else { "" };
             let title = rel.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -212,18 +248,99 @@ impl Engine {
             } else {
                 write_clip(&path, rate, cfg.rate, ch, &frames, &title, &end.year().to_string())
             };
+            lock(&me.writing).remove(&path);
             match res {
                 Ok(()) => {
                     let level = if silent { Level::Warn } else { Level::Info };
-                    let text = format!("saved {secs:.0}s peak {db:.0} dBFS{warn} {}", rel.display());
+                    let text = format!("saved {secs:.0}s peak {db:.0} dBFS{warn} {shown}");
                     let (call, band, mode, contest) = (c.call, c.band, c.mode, c.contest);
                     let clip = Clip { call, band, mode, contest, secs: Some(secs), peak_db: Some(db), path };
                     me.log(level, text, Some(clip));
                 }
-                Err(e) => me.log(Level::Error, format!("FAILED {}: {e:#}", rel.display()), None),
+                Err(e) => me.log(Level::Error, format!("FAILED {shown}: {e:#}"), None),
             }
             me.pending.fetch_sub(1, Ordering::SeqCst);
         });
+    }
+
+    /// Sleeps for `d`, or until `flush` is called.
+    fn nap(&self, d: Duration) {
+        drop(self.wake.wait_timeout_while(lock(&self.flush), d, |flush| !*flush));
+    }
+
+    /// Copies the audio captured between `start` and `end`, a couple of seconds at a time, so
+    /// the capture callback never waits long for the ring.
+    fn read_span(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> (Vec<Frame>, u32) {
+        let (mut from, to, rate, id) = {
+            let ring = lock(&self.ring);
+            match (ring.frame_at(start), ring.frame_at(end)) {
+                (Some(a), Some(b)) => (a, b.min(ring.written()), ring.rate(), ring.id()),
+                _ => return (Vec::new(), ring.rate()),
+            }
+        };
+        let mut frames = Vec::with_capacity(to.saturating_sub(from) as usize);
+        while from < to {
+            let ring = lock(&self.ring);
+            if ring.id() != id {
+                break; // the device switched to another rate meanwhile
+            }
+            from = from.max(ring.oldest());
+            let chunk = ring.read(from, to.min(from + 2 * rate as u64));
+            drop(ring);
+            if chunk.is_empty() {
+                break;
+            }
+            from += chunk.len() as u64;
+            frames.extend(chunk);
+        }
+        (frames, rate)
+    }
+
+    /// Reserves `path`, or `<name>_2.mp3`, `<name>_3.mp3`... if it exists or another clip is
+    /// writing it (two clips in the same second). Release it from `writing` when done.
+    fn claim(&self, path: PathBuf) -> PathBuf {
+        let mut writing = lock(&self.writing);
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let mut pick = path.clone();
+        for n in 2.. {
+            if !writing.contains(&pick) && !pick.exists() {
+                break;
+            }
+            pick = path.with_file_name(format!("{stem}_{n}.mp3"));
+        }
+        writing.insert(pick.clone());
+        pick
+    }
+
+    /// Gets ready to quit. Starts no new clips; waits for the waiting ones, or with `quick` saves
+    /// them at once with the audio captured so far (for up to a couple of seconds); then ends the
+    /// continuous file cleanly. `resume` undoes it.
+    pub fn shutdown(&self, quick: bool) {
+        self.closing.store(true, Ordering::SeqCst);
+        if quick {
+            *lock(&self.flush) = true;
+            self.wake.notify_all();
+        }
+        let until = Instant::now() + QUICK_EXIT;
+        while self.pending() > 0 && (!quick || Instant::now() < until) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        self.hold.store(true, Ordering::SeqCst);
+        let until = Instant::now() + QUICK_EXIT;
+        while self.continuous_running.load(Ordering::SeqCst)
+            && !self.paused.load(Ordering::SeqCst)
+            && Instant::now() < until
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Carries on after `shutdown` (a restart that failed).
+    pub fn resume(&self) {
+        *lock(&self.flush) = false;
+        self.closing.store(false, Ordering::SeqCst);
+        self.paused.store(false, Ordering::SeqCst);
+        self.hold.store(false, Ordering::SeqCst);
     }
 
     /// Receives logger packets forever on the configured port, following changes to it.
@@ -257,7 +374,7 @@ impl Engine {
         while port.is_none_or(|p| p == lock(&self.cfg).port) {
             match sock.recv(&mut buf) {
                 Ok(n) => self.on_packet(&buf[..n], Utc::now()),
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
                 Err(e) => log::warn!("udp: {e}"),
             }
         }
@@ -265,38 +382,43 @@ impl Engine {
 
     /// While enabled, records everything into hourly files under `AUDIO_<year>/`. Runs forever.
     pub fn continuous(self: &Arc<Self>) {
+        self.continuous_running.store(true, Ordering::SeqCst);
         let fail = |e: anyhow::Error| self.log(Level::Error, format!("continuous: {e:#}"), None);
         let mut cur: Option<(Mp3, u32, u32)> = None; // encoder, hour, rate
-        let mut cursor = lock(&self.ring).written();
+        let (mut ring_id, mut cursor) = {
+            let ring = lock(&self.ring);
+            (ring.id(), ring.written())
+        };
         loop {
-            thread::sleep(Duration::from_secs(1));
-            let (now, cfg) = (Utc::now(), self.cfg());
-            if !cfg.continuous {
-                cursor = lock(&self.ring).written();
-                if let Some((mp3, ..)) = cur.take() {
-                    mp3.finish().unwrap_or_else(fail);
-                    self.log(Level::Info, "continuous: stopped".into(), None);
+            // Once a second, or at once when asked to pause.
+            for _ in 0..10 {
+                if self.hold.load(Ordering::SeqCst) && !self.paused.load(Ordering::SeqCst) {
+                    break;
                 }
-                continue;
+                thread::sleep(Duration::from_millis(100));
             }
+            let (now, cfg) = (Utc::now(), self.cfg());
+            let held = self.hold.load(Ordering::SeqCst);
+            let on = cfg.continuous && !held;
             let (frames, rate, oldest) = {
                 let ring = lock(&self.ring);
-                if ring.written() < cursor {
-                    cursor = ring.written(); // device switched, ring was replaced
+                if ring.id() != ring_id {
+                    (ring_id, cursor) = (ring.id(), ring.oldest()); // device switched to another rate
                 }
-                let f = ring.read(cursor, ring.written());
-                (f, ring.rate(), ring.oldest())
+                if cur.is_none() && !on {
+                    cursor = ring.written();
+                }
+                (ring.read(cursor, ring.written()), ring.rate(), ring.oldest())
             };
             if oldest > cursor {
-                let lost = (oldest - cursor) / rate as u64;
-                self.log(Level::Warn, format!("continuous: lost {lost}s of audio"), None);
+                let lost = (oldest - cursor) as f32 / rate as f32;
+                self.log(Level::Warn, format!("continuous: lost {lost:.1}s of audio"), None);
             }
             cursor = cursor.max(oldest) + frames.len() as u64;
-            if cur.as_ref().is_some_and(|(_, h, r)| *h != now.hour() || *r != rate) {
-                let (mp3, ..) = cur.take().unwrap();
+            if let Some((mp3, ..)) = cur.take_if(|(_, h, r)| *h != now.hour() || *r != rate) {
                 mp3.finish().unwrap_or_else(fail);
             }
-            if cur.is_none() {
+            if on && cur.is_none() {
                 let dir = cfg.dir.join(format!("AUDIO_{}", now.year()));
                 let mut path = dir.join(format!("CONTEST_AUDIO_{}Z.mp3", now.format("%Y%m%d_%H%M")));
                 if path.exists() {
@@ -328,6 +450,11 @@ impl Engine {
                 fail(e);
                 cur = None;
             }
+            if !on && let Some((mp3, ..)) = cur.take() {
+                mp3.finish().unwrap_or_else(fail);
+                self.log(Level::Info, "continuous: stopped".into(), None);
+            }
+            self.paused.store(held && cur.is_none(), Ordering::SeqCst);
         }
     }
 }
@@ -344,5 +471,64 @@ mod tests {
             Path::new("OKOMDX_DX_2016").join("UT0UM_de_K3IT_OKOMDX_DX_CW_20160415_024745Z_14MHz.mp3")
         );
         assert_eq!(sanitize("K3IT/P: a?"), "K3IT-P- a-");
+    }
+
+    fn engine(post: u32) -> Arc<Engine> {
+        let cfg = Config { post, dir: std::env::temp_dir().join("qsorder-never-written"), ..Config::default() };
+        Engine::new(cfg, Arc::new(Mutex::new(Ring::new(8000, 60))))
+    }
+
+    fn texts(e: &Engine) -> Vec<String> {
+        e.events_since(0).into_iter().map(|e| e.text).collect()
+    }
+
+    #[test]
+    fn decides_which_packets_to_record() {
+        let e = engine(20);
+        let now = Utc::now();
+        let packet = |age: i64, call: &str| {
+            let ts = (now - TimeDelta::seconds(age)).format("%Y-%m-%d %H:%M:%S").to_string();
+            include_str!("../tests/udp-test-packet.xml").replace("2016-04-15 02:47:45", &ts).replace("UT0UM", call)
+        };
+        // Timestamps are whole seconds: 22 s ago may be 22.9 s ago, and 24 s ahead 23.1 s.
+        e.on_packet(packet(22, "SLACK").as_bytes(), now);
+        e.on_packet(packet(23, "LATE").as_bytes(), now);
+        e.on_packet(packet(-24, "EARLY").as_bytes(), now);
+        e.on_packet(packet(0, "RELAY").replace("<IsOriginal>True", "<IsOriginal>False").as_bytes(), now);
+        let log = texts(&e);
+        assert!(log.iter().any(|t| t == "QSO SLACK 14 CW"), "{log:?}");
+        assert!(log.iter().any(|t| t == "LATE 14 CW ignored: logged 23s ago, check the PC clock"), "{log:?}");
+        assert!(
+            log.iter().any(|t| t == "EARLY 14 CW ignored: logged 23s in the future, check the PC clock"),
+            "{log:?}"
+        );
+        assert!(log.iter().any(|t| t == "RELAY 14 CW ignored: relayed from station 0"), "{log:?}");
+
+        // Quitting saves a waiting clip at once instead of 20 s from now, then takes no new ones.
+        e.on_packet(packet(0, "WAIT").as_bytes(), now);
+        assert_eq!(e.pending(), 1);
+        let t = Instant::now();
+        e.shutdown(true);
+        assert!(t.elapsed() < Duration::from_secs(1) && e.pending() == 0);
+        assert!(texts(&e).iter().any(|t| t.contains("FAILED") && t.contains("WAIT")), "the ring holds no audio");
+        e.on_packet(packet(0, "AFTER").as_bytes(), now);
+        assert!(texts(&e).iter().any(|t| t == "AFTER not recorded: qsorder is shutting down"));
+        e.resume();
+        e.on_packet(packet(1, "AGAIN").as_bytes(), now);
+        assert_eq!(e.pending(), 1);
+    }
+
+    #[test]
+    fn clips_never_share_a_file() {
+        let dir = std::env::temp_dir().join(format!("qsorder-claim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = engine(1);
+        let path = dir.join("HOTKEY_de_AUDIO.mp3");
+        assert_eq!(e.claim(path.clone()), path);
+        assert_eq!(e.claim(path.clone()), dir.join("HOTKEY_de_AUDIO_2.mp3"), "the first is still being written");
+        lock(&e.writing).clear();
+        std::fs::write(&path, b"x").unwrap();
+        assert_eq!(e.claim(path.clone()), dir.join("HOTKEY_de_AUDIO_2.mp3"), "the first exists");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

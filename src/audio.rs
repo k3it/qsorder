@@ -43,8 +43,13 @@ fn open(sel: Option<&str>, ring: &Arc<Mutex<Ring>>, failed: mpsc::Sender<Msg>) -
     let cfg = dev.default_input_config()?;
     let (rate, ch) = (cfg.sample_rate(), cfg.channels() as usize);
     {
+        // Keep the buffered audio (the pre-roll of waiting clips) unless the rate changed.
         let mut ring = lock(ring);
-        *ring = Ring::new(rate, ring.secs());
+        if ring.rate() == rate {
+            ring.fill_gap(Utc::now());
+        } else {
+            *ring = Ring::new(rate, ring.secs());
+        }
     }
     let stream = match cfg.sample_format() {
         SampleFormat::I16 => build::<i16>(&dev, cfg.config(), ch, ring, failed),
