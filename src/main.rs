@@ -200,19 +200,11 @@ fn bind_gui(port: u16, restarted: bool) -> Result<Server> {
     Err(anyhow!("no free GUI port from {port} up, pick another with --gui-port: {}", last.expect("tried one")))
 }
 
-/// Opens the GUI in an Edge app window (no tabs or address bar) on Windows, else in the default browser.
+/// Opens the GUI as a normal tab in the user's default browser.
 fn open_gui(url: &str) {
     use std::process::Command;
     let cmd = if cfg!(windows) {
-        let edge = ["ProgramFiles(x86)", "ProgramFiles"]
-            .iter()
-            .filter_map(std::env::var_os)
-            .map(|d| PathBuf::from(d).join(r"Microsoft\Edge\Application\msedge.exe"))
-            .find(|p| p.is_file());
-        match edge {
-            Some(edge) => Command::new(edge).args([&format!("--app={url}"), "--window-size=1240,960"]).spawn(),
-            None => Command::new("cmd").args(["/C", "start", "", url]).spawn(),
-        }
+        Command::new("cmd").args(["/C", "start", "", url]).spawn()
     } else if cfg!(target_os = "macos") {
         Command::new("open").arg(url).spawn()
     } else {

@@ -61,9 +61,8 @@ you hear something interesting, even when N1MM is not running.
 ## Web GUI
 
 qsorder always runs a console and serves a local web GUI at `http://127.0.0.1:8873`, printing the
-clickable link at startup and opening it in its own Edge window on Windows (the default browser
-elsewhere). Closing the window does not stop the recorder; closing the console window does. Set
-`--gui-port 0` to turn the GUI off.
+clickable link at startup and opening it as a tab in your default browser. Closing the tab does not
+stop the recorder; closing the console window does. Set `--gui-port 0` to turn the GUI off.
 
 - **Qsorder Console**: a live waterfall of the input (time runs left to right, pitch bottom to top,
   up to half the MP3 sample rate) on which CW can be read by eye, the input device, **Record now**,
