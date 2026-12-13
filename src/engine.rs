@@ -504,6 +504,13 @@ mod tests {
         );
         assert!(log.iter().any(|t| t == "RELAY 14 CW ignored: relayed from station 0"), "{log:?}");
 
+        // SLACK's clip was due at once; its thread may still be running on a slow machine.
+        let until = Instant::now() + Duration::from_secs(5);
+        while e.pending() > 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(e.pending(), 0);
+
         // Quitting saves a waiting clip at once instead of 20 s from now, then takes no new ones.
         e.on_packet(packet(0, "WAIT").as_bytes(), now);
         assert_eq!(e.pending(), 1);
