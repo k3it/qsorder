@@ -188,9 +188,10 @@ systemDark.onchange = applyTheme;
       <div class="row tools">
         <span>Peak <span id="peak" class="mono"></span></span>
         <span class="grow"></span>
-        <label>Show <select id="span" class="input"><option value="0">full range</option><option value="3000">0–3 kHz</option><option value="1500">0–1.5 kHz</option></select></label>
+        <label>Spectrogram <select id="span" class="input"><option value="0">full range</option><option value="3000">0–3 kHz</option><option value="1000">0–1 kHz</option></select></label>
         <label>Channel <select id="ch" class="input"><option value="mix">both</option><option value="left">left</option><option value="right">right</option></select></label>
-        <label title="Waterfall brightness; the noise floor is followed automatically">Gain <input id="gain" type="range" min="-20" max="20" step="1" value="0"></label>
+        <label title="Reference level: shifts the noise floor darker or brighter (the floor is tracked automatically)">Brightness <input id="bright" type="range" min="-20" max="20" step="1" value="0"></label>
+        <label title="Dynamic range: higher pulls weak signals just above the noise up to bright colours">Contrast <input id="contrast" type="range" min="-10" max="10" step="1" value="0"></label>
       </div>
       <div class="row">
         <label for="input">Input</label>
@@ -275,8 +276,13 @@ tick();
 // The server sends 100 spectra a second, one byte per frequency bin in 0.5 dB steps. Each one is
 // a pixel column. Colours stretch from around the noise floor to the strongest signals, so
 // weak CW shows up without the noise (or the softer parts of speech) being cut away.
+//
+// Display enhancements follow the approach Alex Shovkoplyas VE3NEA describes for CW Skimmer /
+// SkyRoof: a discrete colour palette that spends many high-luminance steps just above the noise
+// floor (so faint keying envelopes stand out), a tracked reference level, and a dynamic-range
+// curve that lifts weak signals without strong ones blooming into neighbouring bins.
 const PALETTE = (() => {
-  const stops = [[3, 20, 26], [7, 48, 58], [16, 112, 124], [58, 206, 214], [236, 255, 240]];
+  const stops = [[2, 6, 18], [10, 30, 92], [20, 96, 176], [34, 176, 200], [120, 224, 150], [248, 236, 120], [255, 255, 255]];
   return Uint32Array.from({ length: 256 }, (_, i) => {
     const p = i / 255 * (stops.length - 1), k = Math.min(Math.floor(p), stops.length - 2);
     const [r, g, b] = stops[k].map((c, j) => Math.round(c + (stops[k + 1][j] - c) * (p - k)));
@@ -329,10 +335,17 @@ function updateLevels() {
 
 function paint(columns, x) {
   const n = rows(), img = pic.createImageData(columns.length, n), px = new Uint32Array(img.data.buffer);
-  const gain = $('gain').value * 2, scale = 255 / (wf.hi - wf.lo);
+  // Reference level: the tracked noise floor, shifted by Brightness (down = brighter).
+  const lo = wf.lo - (+$('bright').value) * 2;
+  // Dynamic range: Contrast narrows the span mapped to the palette, and the gamma curve lifts the
+  // lower end so signals just above the floor reach bright colours (VE3NEA).
+  const span = Math.max(4, (wf.hi - lo) * Math.pow(0.9, +$('contrast').value));
+  const gamma = 0.8;
   columns.forEach((col, c) => {
     for (let i = 0; i < n; i++) {
-      px[(n - 1 - i) * columns.length + c] = PALETTE[Math.max(0, Math.min(255, (col[i] + gain - wf.lo) * scale | 0))];
+      let t = (col[i] - lo) / span;
+      t = t <= 0 ? 0 : t >= 1 ? 255 : Math.pow(t, gamma) * 255;
+      px[(n - 1 - i) * columns.length + c] = PALETTE[t | 0];
     }
   });
   pic.putImageData(img, x, 0);
@@ -398,8 +411,10 @@ function drawWaterfall(now) {
 }
 
 for (const id of ['span', 'ch']) remember(id);
-remember('gain', 'input');
-$('gain').addEventListener('input', () => { store.width = 0; });
+for (const id of ['bright', 'contrast']) {
+  remember(id, 'input');
+  $(id).addEventListener('input', () => { store.width = 0; });
+}
 $('span').addEventListener('change', () => { wf.lo = null; });
 $('ch').addEventListener('change', () => Object.assign(wf, { next: 0, shown: [], queue: [], lo: null }));
 

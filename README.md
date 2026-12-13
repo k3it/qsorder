@@ -125,6 +125,12 @@ input; for a mic-in recording use an attenuator to prevent hiss and clipping.
 > non-SG TS-590 models it's a different menu number. With an IC-7300 + microHam interface, the
 > USB CODEC audio feed found via `qsorder -q` carried both RX and TX audio.
 
+## Acknowledgments
+
+The waterfall display follows the techniques Alex Shovkoplyas **VE3NEA** describes for CW Skimmer
+and SkyRoof — a tracked noise-floor reference, dynamic-range compression that lifts weak signals,
+and a palette that spends its brightest steps just above the noise so faint CW stands out.
+
 ## Legacy 2.x (Python)
 
 The original Python 2.x implementation lives on the [`legacy/python-2.x`](https://github.com/k3it/qsorder/tree/legacy/python-2.x)
