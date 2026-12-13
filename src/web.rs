@@ -23,6 +23,8 @@ use std::{
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 const INDEX: &str = include_str!("../assets/index.html");
+const ICON: &[u8] = include_bytes!("../qsorder.ico");
+const MARK: &[u8] = include_bytes!("../qsorder-mark.png");
 
 /// Set in the environment of a process started by the GUI's Restart button.
 pub const RESTARTED: &str = "QSORDER_RESTARTED";
@@ -67,6 +69,8 @@ impl Gui {
         let number = |name| param(name).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         match (post, path) {
             (false, "/") => req.respond(typed(Response::from_string(INDEX), "text/html; charset=utf-8")),
+            (false, "/favicon.ico") => req.respond(typed(Response::from_data(ICON), "image/x-icon")),
+            (false, "/qsorder-mark.png") => req.respond(typed(Response::from_data(MARK), "image/png")),
             (false, "/api/status") => {
                 let level_db = {
                     let ring = lock(&self.engine.ring);
@@ -186,9 +190,9 @@ fn replace_process(mut cmd: std::process::Command) -> std::io::Error {
 /// Returns only on failure.
 #[cfg(not(unix))]
 fn replace_process(mut cmd: std::process::Command) -> std::io::Error {
-    // A console of its own: Windows Terminal closes the old one when this process exits.
+    // No console for the restarted GUI process (the app is built with the windows subsystem).
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x10); // CREATE_NEW_CONSOLE
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x8); // DETACHED_PROCESS
     match cmd.spawn() {
         Ok(_) => std::process::exit(0),
         Err(e) => e,
