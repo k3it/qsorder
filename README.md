@@ -70,7 +70,7 @@ their post-roll are then saved with the audio captured so far, and the hourly fi
 properly. Set `--gui-port 0` to turn the GUI off.
 
 - **Qsorder Console**: a live waterfall of the input (time runs left to right, pitch bottom to top,
-  up to half the MP3 sample rate) on which CW can be read by eye, the input device, **Record now**,
+  up to half the MP3 sample rate) on which CW can be read by eye, the input device, **Snap buffer**,
   a player for this session's recordings, and the log. Clips that look silent are flagged.
 - **Config Console**: every setting. Most apply as soon as they are saved; the hotkey, GUI port,
   remote access and debug log need a restart, which the GUI offers. It waits for unfinished clips first.

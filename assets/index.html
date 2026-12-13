@@ -86,7 +86,7 @@ button, input, select { font: inherit; color: inherit; }
 .btn:disabled { color: var(--dim); opacity: .65; cursor: default; }
 .btn.primary { background: var(--accent); color: #fff; opacity: 1; }
 .btn.primary:disabled { background: var(--face); color: var(--dim); opacity: .65; }
-.btn .led { width: 11px; height: 11px; border-radius: 50%; background: #d22; }
+#record svg { width: 16px; height: 16px; color: var(--ok); }
 .input {
   width: 100%; min-height: 26px; padding: 2px 7px; background: var(--face-3); border-radius: 0;
   border: 2px solid; border-color: var(--lo) var(--hi) var(--hi) var(--lo);
@@ -110,7 +110,7 @@ input[type=range] { accent-color: var(--ok); cursor: pointer; }
 h3 { margin: 0; font-size: 13px; }
 .list { margin: 0; padding: 0; list-style: none; background: var(--face-3); overflow-y: auto; }
 #clips { height: 142px; }
-#clips:empty::after { content: "No recordings yet. Log a QSO, or press Record now."; display: block; padding: 10px; color: var(--dim); }
+#clips:empty::after { content: "No recordings yet. Log a QSO, or press Snap buffer."; display: block; padding: 10px; color: var(--dim); }
 .card {
   display: flex; align-items: center; gap: 9px; width: 100%; padding: 4px 9px; text-align: left;
   background: none; border: 0; border-bottom: 1px solid var(--face); cursor: pointer;
@@ -200,7 +200,7 @@ systemDark.onchange = applyTheme;
         <label for="input">Input</label>
         <select id="input" class="input grow"></select>
         <button id="rescan" class="btn" title="Look for audio devices again">Rescan</button>
-        <button id="record" class="btn"><span class="led"></span>Record now</button>
+        <button id="record" class="btn" title="Save the audio in the buffer now"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 11A8.6 8.6 0 005.6 6.2L3 9M3 3.5V9h5.5"/><path d="M3.5 13a8.6 8.6 0 0014.9 4.8L21 15M21 20.5V15h-5.5"/></svg>Snap buffer</button>
       </div>
       <div id="device" class="dim"></div>
       <div class="row"><h3 class="grow">Recordings</h3><span id="pending" class="dim" role="status"></span></div>
