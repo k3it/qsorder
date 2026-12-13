@@ -190,9 +190,9 @@ fn replace_process(mut cmd: std::process::Command) -> std::io::Error {
 /// Returns only on failure.
 #[cfg(not(unix))]
 fn replace_process(mut cmd: std::process::Command) -> std::io::Error {
-    // No console for the restarted GUI process (the app is built with the windows subsystem).
+    // A console of its own: Windows Terminal closes the old one when this process exits.
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x8); // DETACHED_PROCESS
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x10); // CREATE_NEW_CONSOLE
     match cmd.spawn() {
         Ok(_) => std::process::exit(0),
         Err(e) => e,

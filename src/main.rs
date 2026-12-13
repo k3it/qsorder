@@ -1,7 +1,3 @@
-// No console window when launched from Explorer (the usual GUI start). When run from a terminal
-// we reattach to it below so -q and --no-gui still print.
-#![cfg_attr(windows, windows_subsystem = "windows")]
-
 mod hotkey;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -24,12 +20,6 @@ use tiny_http::Server;
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// Console only: don't start the GUI.
-    #[arg(short, long)]
-    no_gui: bool,
-    /// Opening the GUI is the default now; accepted for old shortcuts.
-    #[arg(short, long, hide = true, conflicts_with = "no_gui")]
-    gui: bool,
     /// Seconds recorded after the QSO is logged (also the wait before saving) [default: 20].
     #[arg(short, long)]
     delay: Option<u32>,
@@ -104,7 +94,6 @@ impl Args {
 }
 
 fn main() -> Result<()> {
-    attach_console();
     let a = Args::parse();
     if a.query_inputs {
         for (i, name) in audio::inputs().iter().enumerate() {
@@ -112,7 +101,7 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let gui = !a.no_gui && a.gui_port != Some(0);
+    let gui = a.gui_port != Some(0);
     let restarted = std::env::var_os(RESTARTED).is_some();
 
     let (mut store, warning) = Store::load(a.config.clone().unwrap_or_else(config::default_file), a.overrides());
@@ -210,16 +199,6 @@ fn bind_gui(port: u16, restarted: bool) -> Result<Server> {
     }
     Err(anyhow!("no free GUI port from {port} up, pick another with --gui-port: {}", last.expect("tried one")))
 }
-
-/// With the windows subsystem the process has no console, so a GUI start shows no black window.
-/// If it was launched from a terminal, reuse that terminal so console output still appears.
-#[cfg(windows)]
-fn attach_console() {
-    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
-}
-#[cfg(not(windows))]
-fn attach_console() {}
 
 /// Opens the GUI in an Edge app window (no tabs or address bar) on Windows, else in the default browser.
 fn open_gui(url: &str) {

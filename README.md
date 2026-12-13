@@ -25,8 +25,7 @@ you can verify the download.
 ## Usage
 
 ```
-qsorder                 # opens the GUI; system default input, N1MM on UDP 12060
-qsorder -n              # console only, no GUI
+qsorder                 # console + web GUI; system default input, N1MM on UDP 12060
 qsorder -q              # list input devices
 qsorder -i 2            # record from input #2
 qsorder -i "USB Audio" -S -C   # input by name, SO2R, plus continuous hourly files
@@ -49,8 +48,7 @@ override them for that run.
 | `-k, --hot-key` | O | Ctrl+Alt+key saves the buffer now (Windows, Linux/X11) |
 | `-P, --port` | 12060 | UDP port the logger broadcasts to |
 | `-p, --path` | `.` | output directory |
-| `-n, --no-gui` | off | console only, don't start the GUI |
-| `--gui-port` | 8873 | the GUI is at http://127.0.0.1:8873 (the next free port if that one is taken) |
+| `--gui-port` | 8873 | web GUI at http://127.0.0.1:8873 (next free port if taken; `0` disables it) |
 | `--config` | per user | settings file; use separate files to run several copies |
 | `-D, --debug` | off | write a debug log to `qsorder-debug-log.txt` |
 
@@ -62,9 +60,10 @@ you hear something interesting, even when N1MM is not running.
 
 ## Web GUI
 
-qsorder opens its GUI at startup (`-n` turns it off). It is a local web page on
-`http://127.0.0.1:8873`, shown in its own Edge window on Windows and in the default browser elsewhere.
-Closing the window does not stop the recorder; closing the console window does.
+qsorder always runs a console and serves a local web GUI at `http://127.0.0.1:8873`, printing the
+clickable link at startup and opening it in its own Edge window on Windows (the default browser
+elsewhere). Closing the window does not stop the recorder; closing the console window does. Set
+`--gui-port 0` to turn the GUI off.
 
 - **Qsorder Console**: a live waterfall of the input (time runs left to right, pitch bottom to top,
   up to half the MP3 sample rate) on which CW can be read by eye, the input device, **Record now**,
