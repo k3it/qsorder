@@ -40,6 +40,17 @@ pub struct Config {
     pub debug: bool,
 }
 
+/// Default output folder: the directory the executable lives in, so a double-clicked qsorder
+/// records next to itself. The current directory is unreliable on Windows — it is often
+/// `C:\Windows\System32` when the exe is launched from Explorer.
+pub fn default_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| ".".into())
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -50,7 +61,7 @@ impl Default for Config {
             continuous: false,
             station: None,
             radio: None,
-            dir: ".".into(),
+            dir: default_dir(),
             rate: 11025,
             port: 12060,
             hot_key: 'O',
