@@ -20,7 +20,8 @@ match the 2.x version, so playback from the N1MM+ log window keeps working.
 
 Download the executable for your platform from [Releases](https://github.com/k3it/qsorder/releases),
 or [build from source](#building-from-source). Release archives ship with a `SHA256SUMS.txt` so
-you can verify the download.
+you can verify the download. The Windows build needs no Visual C++ runtime, and the macOS build
+runs on both Apple Silicon and Intel Macs.
 
 ## Usage
 
@@ -47,14 +48,15 @@ override them for that run.
 | `-C, --continuous` | off | also record hourly files in `AUDIO_<year>/` |
 | `-k, --hot-key` | O | Ctrl+Alt+key saves the buffer now (Windows, Linux/X11) |
 | `-P, --port` | 12060 | UDP port the logger broadcasts to |
-| `-p, --path` | `.` | output directory |
+| `-p, --path` | the executable's folder | output directory |
 | `--gui-port` | 8873 | web GUI at http://127.0.0.1:8873 (next free port if taken; `0` disables it) |
 | `--config` | per user | settings file; use separate files to run several copies |
-| `-D, --debug` | off | write a debug log to `qsorder-debug-log.txt` |
+| `-D, --debug` | off | write a debug log to `qsorder-debug-log.txt`, next to the settings file |
 
 How it works: audio goes into a rolling buffer. For each `<contactinfo>` packet the clip
 `[timestamp - pre, timestamp + delay]` is cut and written as MP3 once the delay has passed. The
-delay captures the tail end of a contact after it was entered into the log. Pressing the hotkey
+delay captures the tail end of a contact after it was entered into the log. Edits, deletions,
+call lookups, score reports and spots never trigger a recording. Pressing the hotkey
 (default Ctrl+Alt+O) saves the current buffer immediately into `AUDIO_<year>/` — use it whenever
 you hear something interesting, even when N1MM is not running.
 
@@ -62,7 +64,9 @@ you hear something interesting, even when N1MM is not running.
 
 qsorder always runs a console and serves a local web GUI at `http://127.0.0.1:8873`, printing the
 clickable link at startup and opening it as a tab in your default browser. Closing the tab does not
-stop the recorder; closing the console window does. Set `--gui-port 0` to turn the GUI off.
+stop the recorder; closing the console window or pressing Ctrl+C does. Clips still waiting for
+their post-roll are then saved with the audio captured so far, and the hourly file is closed
+properly. Set `--gui-port 0` to turn the GUI off.
 
 - **Qsorder Console**: a live waterfall of the input (time runs left to right, pitch bottom to top,
   up to half the MP3 sample rate) on which CW can be read by eye, the input device, **Record now**,
@@ -104,6 +108,8 @@ log window, point `--path` at `…\Documents\N1MM Logger+\QsoRecording`. See als
 
 Give each networked station its own UDP port (Station 0 → 12060, Station 1 → 12061, …) and start
 qsorder with the matching `--port`, or run one port and filter with `--station-nr` / `--radio-nr`.
+Contacts that a networked N1MM computer passes on from another station (`IsOriginal` false) are
+skipped, so each qsorder records only QSOs logged on its own computer.
 
 ## Building from source
 
