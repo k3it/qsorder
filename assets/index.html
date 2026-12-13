@@ -214,11 +214,9 @@ systemDark.onchange = applyTheme;
       <div id="msg" class="notice" role="status" hidden></div>
       <div id="restart" class="notice warn row" hidden><span class="grow">Some changes need a restart to take effect.</span><button type="button" class="btn">Restart now</button></div>
       <div class="row actions">
-        <button class="btn primary grow" id="save">Save</button>
-        <button class="btn" type="button" id="undo">Undo</button>
-        <button class="btn" type="button" id="defaults" title="Fill in the default settings; nothing changes until you save">Defaults</button>
+        <button class="btn" type="button" id="defaults" title="Restore every setting to its default value">Restore defaults</button>
       </div>
-      <div class="dim" style="font-size:12px;overflow-wrap:anywhere">Saved in <span id="file"></span></div>
+      <div class="dim" style="font-size:12px;overflow-wrap:anywhere">Changes save automatically to <span id="file"></span></div>
     </form>
   </section>
 </main>
@@ -577,15 +575,17 @@ function fill(f, v) {
   else f.input.value = v ?? '';
 }
 const changes = () => Object.fromEntries(FIELDS.map(f => [f.name, read(f)]).filter(([k, v]) => !Object.is(v, config[k])));
-function showDirty() {
-  const dirty = Object.keys(changes()).length > 0;
-  $('save').disabled = $('undo').disabled = !dirty;
-  if (dirty) message();
-}
 function message(text, level = '') {
   $('msg').hidden = !text;
   $('msg').className = `notice ${level}`;
   $('msg').textContent = text ?? '';
+}
+let flashTimer;
+/** Briefly shows a confirmation, then clears it. */
+function flash(text) {
+  message(text);
+  clearTimeout(flashTimer);
+  flashTimer = setTimeout(() => { if ($('msg').textContent === text) message(); }, 2000);
 }
 
 /** Lists the devices, keeping a selected one that is missing (unplugged, or given as part of its name). */
@@ -615,7 +615,6 @@ function showConfig(next, keepEdits = false) {
   $('input').disabled = info.locked.includes('device');
   $('file').textContent = info.file;
   $('restart').hidden = !info.restart;
-  showDirty();
 }
 const loadConfig = async () => showConfig(await (await fetch('/api/config')).json());
 const loadInputs = async () => { inputs = await (await fetch('/api/inputs')).json(); };
@@ -631,20 +630,20 @@ async function save(patch, keepEdits) {
     return false;
   }
 }
-$('form').oninput = showDirty;
-$('form').onsubmit = async e => {
-  e.preventDefault();
-  const patch = changes(), bad = FIELDS.find(f => Number.isNaN(patch[f.name]) || !f.input.checkValidity());
-  if (bad) {
-    message(`${bad.label}: ${bad.input.validationMessage || 'enter a number'}`, 'error');
-    return bad.input.focus();
-  }
-  if (Object.keys(patch).length && await save(patch)) message('Saved.');
-};
-$('undo').onclick = () => showConfig(info);
-$('defaults').onclick = () => {
-  for (const f of FIELDS) if (!f.input.disabled) fill(f, info.defaults[f.name]);
-  showDirty();
+// Auto-save: every change is saved as it is made (field blur, Enter, or toggle); no Save button.
+async function autosave() {
+  const patch = changes();
+  if (!Object.keys(patch).length) return;
+  const bad = FIELDS.find(f => f.name in patch && (Number.isNaN(patch[f.name]) || !f.input.checkValidity()));
+  if (bad) return message(`${bad.label}: ${bad.input.validationMessage || 'enter a number'}`, 'error');
+  if (await save(patch)) flash('Saved.');
+}
+$('form').addEventListener('change', autosave);
+$('form').onsubmit = e => { e.preventDefault(); autosave(); }; // Enter inside a field
+$('defaults').onclick = async () => {
+  if (!confirm('Restore every setting to its default value?')) return;
+  const patch = Object.fromEntries(FIELDS.filter(f => !f.input.disabled).map(f => [f.name, info.defaults[f.name]]));
+  if (await save(patch)) flash('Settings restored to defaults.');
 };
 $('input').onchange = async () => {
   if (!await save({ device: $('input').value || null }, true)) setDevice($('input'), config.device);
