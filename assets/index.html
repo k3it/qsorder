@@ -148,6 +148,9 @@ legend { padding: 0 5px; font-weight: 700; color: var(--accent); }
 .field .unit { display: flex; align-items: center; gap: 6px; }
 .field .unit .input { width: 86px; }
 .field .input { min-height: 24px; padding-block: 1px; }
+.field .browse { display: flex; align-items: stretch; gap: 6px; }
+.field .browse .input { flex: 1; min-width: 0; }
+.field .browse .btn { flex: 0 0 auto; padding-inline: 8px; display: inline-flex; align-items: center; }
 #groups { gap: 6px; }
 .actions { position: sticky; bottom: 0; padding: 8px 0; background: var(--face); }
 .notice { padding: 7px 10px; background: var(--face-2); border-left: 4px solid var(--ok); overflow-wrap: anywhere; }
@@ -562,7 +565,7 @@ const GROUPS = {
     { ...num('station', 'Only station', '', 'Station number; empty for all.'), optional: true },
     { ...num('radio', 'Only radio', '', 'Radio number; empty for all.'), optional: true },
   ],
-  'Files': [{ name: 'dir', label: 'Output folder', type: 'text' }],
+  'Files': [{ name: 'dir', label: 'Output folder', type: 'text', browse: true }],
   'Application': [
     { name: 'hot_key', label: 'Hotkey', type: 'text', prefix: 'Ctrl+Alt+', maxLength: 1, restart: true },
     { ...num('gui_port', 'GUI port', '', '', 65535), restart: true },
@@ -582,7 +585,16 @@ for (const [title, fields] of Object.entries(GROUPS)) {
     if (f.type === 'number') Object.assign(id, { min: 0, max: f.max ?? 99999, step: 1 });
     if (f.maxLength) id.maxLength = f.maxLength;
     f.note = el('span', { className: 'hint' });
-    const control = f.type === 'checkbox' ? el('span', { className: 'unit' }, id, f.note) : f.unit || f.prefix ? el('span', { className: 'unit' }, f.prefix ?? '', id, f.unit ?? '') : el('span', {}, id);
+    let control;
+    if (f.type === 'checkbox') control = el('span', { className: 'unit' }, id, f.note);
+    else if (f.browse) {
+      const pick = el('button', { type: 'button', className: 'btn', title: 'Browse for a folder', ariaLabel: 'Browse for a folder' });
+      pick.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+      pick.onclick = () => browse(f, pick);
+      f.pick = pick;
+      control = el('span', { className: 'browse' }, id, pick);
+    } else if (f.unit || f.prefix) control = el('span', { className: 'unit' }, f.prefix ?? '', id, f.unit ?? '');
+    else control = el('span', {}, id);
     set.append(el('div', { className: 'field' }, el('label', { htmlFor: id.id }, f.label), control, ...(f.type === 'checkbox' ? [] : [f.note])));
   }
   $('groups').append(set);
@@ -634,6 +646,7 @@ function showConfig(next, keepEdits = false) {
   for (const f of FIELDS) {
     const locked = info.locked.includes(f.name);
     f.input.disabled = locked;
+    if (f.pick) f.pick.disabled = locked;
     f.note.textContent = [locked ? 'Set on the command line for this run.' : f.hint, f.restart && !locked && 'Needs a restart.'].filter(Boolean).join(' ');
     fill(f, f.name in edits ? edits[f.name] : config[f.name]);
   }
@@ -665,6 +678,22 @@ async function autosave() {
   const bad = FIELDS.find(f => f.name in patch && (Number.isNaN(patch[f.name]) || !f.input.checkValidity()));
   if (bad) return message(`${bad.label}: ${bad.input.validationMessage || 'enter a number'}`, 'error');
   if (await save(patch)) flash('Saved.');
+}
+// Opens the native folder picker (served by this local app) and saves the chosen folder.
+async function browse(f, pick) {
+  pick.disabled = true;
+  try {
+    const r = await post('/api/browse');
+    if (r.status === 204) return; // cancelled, or no picker on this machine
+    if (!r.ok) throw new Error(await r.text());
+    const { dir } = await r.json();
+    f.input.value = dir;
+    await autosave();
+  } catch (e) {
+    message(`Could not open the folder picker — type the path instead. (${e.message})`, 'error');
+  } finally {
+    pick.disabled = f.input.disabled;
+  }
 }
 $('form').addEventListener('change', autosave);
 $('form').onsubmit = e => { e.preventDefault(); autosave(); }; // Enter inside a field

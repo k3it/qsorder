@@ -116,6 +116,14 @@ impl Gui {
                 self.engine.record_now();
                 req.respond(Response::empty(204))
             }
+            (true, "/api/browse") => {
+                // Opens a native folder picker on this machine (the GUI is local-only).
+                let start = self.engine.cfg().dir.to_string_lossy().into_owned();
+                match pick_folder(&start) {
+                    Some(dir) => req.respond(json_response(&json!({ "dir": dir }))),
+                    None => req.respond(Response::empty(204)), // cancelled, or no picker available
+                }
+            }
             (true, "/api/exit") => {
                 let me = Arc::clone(self);
                 thread::spawn(move || {
@@ -207,6 +215,66 @@ fn replace_process(mut cmd: std::process::Command) -> std::io::Error {
         Ok(_) => std::process::exit(0),
         Err(e) => e,
     }
+}
+
+/// Opens the OS folder picker, starting at `start`, and returns the chosen path.
+/// `None` means the user cancelled or no picker is available on this machine.
+#[cfg(windows)]
+fn pick_folder(start: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    // FolderBrowserDialog needs a single-threaded apartment, so run PowerShell with -STA.
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms | Out-Null; \
+         $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+         $d.Description = 'qsorder output folder'; $d.SelectedPath = '{}'; \
+         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($d.SelectedPath) }}",
+        start.replace('\'', "''"),
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-STA", "-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW: no flashing console
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!path.is_empty()).then_some(path)
+}
+
+#[cfg(target_os = "macos")]
+fn pick_folder(start: &str) -> Option<String> {
+    // `choose folder` returns an alias; `POSIX path of` turns it into a plain path. A bad
+    // default location or a cancel both fall through the `try`, yielding empty output.
+    let script = format!(
+        "try\nset f to choose folder with prompt \"qsorder output folder\" default location (POSIX file \"{}\")\nreturn POSIX path of f\nend try",
+        start.replace('\\', "\\\\").replace('"', "\\\""),
+    );
+    let out = std::process::Command::new("osascript").args(["-e", &script]).output().ok()?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!path.is_empty()).then_some(path)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn pick_folder(start: &str) -> Option<String> {
+    // Try zenity (GTK), then kdialog (KDE); skip to the next if one is not installed.
+    let tries: [(&str, Vec<String>); 2] = [
+        (
+            "zenity",
+            vec![
+                "--file-selection".into(),
+                "--directory".into(),
+                "--title=qsorder output folder".into(),
+                format!("--filename={}/", start.trim_end_matches('/')),
+            ],
+        ),
+        ("kdialog", vec!["--getexistingdirectory".into(), start.into()]),
+    ];
+    for (cmd, args) in tries {
+        if let Ok(out) = std::process::Command::new(cmd).args(&args).output() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            // The picker ran: a path means a choice, empty means the user cancelled.
+            return (!path.is_empty()).then_some(path);
+        }
+    }
+    None
 }
 
 fn header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
