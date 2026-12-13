@@ -11,7 +11,7 @@ hamradiomap is out of scope for now.
 | Encoding | `mp3lame-encoder` 0.2 (LAME 3.100 linked in), 32 kbps CBR | no external lame.exe; keeps .mp3 output for N1MM playback |
 | Sample rate | capture at the device rate (any sample format converted to i16); LAME resamples to `-R` (11025) | no resampler code, 2.x file sizes |
 | N1MM packets | `roxmltree`; a contact needs call, my call, band, mode and a timestamp (as in 2.x). Edits, deletes, lookups, scores, spots and contacts relayed by another networked computer (`IsOriginal` false) are ignored | only new QSOs logged at this station trigger; TR4W-style look-alikes work |
-| GUI | local web page (`tiny_http`, polling JSON) on 127.0.0.1, Host check + `X-Qsorder` header on POSTs | no GUI toolkit; any OS browser; Tauri wrapper possible later |
+| GUI | local web page (`tiny_http`, polling JSON) on 127.0.0.1, Host check + `X-Qsorder` header on POSTs; `gui_lan` binds 0.0.0.0, POSTs from other computers are refused | no GUI toolkit; any OS browser; Tauri wrapper possible later |
 | Hotkey | `global-hotkey` (default feature); Windows thread with its own message loop, Linux X11; not macOS | macOS needs the main-thread run loop |
 | CLI | `clap` derive, same short flags as 2.x where meaning is unchanged | migration is easy for users |
 | Release | static C runtime on Windows; universal (arm64 + x86_64) macOS binary | runs without the VC++ redistributable, and on Intel Macs |

@@ -36,6 +36,8 @@ pub struct Config {
     pub hot_key: char,
     /// Read at startup only.
     pub gui_port: u16,
+    /// Let other computers open the GUI, to listen only. Read at startup only.
+    pub gui_lan: bool,
     /// Read at startup only.
     pub debug: bool,
 }
@@ -66,6 +68,7 @@ impl Default for Config {
             port: 12060,
             hot_key: 'O',
             gui_port: 8873,
+            gui_lan: false,
             debug: false,
         }
     }
@@ -89,7 +92,8 @@ impl Config {
 
     /// Whether going from `self` to `new` needs an app restart.
     pub fn needs_restart(&self, new: &Config) -> bool {
-        (self.hot_key, self.gui_port, self.debug) != (new.hot_key, new.gui_port, new.debug)
+        let startup = |c: &Config| (c.hot_key, c.gui_port, c.gui_lan, c.debug);
+        startup(self) != startup(new)
     }
 
     fn with(&self, patch: &Map<String, Value>) -> Result<Config> {

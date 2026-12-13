@@ -30,7 +30,7 @@
   --danger: #ff8078; --ok: #2c8f4b; --warn: #e6b94a; --current: #1f3a2a;
 }
 * { box-sizing: border-box; }
-[hidden] { display: none !important; }
+[hidden], .remote .local-only { display: none !important; }
 body {
   margin: 0; min-height: 100vh; color: var(--text);
   font: 13px/1.35 system-ui, "Segoe UI", Roboto, sans-serif;
@@ -180,7 +180,7 @@ systemDark.onchange = applyTheme;
     <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4.5"/><path d="M12 1.5v2.5M12 20v2.5M1.5 12h2.5M20 12h2.5M4.6 4.6l1.8 1.8M17.6 17.6l1.8 1.8M19.4 4.6l-1.8 1.8M6.4 17.6l-1.8 1.8"/></svg>
     <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M21 14.5A8.5 8.5 0 019.5 3 7.5 7.5 0 1021 14.5z"/></svg>
   </button>
-  <button id="exit" class="btn" title="Quit qsorder" aria-label="Quit qsorder"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v9"/><path d="M6.8 7.2a8 8 0 1010.4 0"/></svg>Exit</button>
+  <button id="exit" class="btn local-only" title="Quit qsorder" aria-label="Quit qsorder"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v9"/><path d="M6.8 7.2a8 8 0 1010.4 0"/></svg>Exit</button>
 </header>
 
 <main class="desktop">
@@ -196,7 +196,7 @@ systemDark.onchange = applyTheme;
         <label title="Reference level: shifts the noise floor darker or brighter (the floor is tracked automatically)">Brightness <input id="bright" type="range" min="-20" max="20" step="1" value="0"></label>
         <label title="Dynamic range: higher pulls weak signals just above the noise up to bright colours">Contrast <input id="contrast" type="range" min="-10" max="10" step="1" value="0"></label>
       </div>
-      <div class="row">
+      <div class="row local-only">
         <label for="input">Input</label>
         <select id="input" class="input grow"></select>
         <button id="rescan" class="btn" title="Look for audio devices again">Rescan</button>
@@ -220,7 +220,7 @@ systemDark.onchange = applyTheme;
     </div>
   </section>
 
-  <section class="win out" id="settings">
+  <section class="win out local-only" id="settings">
     <div class="title"><h2>Config Console</h2><button class="out" aria-label="Minimize Config Console" aria-expanded="true">–</button></div>
     <form class="body" id="form" novalidate>
       <div id="groups" class="body" style="padding:0"></div>
@@ -516,7 +516,8 @@ async function pollStatus() {
       if (s.boot !== boot) { // first contact, or the app was restarted
         reset();
         boot = s.boot;
-        await loadInputs();
+        document.body.classList.toggle('remote', s.remote); // other computers can only look and listen
+        if (!s.remote) await loadInputs();
         await loadConfig();
         continue;
       }
@@ -535,7 +536,7 @@ async function pollStatus() {
       $('conn').className = 'grow dim';
       $('conn').textContent = s.exiting ? 'Quitting as soon as waiting clips are saved…'
         : s.restarting ? 'Restarting as soon as waiting clips are saved…'
-        : `v${s.version} · listening on UDP port ${config.port}`;
+        : `v${s.version} · listening on UDP port ${config.port}${s.remote ? ' · remote, listen only' : ''}`;
     } catch {
       $('conn').className = 'grow bad';
       $('conn').textContent = 'Not connected: qsorder is not running';
@@ -571,6 +572,7 @@ const GROUPS = {
   'Application': [
     { name: 'hot_key', label: 'Hotkey', type: 'text', prefix: 'Ctrl+Alt+', maxLength: 1, restart: true },
     { ...num('gui_port', 'GUI port', '', '', 65535), restart: true },
+    { name: 'gui_lan', label: 'Remote access', type: 'checkbox', hint: 'Other computers on the network can watch and play recordings. No password.', restart: true },
     { name: 'debug', label: 'Debug log', type: 'checkbox', hint: 'Writes qsorder-debug-log.txt next to the settings file.', restart: true },
   ],
 };

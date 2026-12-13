@@ -10,7 +10,13 @@ use qsorder::{
     web::{Gui, RESTARTED},
 };
 use serde_json::{Map, Value};
-use std::{net::UdpSocket, path::PathBuf, sync::Arc, sync::Mutex, thread, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
 use tiny_http::Server;
 
 /// Records N1MM Logger+ contest QSOs: keeps a rolling audio buffer and saves an MP3 around each
@@ -62,6 +68,9 @@ struct Args {
     /// Port of the local web GUI [default: 8873].
     #[arg(long)]
     gui_port: Option<u16>,
+    /// Let other computers on the network open the GUI, to watch and play recordings only (no password).
+    #[arg(long)]
+    gui_lan: bool,
     /// Config file [default: qsorder/config.json in the user's application data folder].
     #[arg(long)]
     config: Option<PathBuf>,
@@ -87,6 +96,7 @@ impl Args {
             ("radio", self.radio_nr.map(Value::from)),
             ("rate", self.sample_rate.map(Value::from)),
             ("gui_port", self.gui_port.filter(|p| *p != 0).map(Value::from)),
+            ("gui_lan", flag(self.gui_lan)),
             ("debug", flag(self.debug)),
         ];
         all.into_iter().filter_map(|(k, v)| Some((k.to_owned(), v?))).collect()
@@ -168,9 +178,14 @@ fn main() -> Result<()> {
     }
 
     if gui {
-        let server = bind_gui(c.gui_port, restarted)?;
-        let url = format!("http://{}/", server.server_addr());
+        let server = bind_gui(c.gui_port, c.gui_lan, restarted)?;
+        let port = server.server_addr().to_ip().map_or(c.gui_port, |a| a.port());
+        let url = format!("http://127.0.0.1:{port}/");
         println!("  GUI        {url}");
+        if c.gui_lan {
+            let ip = lan_ip().map_or("<this computer's IP>".into(), |ip| ip.to_string());
+            println!("  remote GUI http://{ip}:{port}/ (listen only, no password)");
+        }
         for e in [dir.err(), opened.err().map(|e| e.context("audio input"))].into_iter().flatten() {
             engine.log(Level::Error, format!("{e:#}"), None);
         }
@@ -196,18 +211,36 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// This computer's address on the network, if it has a default route. Sends nothing: connecting
+/// a UDP socket only picks the route.
+fn lan_ip() -> Option<IpAddr> {
+    let s = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    s.connect(("192.0.2.1", 9)).ok()?;
+    Some(s.local_addr().ok()?.ip())
+}
+
 /// Binds the GUI port, or one of the next few if it is taken.
-fn bind_gui(port: u16, restarted: bool) -> Result<Server> {
+fn bind_gui(port: u16, lan: bool, restarted: bool) -> Result<Server> {
+    let host = if lan { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
+    let bind = |p: u16| {
+        // Windows lets 0.0.0.0 and 127.0.0.1 share a port, so a second copy could end up behind
+        // the first one. Ask whether anybody answers instead of relying on the bind.
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, p));
+        if TcpStream::connect_timeout(&local, Duration::from_millis(100)).is_ok() {
+            return Err(anyhow!("port {p} is in use"));
+        }
+        Server::http((host, p)).map_err(|e| anyhow!(e))
+    };
     let mut last = None;
     // After a restart the previous process may need a moment to let go of the port.
     for _ in 0..if restarted { 25 } else { 0 } {
-        match Server::http(("127.0.0.1", port)) {
+        match bind(port) {
             Ok(s) => return Ok(s),
             Err(_) => thread::sleep(Duration::from_millis(200)),
         }
     }
     for p in port..=port.saturating_add(9) {
-        match Server::http(("127.0.0.1", p)) {
+        match bind(p) {
             Ok(s) => return Ok(s),
             Err(e) => last = Some(e),
         }

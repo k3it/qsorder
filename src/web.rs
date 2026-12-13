@@ -1,4 +1,5 @@
-//! Local web GUI: one embedded page polling a small API, served on 127.0.0.1 only.
+//! Local web GUI: one embedded page polling a small API, served on 127.0.0.1, or
+//! on every interface with `gui_lan`. Other computers can then look and listen but change nothing.
 
 use crate::{
     audio::{self, Capture, Msg},
@@ -12,6 +13,7 @@ use serde_json::json;
 use std::{
     fs::File,
     io::{Cursor, Read, Seek, SeekFrom},
+    net::IpAddr,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -64,8 +66,15 @@ impl Gui {
     fn handle(self: &Arc<Self>, mut req: Request, port: u16) -> std::io::Result<()> {
         let post = *req.method() == Method::Post;
         // DNS rebinding guard, and custom-header CSRF guard (cross-site pages can't set it without a preflight).
-        if !host_ok(header(&req, "Host"), port) || (post && header(&req, "X-Qsorder") != Some("1")) {
+        if !host_ok(header(&req, "Host"), port, self.started.gui_lan)
+            || (post && header(&req, "X-Qsorder") != Some("1"))
+        {
             return req.respond(Response::empty(403));
+        }
+        // There is no password, so every action (all of them are POSTs) is for this computer only.
+        let remote = !req.remote_addr().is_some_and(|a| a.ip().is_loopback());
+        if remote && post {
+            return req.respond(Response::from_string("only possible on the recording computer").with_status_code(403));
         }
         let url = req.url().to_owned();
         let (path, query) = url.split_once('?').unwrap_or((&url, ""));
@@ -83,6 +92,7 @@ impl Gui {
                 req.respond(json_response(&json!({
                     "boot": self.boot,
                     "version": env!("CARGO_PKG_VERSION"),
+                    "remote": remote,
                     "device": *lock(&self.capture.device),
                     "level_db": level_db,
                     "pending": self.engine.pending(),
@@ -122,7 +132,7 @@ impl Gui {
                 req.respond(Response::empty(204))
             }
             (true, "/api/browse") => {
-                // Opens a native folder picker on this machine (the GUI is local-only).
+                // Opens a native folder picker on this machine (remote POSTs are refused above).
                 let start = self.engine.cfg().dir.to_string_lossy().into_owned();
                 match pick_folder(&start) {
                     Some(dir) => req.respond(json_response(&json!({ "dir": dir }))),
@@ -324,8 +334,13 @@ fn parse_range(r: &str, len: u64) -> Option<(u64, u64)> {
     (from < to).then_some((from, to))
 }
 
-fn host_ok(host: Option<&str>, port: u16) -> bool {
-    host.is_some_and(|h| ["127.0.0.1", "localhost"].iter().any(|n| h.eq_ignore_ascii_case(&format!("{n}:{port}"))))
+/// With `lan`, also accepts addresses and local computer names (`shack-pc`, `shack-pc.local`):
+/// names no outside website can have, so DNS rebinding stays blocked.
+fn host_ok(host: Option<&str>, port: u16, lan: bool) -> bool {
+    let Some((name, p)) = host.and_then(|h| h.rsplit_once(':')) else { return false };
+    let name = name.to_ascii_lowercase();
+    let local = || name.parse::<IpAddr>().is_ok() || !name.trim_end_matches(".local").contains(['.', ':', '[']);
+    p.parse() == Ok(port) && !name.is_empty() && (name == "127.0.0.1" || name == "localhost" || (lan && local()))
 }
 
 #[cfg(test)]
@@ -345,10 +360,16 @@ mod tests {
 
     #[test]
     fn host_check() {
-        assert!(host_ok(Some("127.0.0.1:8000"), 8000));
-        assert!(host_ok(Some("localhost:8000"), 8000));
-        for bad in [Some("localhost:8001"), Some("evil.example:8000"), Some("127.0.0.1"), None] {
-            assert!(!host_ok(bad, 8000), "{bad:?}");
+        for lan in [false, true] {
+            assert!(host_ok(Some("127.0.0.1:8000"), 8000, lan));
+            assert!(host_ok(Some("LocalHost:8000"), 8000, lan));
+            for bad in [Some("localhost:8001"), Some("evil.example:8000"), Some("127.0.0.1"), Some(":8000"), None] {
+                assert!(!host_ok(bad, 8000, lan), "{bad:?}");
+            }
+        }
+        for name in ["192.168.1.5:8000", "Shack-PC:8000", "shack-pc.local:8000"] {
+            assert!(host_ok(Some(name), 8000, true), "{name}");
+            assert!(!host_ok(Some(name), 8000, false), "{name}");
         }
     }
 }

@@ -50,6 +50,7 @@ override them for that run.
 | `-P, --port` | 12060 | UDP port the logger broadcasts to |
 | `-p, --path` | the executable's folder | output directory |
 | `--gui-port` | 8873 | web GUI at http://127.0.0.1:8873 (next free port if taken; `0` disables it) |
+| `--gui-lan` | off | let other computers open the GUI, listen only (see [Remote listening](#remote-listening)) |
 | `--config` | per user | settings file; use separate files to run several copies |
 | `-D, --debug` | off | write a debug log to `qsorder-debug-log.txt`, next to the settings file |
 
@@ -71,11 +72,23 @@ properly. Set `--gui-port 0` to turn the GUI off.
 - **Qsorder Console**: a live waterfall of the input (time runs left to right, pitch bottom to top,
   up to half the MP3 sample rate) on which CW can be read by eye, the input device, **Record now**,
   a player for this session's recordings, and the log. Clips that look silent are flagged.
-- **Config Console**: every setting. Most apply as soon as they are saved; the hotkey, GUI port and
-  debug log need a restart, which the GUI offers. It waits for unfinished clips first.
+- **Config Console**: every setting. Most apply as soon as they are saved; the hotkey, GUI port,
+  remote access and debug log need a restart, which the GUI offers. It waits for unfinished clips first.
 
 Settings are saved in `%APPDATA%\qsorder\config.json` on Windows, `~/.config/qsorder/config.json` on
 Linux and `~/Library/Application Support/qsorder/config.json` on macOS.
+
+### Remote listening
+
+Start with `--gui-lan`, or tick **Remote access** in the Config Console and restart, to open the GUI
+from another computer, for example so the team lead can replay a recent QSO. qsorder prints the
+address to use, such as `http://192.168.1.5:8873/`; the computer's plain name (`http://shack-pc:8873/`)
+works too if the network resolves it. Allow qsorder through the Windows Firewall if asked.
+
+Remote visitors see the waterfall and log and can play this session's recordings. Recording,
+settings, restart and exit work only on the recording computer itself. There is no password or
+encryption: anyone who can reach the port can listen, so use it on a trusted network or VPN and do
+not forward the port to the internet.
 
 To work on the GUI without a radio: `cargo run --example gui_demo`.
 
