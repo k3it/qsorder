@@ -56,6 +56,11 @@ button, input, select { font: inherit; color: inherit; }
 .brand svg { width: 26px; height: 26px; }
 #conn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #conn.bad { color: var(--danger); font-weight: 700; }
+#theme svg, #exit svg { width: 16px; height: 16px; }
+.icon-moon { display: none; }
+:root[data-theme="dark"] .icon-sun { display: none; }
+:root[data-theme="dark"] .icon-moon { display: inline; }
+#exit:hover:not(:active) { color: var(--danger); }
 
 .desktop {
   display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 10px; align-items: start;
@@ -168,7 +173,11 @@ systemDark.onchange = applyTheme;
   </h1>
   <span id="conn" class="grow dim" role="status"></span>
   <span id="clock" class="mono"></span>
-  <button id="theme" class="btn" title="Switch between light and dark">Light / dark</button>
+  <button id="theme" class="btn" title="Switch between light and dark" aria-label="Switch between light and dark">
+    <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4.5"/><path d="M12 1.5v2.5M12 20v2.5M1.5 12h2.5M20 12h2.5M4.6 4.6l1.8 1.8M17.6 17.6l1.8 1.8M19.4 4.6l-1.8 1.8M6.4 17.6l-1.8 1.8"/></svg>
+    <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M21 14.5A8.5 8.5 0 019.5 3 7.5 7.5 0 1021 14.5z"/></svg>
+  </button>
+  <button id="exit" class="btn" title="Quit qsorder" aria-label="Quit qsorder"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v9"/><path d="M6.8 7.2a8 8 0 1010.4 0"/></svg>Exit</button>
 </header>
 
 <main class="desktop">
@@ -252,6 +261,10 @@ for (const win of document.querySelectorAll('.win')) {
 $('theme').onclick = () => {
   localStorage.setItem('theme', document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
   applyTheme();
+};
+$('exit').onclick = async () => {
+  if (!confirm('Quit qsorder? Recording will stop.')) return;
+  try { await post('/api/exit'); } catch { /* the connection just drops */ }
 };
 const tick = () => { $('clock').textContent = new Date().toISOString().slice(11, 19) + 'Z'; };
 setInterval(tick, 1000);

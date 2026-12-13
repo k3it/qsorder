@@ -116,6 +116,16 @@ impl Gui {
                 self.engine.record_now();
                 req.respond(Response::empty(204))
             }
+            (true, "/api/exit") => {
+                let me = Arc::clone(self);
+                thread::spawn(move || {
+                    while me.engine.pending() > 0 {
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    std::process::exit(0);
+                });
+                req.respond(Response::empty(204))
+            }
             (true, "/api/restart") => {
                 if !self.restarting.swap(true, Ordering::SeqCst) {
                     let me = Arc::clone(self);
