@@ -1,8 +1,11 @@
 //! Spectrogram columns for the GUI, computed from the ring on request.
 //!
-//! One setting serves CW and SSB: a 46 ms Hann window (about 23 ms effective) is shorter than a
-//! 30 WPM dot, so dots and gaps stay separate, yet narrow enough (~40 Hz) to separate CW signals
-//! and voice harmonics. The FFT is zero-padded to bins of 12 Hz or less, with 100 columns a second.
+//! One setting serves CW and SSB: a 46 ms Blackman-Harris window. Its ~-92 dB sidelobes keep a
+//! strong signal (a loud contest station) from splattering into a vertical smear across the
+//! display, the way a Hann window's -31 dB sidelobes would, and its tight central taper localises
+//! the keying in time so CW dits and the gaps between them stay crisp. The main lobe is still
+//! narrow enough (~-3 dB at ~40 Hz) to separate CW signals and voice harmonics. The FFT is
+//! zero-padded to bins of 12 Hz or less, with 100 columns a second.
 
 use crate::{
     engine::lock,
@@ -40,8 +43,14 @@ pub fn columns(ring: &Mutex<Ring>, from: u64, max_hz: f32, pick: fn(&Frame) -> f
     let n = (rate.div_ceil(MAX_BIN_HZ) as usize).next_power_of_two();
     let bin_hz = rate as f32 / n as f32;
     let bins = ((max_hz / bin_hz) as usize).clamp(1, n / 2);
-    let hann: Vec<f32> = (0..win).map(|i| 0.5 - 0.5 * (TAU * i as f32 / win as f32).cos()).collect();
-    let scale = 2.0 / hann.iter().sum::<f32>() / 32768.0; // full-scale sine = 0 dB
+    // Blackman-Harris 4-term (periodic form), for low sidelobes and a tight central taper.
+    let window: Vec<f32> = (0..win)
+        .map(|i| {
+            let t = TAU * i as f32 / win as f32;
+            0.35875 - 0.48829 * t.cos() + 0.14128 * (2.0 * t).cos() - 0.01168 * (3.0 * t).cos()
+        })
+        .collect();
+    let scale = 2.0 / window.iter().sum::<f32>() / 32768.0; // full-scale sine = 0 dB
     let twiddles: Vec<(f32, f32)> = (0..n / 2).map(|i| (-TAU * i as f32 / n as f32).sin_cos()).collect();
 
     let mut data = Vec::with_capacity((next - first) as usize * bins);
@@ -49,7 +58,7 @@ pub fn columns(ring: &Mutex<Ring>, from: u64, max_hz: f32, pick: fn(&Frame) -> f
     for col in 0..(next - first) as usize {
         let block = &frames[col * hop..][..win];
         x.fill((0.0, 0.0));
-        for ((x, f), w) in x.iter_mut().zip(block).zip(&hann) {
+        for ((x, f), w) in x.iter_mut().zip(block).zip(&window) {
             x.0 = pick(f) * w * scale;
         }
         fft(&mut x, &twiddles);
