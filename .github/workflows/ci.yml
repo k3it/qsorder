@@ -6,6 +6,9 @@ on:
     tags: ["v*"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
@@ -18,13 +21,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: ${{ matrix.os == 'macos-latest' && 'x86_64-apple-darwin' || '' }}
       - uses: Swatinem/rust-cache@v2
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
-      - run: cargo build --release
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Universal macOS binary (Apple Silicon and Intel)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --locked --target x86_64-apple-darwin
+          lipo -create -output qsorder-universal target/release/qsorder target/x86_64-apple-darwin/release/qsorder
+          mv qsorder-universal target/release/qsorder
+          lipo -info target/release/qsorder
       - uses: actions/upload-artifact@v4
         with:
           name: qsorder-${{ runner.os }}
@@ -43,7 +54,7 @@ jobs:
       - uses: taiki-e/install-action@cargo-llvm-cov
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
-      - run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
+      - run: cargo llvm-cov --all-features --workspace --locked --lcov --output-path lcov.info
       - run: |
           { echo '### Coverage'; echo '```'; cargo llvm-cov report --summary-only; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: codecov/codecov-action@v5
@@ -61,6 +72,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
       - run: |
+          chmod +x qsorder-Linux/qsorder qsorder-macOS/qsorder # artifacts lose the executable bit
           for d in qsorder-*; do (cd "$d" && zip -9 "../$d.zip" *); done
           sha256sum qsorder-*.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
