@@ -42,7 +42,7 @@ override them for that run.
 | `-d, --delay` | 20 | seconds after the QSO |
 | `-i, --device` | system default | input index or part of its name |
 | `-q, --query-inputs` | — | list input devices and exit |
-| `-R, --sample-rate` | 11025 | MP3 sample rate (32 kbps CBR) |
+| `-R, --sample-rate` | 11025 | MP3 sample rate (32 kbps CBR); [higher is not better](#sample-rate) |
 | `-S, --so2r` | off | radio 1 = left channel, radio 2 = right channel |
 | `-s / -r` | all | only this network station / radio number |
 | `-C, --continuous` | off | also record hourly files in `AUDIO_<year>/` |
@@ -60,6 +60,13 @@ delay captures the tail end of a contact after it was entered into the log. Edit
 call lookups, score reports and spots never trigger a recording. Pressing the hotkey
 (default Ctrl+Alt+O) saves the current buffer immediately into `AUDIO_<year>/` — use it whenever
 you hear something interesting, even when N1MM is not running.
+
+### Sample rate
+
+Keep the default 11025 Hz. It records audio up to 5.5 kHz, while radio filters usually pass 3 kHz or
+less, and 500 Hz or less on CW. The extra room is for the local operator's voice, which can be a
+little wider than the DX station's. A higher rate adds nothing from the radio, and because the MP3
+bitrate is fixed at 32 kbps, it spreads the same bits thinner and can make clips sound worse.
 
 ## Web GUI
 

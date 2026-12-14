@@ -62,7 +62,7 @@ struct Args {
     /// Record only QSOs from this radio number.
     #[arg(short = 'r', long)]
     radio_nr: Option<u32>,
-    /// MP3 sample rate [default: 11025].
+    /// MP3 sample rate; higher than the default is not recommended, it adds nothing to radio audio [default: 11025].
     #[arg(short = 'R', long)]
     sample_rate: Option<u32>,
     /// Port of the local web GUI [default: 8873].
