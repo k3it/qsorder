@@ -1,6 +1,21 @@
 //! N1MM Logger+ `<contactinfo>` UDP packets.
 
 use chrono::{DateTime, NaiveDate, Utc};
+use std::path::{Path, PathBuf};
+
+/// Where N1MM+ users keep contest recordings: a "Contest Recordings" folder in N1MM's user files
+/// folder (Documents\N1MM Logger+), as the N1MM docs suggest for qsorder. `None` when N1MM+ is
+/// not installed for this user.
+// TODO: confirm where N1MM+ itself looks for recordings (an ini key or registry value), and
+// read it here instead of assuming the default user files folder.
+pub fn recording_dir() -> Option<PathBuf> {
+    recording_dir_in(&dirs::document_dir()?)
+}
+
+fn recording_dir_in(documents: &Path) -> Option<PathBuf> {
+    let user_files = documents.join("N1MM Logger+");
+    user_files.is_dir().then(|| user_files.join("Contest Recordings"))
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Contact {
@@ -103,6 +118,16 @@ impl Dedup {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recording_dir_only_when_n1mm_is_installed() {
+        let docs = std::env::temp_dir().join(format!("qsorder-docs-{}", std::process::id()));
+        std::fs::create_dir_all(&docs).unwrap();
+        assert_eq!(super::recording_dir_in(&docs), None);
+        std::fs::create_dir_all(docs.join("N1MM Logger+")).unwrap();
+        assert_eq!(super::recording_dir_in(&docs), Some(docs.join("N1MM Logger+").join("Contest Recordings")));
+        std::fs::remove_dir_all(&docs).ok();
+    }
+
     use super::*;
 
     const PACKET: &str = include_str!("../tests/udp-test-packet.xml");

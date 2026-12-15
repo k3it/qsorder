@@ -48,7 +48,7 @@ override them for that run.
 | `-C, --continuous` | off | also record hourly files in `AUDIO_<year>/` |
 | `-k, --hot-key` | O | Ctrl+Alt+key saves the buffer now (Windows, Linux/X11) |
 | `-P, --port` | 12060 | UDP port the logger broadcasts to |
-| `-p, --path` | the executable's folder | output directory |
+| `-p, --path` | see below | output directory: on first run, N1MM's `Contest Recordings` folder (in `Documents\N1MM Logger+`) if N1MM+ is installed, otherwise `Documents\qsorder`; saved, change it in the Config Console |
 | `--gui-port` | 8873 | web GUI at http://127.0.0.1:8873 (next free port if taken; `0` disables it) |
 | `--gui-lan` | off | let other computers open the GUI, listen only (see [Remote listening](#remote-listening)) |
 | `--config` | per user | settings file; use separate files to run several copies |
@@ -98,6 +98,27 @@ encryption: anyone who can reach the port can listen, so use it on a trusted net
 not forward the port to the internet.
 
 To work on the GUI without a radio: `cargo run --example gui_demo`.
+
+If the UDP port is already taken at startup (usually by another qsorder), qsorder asks whether to
+run on the next free port for this run, or to exit. N1MM must then also send contacts to that port.
+
+## Desktop app (experimental)
+
+`src-tauri/` builds the same recorder as a desktop app (Tauri 2). It uses the same web GUI, shown
+in a window of its own, with a tray icon: Show, Snap buffer, Open recordings folder, Exit.
+Closing the window keeps recording. On first start it asks where to save recordings, and the same
+port check is a dialog. The installers are NSIS/MSI on Windows, .dmg on macOS, and .deb/AppImage
+on Linux. CI builds them on the `tauri` branch
+(`.github/workflows/tauri.yml`).
+
+```
+cargo install tauri-cli --version "^2" --locked
+cd src-tauri
+cargo tauri dev      # run it
+cargo tauri build    # installers in src-tauri/target/release/bundle/
+```
+
+On Linux it needs `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev`.
 
 <!-- TODO: add web GUI screenshot once the new interface is finalized -->
 

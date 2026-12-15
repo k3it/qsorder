@@ -12,3 +12,7 @@
 # Local audio recordings (if run from the repo root)
 /AUDIO_*/
 /*_20*/
+
+# Desktop app (Tauri) build output and generated schemas
+/src-tauri/target
+/src-tauri/gen

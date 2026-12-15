@@ -42,15 +42,14 @@ pub struct Config {
     pub debug: bool,
 }
 
-/// Default output folder: the directory the executable lives in, so a double-clicked qsorder
-/// records next to itself. The current directory is unreliable on Windows — it is often
-/// `C:\Windows\System32` when the exe is launched from Explorer.
+/// Default output folder: N1MM's "Contest Recordings" folder when N1MM+ is installed, otherwise
+/// Documents/qsorder. Never the executable's folder: installed copies (Program Files, the
+/// Microsoft Store's WindowsApps) cannot write there.
 pub fn default_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| ".".into())
+    crate::n1mm::recording_dir()
+        .or_else(|| dirs::document_dir().map(|d| d.join("qsorder")))
+        .or_else(|| dirs::home_dir().map(|d| d.join("qsorder")))
+        .unwrap_or_else(|| "qsorder".into())
 }
 
 impl Default for Config {
@@ -192,6 +191,13 @@ fn write(file: &Path, c: &Config) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn default_dir_is_not_the_executable_folder() {
+        let exe = std::env::current_exe().unwrap();
+        assert_ne!(Some(default_dir().as_path()), exe.parent());
+        assert!(default_dir().is_absolute());
+    }
 
     fn map(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()

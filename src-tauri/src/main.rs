@@ -1,0 +1,192 @@
+//! qsorder as a desktop app: the same recorder and web GUI as the console program, shown in a
+//! window of its own, with a tray icon. Closing the window keeps recording; the tray's Exit
+//! (or the GUI's) stops it.
+
+// No console window on Windows (debug builds keep it, for println and panics).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use anyhow::{Context, Result};
+use qsorder::{
+    app,
+    config::{self, Store},
+    engine::Engine,
+    web::RESTARTED,
+};
+use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+use serde_json::{Map, Value};
+use std::{path::Path, sync::Arc};
+use tauri::{
+    AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
+
+const TITLE: &str = "qsorder";
+
+fn main() {
+    if let Err(e) = run() {
+        message(MessageLevel::Error, &format!("qsorder could not start:\n\n{e:#}"));
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let restarted = std::env::var_os(RESTARTED).is_some();
+    let file = config::default_file();
+    let first_run = !file.exists();
+    let (mut store, warning) = Store::load(file, Map::new());
+    let debug_log = app::init_log(&store, store.effective()?.debug);
+    if first_run {
+        choose_folder(&store)?;
+    }
+    check_port(&mut store, restarted)?;
+
+    let mut warnings: Vec<String> = warning.into_iter().collect();
+    warnings.extend(debug_log.err());
+    let started = app::start(store, true, restarted, warnings)?;
+    let url = started.gui_url.context("the GUI did not start")?;
+    let engine = started.engine;
+
+    let e = Arc::clone(&engine);
+    tauri::Builder::default()
+        .setup(move |a| {
+            WebviewWindowBuilder::new(a, "main", WebviewUrl::External(url.parse()?))
+                .title(format!("{TITLE} {}", env!("CARGO_PKG_VERSION")))
+                .inner_size(1150.0, 820.0)
+                .min_inner_size(640.0, 480.0)
+                .build()?;
+            tray(a.handle(), e)?;
+            Ok(())
+        })
+        // A recorder should keep running: closing the window only hides it.
+        .on_window_event(|w, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                w.hide().ok();
+            }
+        })
+        .build(tauri::generate_context!())?
+        .run(move |_, event| {
+            if let RunEvent::Exit = event {
+                // Logoff, shutdown, or the tray's Exit after it has saved everything.
+                engine.shutdown(true);
+            }
+        });
+    Ok(())
+}
+
+/// The tray icon and its menu.
+fn tray(a: &AppHandle, engine: Arc<Engine>) -> tauri::Result<()> {
+    let show = MenuItem::with_id(a, "show", "Show qsorder", true, None::<&str>)?;
+    let snap = MenuItem::with_id(a, "snap", "Snap buffer", true, None::<&str>)?;
+    let folder = MenuItem::with_id(a, "folder", "Open recordings folder", true, None::<&str>)?;
+    let exit = MenuItem::with_id(a, "exit", "Exit", true, None::<&str>)?;
+    let line = PredefinedMenuItem::separator(a)?;
+    let menu = Menu::with_items(a, &[&show, &snap, &folder, &line, &exit])?;
+    let mut tray = TrayIconBuilder::with_id("tray")
+        .tooltip(TITLE)
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(move |a, event| match event.id.as_ref() {
+            "show" => show_window(a),
+            "snap" => engine.record_now(),
+            "folder" => app::open(&engine.cfg().dir.to_string_lossy()),
+            "exit" => {
+                let (a, engine) = (a.clone(), Arc::clone(&engine));
+                // Waits for clips still recording their post-roll, so not on the UI thread.
+                std::thread::spawn(move || {
+                    if let Some(t) = a.tray_by_id("tray") {
+                        t.set_tooltip(Some("qsorder: saving the last clips…")).ok();
+                    }
+                    engine.shutdown(false);
+                    a.exit(0);
+                });
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|t, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_window(t.app_handle());
+            }
+        });
+    if let Some(icon) = a.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(a)?;
+    Ok(())
+}
+
+fn show_window(a: &AppHandle) {
+    if let Some(w) = a.get_webview_window("main") {
+        w.show().ok();
+        w.unminimize().ok();
+        w.set_focus().ok();
+    }
+}
+
+/// First start: offers the folder found for recordings (N1MM's, or Documents) or another one,
+/// and saves the choice. It can be changed later in the Config Console.
+fn choose_folder(store: &Store) -> Result<()> {
+    let dir = store.effective()?.dir;
+    let found = if qsorder::n1mm::recording_dir().is_some() {
+        "qsorder will save recordings in N1MM Logger+'s folder:"
+    } else {
+        "N1MM Logger+ was not found for this user. qsorder will save recordings in:"
+    };
+    let text = format!("{found}\n\n{}\n\nYou can change this later in the Config Console.", dir.display());
+    let answer = MessageDialog::new()
+        .set_level(MessageLevel::Info)
+        .set_title("qsorder - first start")
+        .set_description(text)
+        .set_buttons(MessageButtons::OkCancelCustom("Use this folder".into(), "Choose another…".into()))
+        .show();
+    let chosen = match answer {
+        MessageDialogResult::Custom(b) if b.starts_with("Choose") => {
+            FileDialog::new().set_title("qsorder recordings folder").set_directory(existing_parent(&dir)).pick_folder()
+        }
+        _ => None,
+    };
+    let dir = chosen.unwrap_or(dir);
+    store.update(&Map::from_iter([("dir".to_owned(), Value::from(dir.to_string_lossy()))]))?;
+    Ok(())
+}
+
+/// The UDP port is taken, most likely by another qsorder: run on the next free port (for this
+/// run only, the saved settings keep the usual port) or exit.
+fn check_port(store: &mut Store, restarted: bool) -> Result<()> {
+    let port = store.effective()?.port;
+    if app::udp_port_free_after(port, restarted) {
+        return Ok(());
+    }
+    let Some(next) = app::next_free_udp(port) else {
+        return Ok(()); // the GUI shows the port error
+    };
+    let text = format!(
+        "UDP port {port} is already in use, probably by another qsorder.\n\n\
+         This copy can run on port {next} instead. N1MM Logger+ must then also send contacts \
+         to 127.0.0.1:{next} (Broadcast Data tab), or this copy records no QSOs."
+    );
+    let run_here = format!("Run on port {next}");
+    let answer = MessageDialog::new()
+        .set_level(MessageLevel::Warning)
+        .set_title("qsorder is already running")
+        .set_description(text)
+        .set_buttons(MessageButtons::OkCancelCustom(run_here.clone(), "Exit".into()))
+        .show();
+    match answer {
+        MessageDialogResult::Custom(b) if b == run_here => {
+            store.overrides.insert("port".into(), next.into());
+            Ok(())
+        }
+        _ => std::process::exit(0),
+    }
+}
+
+/// The nearest folder at or above `dir` that exists, for a picker to start in.
+fn existing_parent(dir: &Path) -> &Path {
+    dir.ancestors().find(|d| d.is_dir()).unwrap_or(dir)
+}
+
+fn message(level: MessageLevel, text: &str) {
+    MessageDialog::new().set_level(level).set_title(TITLE).set_description(text).set_buttons(MessageButtons::Ok).show();
+}

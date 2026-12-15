@@ -1,0 +1,218 @@
+//! Startup shared by the console program (`src/main.rs`) and the desktop app (`src-tauri`).
+
+use crate::{
+    audio,
+    config::Store,
+    engine::{Engine, Level, lock},
+    hotkey,
+    ring::Ring,
+    web::Gui,
+};
+use anyhow::{Context, Result, anyhow, bail};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+use tiny_http::Server;
+
+/// A running recorder.
+pub struct Started {
+    pub engine: Arc<Engine>,
+    /// The local GUI's address, when the GUI is on.
+    pub gui_url: Option<String>,
+    /// What the console program prints at startup, one line each.
+    pub summary: Vec<String>,
+}
+
+/// Sets up logging: warnings to stderr, or with `debug` a debug log next to the settings file.
+/// Returns the log file, or why it could not be made.
+pub fn init_log(store: &Store, debug: bool) -> Result<Option<PathBuf>, String> {
+    // Next to the config file: the current directory may not be writable (often C:\Windows\System32).
+    let file = store.file.with_file_name("qsorder-debug-log.txt");
+    let mut log = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"));
+    let mut result = Ok(None);
+    if debug {
+        let dir = file.parent().map_or(Ok(()), std::fs::create_dir_all);
+        match dir.and_then(|()| std::fs::File::create(&file)) {
+            Ok(f) => {
+                log.filter_module("qsorder", log::LevelFilter::Debug).target(env_logger::Target::Pipe(Box::new(f)));
+                result = Ok(Some(file));
+            }
+            Err(e) => result = Err(format!("no debug log: {}: {e}", file.display())),
+        }
+    }
+    log.try_init().ok();
+    result
+}
+
+/// Starts recording: audio capture, the N1MM listener, continuous files, the hotkey and (with
+/// `gui`) the web GUI. `warnings` go into the GUI log. With the GUI, problems with the output
+/// folder or the audio input are shown there and can be fixed there; without it they are errors.
+pub fn start(store: Store, gui: bool, restarted: bool, warnings: Vec<String>) -> Result<Started> {
+    let c = store.effective()?;
+    let dir = std::fs::create_dir_all(&c.dir).with_context(|| format!("output directory {}", c.dir.display()));
+    let ring = Arc::new(Mutex::new(Ring::new(c.rate, c.buffer_secs())));
+    let (capture, opened) = audio::spawn(c.device.clone(), Arc::clone(&ring));
+    let engine = Engine::new(c.clone(), ring);
+
+    let mut s = vec![
+        format!("qsorder {} - QSO recorder for N1MM Logger+", env!("CARGO_PKG_VERSION")),
+        format!("  settings   {}", store.file.display()),
+        format!("  input      {}", lock(&capture.device)),
+        format!("  clip       {}s before + {}s after each QSO, {} Hz mp3", c.pre, c.post, c.rate),
+        format!("  output     {}", std::path::absolute(&c.dir)?.display()),
+        format!("  UDP port   {}", c.port),
+    ];
+    if c.so2r {
+        s.push("  SO2R       radio 1 = left, radio 2 = right".into());
+    }
+    if let Some(n) = c.station {
+        s.push(format!("  station    only #{n}"));
+    }
+    if let Some(r) = c.radio {
+        s.push(format!("  radio      only #{r}"));
+    }
+    let key = c.hot_key.to_ascii_uppercase();
+    let hotkey = hotkey::spawn(key, Arc::clone(&engine));
+    match &hotkey {
+        Ok(()) => s.push(format!("  hotkey     Ctrl+Alt+{key}")),
+        Err(e) => s.push(format!("  hotkey     disabled: {e}")),
+    }
+    if c.continuous {
+        s.push("  continuous hourly files in AUDIO_<year>/".into());
+    }
+    for w in warnings {
+        engine.log(Level::Warn, w, None);
+    }
+
+    let mut gui_url = None;
+    if gui {
+        let server = bind_gui(c.gui_port, c.gui_lan, restarted)?;
+        let port = server.server_addr().to_ip().map_or(c.gui_port, |a| a.port());
+        let url = format!("http://127.0.0.1:{port}/");
+        s.push(format!("  GUI        {url}"));
+        if c.gui_lan {
+            let ip = lan_ip().map_or("<this computer's IP>".into(), |ip| ip.to_string());
+            s.push(format!("  remote GUI http://{ip}:{port}/ (listen only, no password)"));
+        }
+        for e in [dir.err(), opened.err().map(|e| e.context("audio input"))].into_iter().flatten() {
+            engine.log(Level::Error, format!("{e:#}"), None);
+        }
+        if let Err(e) = hotkey {
+            engine.log(Level::Warn, format!("hotkey Ctrl+Alt+{key} is off: {e}"), None);
+        }
+        let gui = Gui::new(Arc::clone(&engine), capture, store);
+        thread::spawn(move || gui.serve(server));
+        gui_url = Some(url);
+    } else {
+        dir?;
+        opened?;
+        if !udp_port_free(c.port) {
+            bail!("UDP port {} is in use (another qsorder or N1MM plugin?), pick another with -P", c.port);
+        }
+    }
+    let e = Arc::clone(&engine);
+    thread::spawn(move || e.continuous());
+    let e = Arc::clone(&engine);
+    thread::spawn(move || e.serve_udp());
+    Ok(Started { engine, gui_url, summary: s })
+}
+
+/// True if nothing else listens on this UDP port. Binding is exclusive here: std sets no
+/// SO_REUSEADDR, so a second qsorder (or an N1MM plugin) on the port makes the bind fail.
+pub fn udp_port_free(port: u16) -> bool {
+    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
+}
+
+/// The first free UDP port after `port`, trying the next 20.
+pub fn next_free_udp(port: u16) -> Option<u16> {
+    (port.checked_add(1)?..=port.saturating_add(20)).find(|&p| udp_port_free(p))
+}
+
+/// Like `udp_port_free`, but after a restart gives the previous process a few seconds to let go.
+pub fn udp_port_free_after(port: u16, restarted: bool) -> bool {
+    let until = Instant::now() + Duration::from_secs(if restarted { 5 } else { 0 });
+    loop {
+        if udp_port_free(port) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// This computer's address on the network, if it has a default route. Sends nothing: connecting
+/// a UDP socket only picks the route.
+fn lan_ip() -> Option<IpAddr> {
+    let s = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    s.connect(("192.0.2.1", 9)).ok()?;
+    Some(s.local_addr().ok()?.ip())
+}
+
+/// Binds the GUI port, or one of the next few if it is taken.
+fn bind_gui(port: u16, lan: bool, restarted: bool) -> Result<Server> {
+    let host = if lan { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
+    let bind = |p: u16| {
+        // Windows lets 0.0.0.0 and 127.0.0.1 share a port, so a second copy could end up behind
+        // the first one. Ask whether anybody answers instead of relying on the bind.
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, p));
+        if TcpStream::connect_timeout(&local, Duration::from_millis(100)).is_ok() {
+            return Err(anyhow!("port {p} is in use"));
+        }
+        Server::http((host, p)).map_err(|e| anyhow!(e))
+    };
+    let mut last = None;
+    // After a restart the previous process may need a moment to let go of the port.
+    for _ in 0..if restarted { 25 } else { 0 } {
+        match bind(port) {
+            Ok(s) => return Ok(s),
+            Err(_) => thread::sleep(Duration::from_millis(200)),
+        }
+    }
+    for p in port..=port.saturating_add(9) {
+        match bind(p) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(anyhow!("no free GUI port from {port} up, pick another with --gui-port: {}", last.expect("tried one")))
+}
+
+/// Opens a URL in the default browser, or a folder in the file manager.
+pub fn open(target: &str) {
+    use std::process::Command;
+    let cmd = if cfg!(windows) {
+        // `explorer` for folders: `start` would treat a path with spaces as a window title.
+        if target.starts_with("http") {
+            Command::new("cmd").args(["/C", "start", "", target]).spawn()
+        } else {
+            Command::new("explorer").arg(target).spawn()
+        }
+    } else if cfg!(target_os = "macos") {
+        Command::new("open").arg(target).spawn()
+    } else {
+        Command::new("xdg-open").arg(target).spawn()
+    };
+    if let Err(e) = cmd {
+        log::warn!("could not open {target}: {e}");
+        eprintln!("could not open ({e}), go to {target}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_free_udp_skips_a_bound_port() {
+        let held = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(!udp_port_free(port));
+        assert_ne!(next_free_udp(port - 1), Some(port));
+    }
+}
