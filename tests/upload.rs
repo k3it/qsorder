@@ -310,3 +310,68 @@ fn metering_starts_without_a_restart() {
     assert!(last.at.elapsed() < Duration::from_secs(3));
     u.stop();
 }
+
+#[test]
+fn backfill_queues_only_what_the_site_lacks() {
+    let s = Station::new("backfill");
+    let u = s.uploader();
+    let on_site = s.clip("ONSITE");
+    u.enqueue(&on_site, true);
+    until("the first upload", || done(&u, &on_site));
+    // The site has it from another computer: the local queue does not know.
+    std::fs::remove_dir_all(s.dir.join(format!("upload-queue-{}", host(&s.server.url)))).unwrap();
+    u.stop();
+    let u = s.uploader();
+
+    let old: Vec<PathBuf> = ["OLD1", "OLD2"].iter().map(|c| s.clip(c)).collect();
+    let audio = s.dir.join("TEST_2026").join("AUDIO_2026");
+    std::fs::create_dir_all(&audio).unwrap();
+    for name in ["HOTKEY_de_AUDIO_AUDIO_RF_20261215_101010Z_0MHz.mp3", "CONTEST_AUDIO_20261215_1000Z.mp3"] {
+        std::fs::write(audio.join(name), b"ID3 never sent").unwrap();
+    }
+    let bad = s.dir.join("TEST_2026").join("OK1ABC_de_K3IT_MY CONTEST_CW_20261215_101010Z_14MHz.mp3");
+    std::fs::write(&bad, b"ID3 a space in the name").unwrap();
+    std::fs::write(s.dir.join("TEST_2026").join("notes.txt"), b"not audio").unwrap();
+
+    let sum = u.backfill(&s.dir.join("TEST_2026")).unwrap();
+    assert_eq!((sum.queued, sum.present, sum.skipped_name, sum.conflict), (2, 1, 1, 0), "{sum}");
+    until("the old recordings", || old.iter().all(|p| done(&u, p)));
+    let names: Vec<String> = s.server.seen("put").iter().map(|p| p.path.clone()).collect();
+    assert!(
+        names.iter().all(|n| !n.contains("hotkey") && !n.contains("contest_audio") && !n.contains("my")),
+        "{names:?}"
+    );
+    assert_eq!(names.len(), 3, "ONSITE once (before), then the two old ones");
+    let checked = s.server.seen("check");
+    assert_eq!(checked.len(), 1);
+    let items: serde_json::Value = serde_json::from_slice(&checked[0].body).unwrap();
+    assert_eq!(items["items"].as_array().unwrap().len(), 3);
+
+    let again = u.backfill(&s.dir.join("TEST_2026")).unwrap();
+    assert_eq!((again.queued, again.present), (0, 3), "{again}");
+    let log: Vec<String> = s.engine.events_since(0).into_iter().map(|e| e.text).collect();
+    assert!(log.iter().any(|t| t == "backfill: queued 2, 1 already on the site, 1 skipped (name)"), "{log:?}");
+    u.stop();
+}
+
+#[test]
+fn backfill_needs_uploads_on_and_keeps_live_clips_first() {
+    let s = Station::new("backfill-order");
+    let u = s.uploader();
+    let mut cfg = s.engine.cfg();
+    cfg.upload = false;
+    s.engine.set_cfg(cfg.clone());
+    assert!(u.backfill(&s.dir).unwrap_err().to_string().contains("turn uploads on"));
+    cfg.upload = true;
+    s.engine.set_cfg(cfg);
+
+    s.server.state().put_delay = Duration::from_millis(50);
+    let old: Vec<PathBuf> = ["OLD1", "OLD2", "OLD3"].iter().map(|c| s.clip(c)).collect();
+    u.backfill(&s.dir.join("TEST_2026")).unwrap();
+    let live = s.clip("LIVE");
+    u.enqueue(&live, true);
+    until("everything", || old.iter().chain([&live]).all(|p| done(&u, p)));
+    let order: Vec<String> = s.server.seen("put").iter().map(|p| p.path[15..19].to_owned()).collect();
+    assert!(order.iter().position(|n| n == "live").unwrap() <= 1, "the live clip overtakes the backlog: {order:?}");
+    u.stop();
+}

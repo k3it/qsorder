@@ -5,6 +5,7 @@
 //! when the network returns. Limits are whatever the site reports; nothing about them is fixed
 //! here.
 
+pub mod backfill;
 pub mod client;
 pub mod credentials;
 pub mod names;
@@ -139,6 +140,8 @@ pub struct Status {
     pub unlimited_until: Option<String>,
     /// The free uploads per callsign per year, once the site has shown it.
     pub free_per_year: Option<u64>,
+    /// Older recordings are being checked.
+    pub backfilling: bool,
 }
 
 pub struct Uploader {
@@ -154,6 +157,7 @@ pub struct Uploader {
     wake: Condvar,
     stop: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
+    backfilling: AtomicBool,
 }
 
 /// A random number in `[0, 1)`.
@@ -276,6 +280,7 @@ impl Uploader {
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
             thread: Mutex::new(None),
+            backfilling: AtomicBool::new(false),
         });
         let u = Arc::clone(&me);
         *lock(&me.thread) = Some(thread::spawn(move || u.run()));
@@ -533,7 +538,7 @@ impl Uploader {
                 self.log(Level::Error, format!("upload: {e:#}"));
             }
         };
-        let max = lock(&self.st).me.as_ref().and_then(|m| m.max_bytes).unwrap_or(client::MAX_BYTES);
+        let max = self.max_bytes();
         match queue::sha256_file(&job.path) {
             Err(_) => {
                 set(&job, State::Rejected, Some("file missing".into()));
@@ -666,6 +671,7 @@ impl Uploader {
             limits_detail,
             unlimited_until: me.filter(|_| on == Some(false)).map(|m| utc_date(m.metering.starts_at)),
             free_per_year: st.full_free,
+            backfilling: self.backfilling.load(Ordering::SeqCst),
         }
     }
 
@@ -721,6 +727,32 @@ impl Uploader {
         lock(&self.st).purchase_until = Some(Instant::now() + self.timing.purchase_for);
         self.poke();
         Ok(url)
+    }
+
+    /// The largest file the site takes.
+    fn max_bytes(&self) -> u64 {
+        lock(&self.st).me.as_ref().and_then(|m| m.max_bytes).unwrap_or(client::MAX_BYTES)
+    }
+
+    /// Runs `backfill` on a thread of its own, one at a time.
+    pub fn start_backfill(self: &Arc<Self>, dir: PathBuf) -> Result<(), String> {
+        if !self.engine.cfg().upload {
+            return Err("Turn uploads on first.".into());
+        }
+        if !dir.is_dir() {
+            return Err(format!("{} is not a folder.", dir.display()));
+        }
+        if self.backfilling.swap(true, Ordering::SeqCst) {
+            return Err("Older recordings are being checked already.".into());
+        }
+        let me = Arc::clone(self);
+        thread::spawn(move || {
+            if let Err(e) = me.backfill(&dir) {
+                me.log(Level::Error, format!("backfill: {e:#}"));
+            }
+            me.backfilling.store(false, Ordering::SeqCst);
+        });
+        Ok(())
     }
 
     /// For backfill: the site's answer about these files, with this computer's key.

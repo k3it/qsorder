@@ -303,7 +303,7 @@ impl Gui {
     }
 
     /// Upload actions from this computer's GUI: the answer, or an HTTP status and message.
-    fn upload_action(&self, u: &Uploader, action: &str, body: &Value) -> Result<Value, (u16, String)> {
+    fn upload_action(&self, u: &Arc<Uploader>, action: &str, body: &Value) -> Result<Value, (u16, String)> {
         let bad = |e: anyhow::Error| (400, format!("{e:#}"));
         match action {
             "enable" => {
@@ -325,6 +325,13 @@ impl Gui {
                 u.connect(code).map(|paid| json!({ "paid": paid })).map_err(|e| (400, e))
             }
             "disconnect" => u.disconnect().map(|()| json!({})).map_err(|e| (500, format!("{e:#}"))),
+            "backfill" => {
+                let dir = body["dir"].as_str().unwrap_or_default();
+                if dir.trim().is_empty() {
+                    return Err((400, "Choose a folder.".into()));
+                }
+                u.start_backfill(dir.into()).map(|()| json!({})).map_err(|e| (400, e))
+            }
             "buy" => {
                 let qsos = body["qsos"].as_u64().map(|n| n as u32);
                 let url = u.buy_link(qsos).map_err(|e| (502, e))?;

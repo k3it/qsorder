@@ -76,6 +76,9 @@ struct Args {
     /// Connect this PC to an account with a registration code (used once, never saved).
     #[arg(long, value_name = "CODE")]
     registration_code: Option<String>,
+    /// Also upload the older QSO recordings in this folder that the site does not have yet.
+    #[arg(long, value_name = "DIR")]
+    upload_backfill: Option<PathBuf>,
     /// Upload server, for testing (its key and queue are kept apart from the real ones).
     #[arg(long, hide = true)]
     upload_server: Option<String>,
@@ -146,7 +149,11 @@ fn main() -> Result<()> {
 
     let mut warnings: Vec<String> = warning.into_iter().collect();
     warnings.extend(debug_log.as_ref().err().cloned());
-    let upload = app::UploadArgs { server: a.upload_server.clone(), code: a.registration_code.clone() };
+    let upload = app::UploadArgs {
+        server: a.upload_server.clone(),
+        code: a.registration_code.clone(),
+        backfill: a.upload_backfill.clone(),
+    };
     let started = app::start(store, gui, restarted, warnings, upload)?;
     let engine = started.engine;
     for line in started.summary.iter().chain(&notes) {

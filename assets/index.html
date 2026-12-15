@@ -284,6 +284,8 @@ systemDark.onchange = applyTheme;
           <div id="up-connect-row" class="row"><input id="up-code" class="input grow" placeholder="Registration code" autocomplete="off" spellcheck="false" aria-label="Registration code"><button type="button" id="up-connect" class="btn">Connect</button></div>
           <div id="up-connected" class="hint" hidden>This PC is connected to an account.</div>
           <div class="row"><button type="button" id="up-disconnect" class="btn" hidden>Disconnect this PC</button></div>
+          <div class="row"><button type="button" id="up-backfill" class="btn">Upload older recordings…</button></div>
+          <div id="up-backfill-note" class="hint"></div>
           <div id="up-msg" class="hint" role="status"></div>
         </div>
       </fieldset>
@@ -958,9 +960,14 @@ function showUpload(u, states) {
     $('up-connected').hidden = !u.connected;
     $('up-connect-row').hidden = !!u.connected;
     $('up-disconnect').hidden = !u.has_key;
-    const free = u.free_per_year ? count(u.free_per_year) : 'Some';
-    $('up-buy-note').textContent = `${free} uploads per callsign per year are free; buy more for heavy contest seasons.`
+    $('up-buy-note').textContent = (u.free_per_year ? `${count(u.free_per_year)} uploads per callsign per year are free`
+      : 'Each callsign gets free uploads every year') + '; buy more for heavy contest seasons.'
       + (u.unlimited_until ? ` Uploads bought now count from ${u.unlimited_until}.` : '');
+    $('up-backfill').disabled = !on || u.backfilling;
+    $('up-backfill-note').textContent = u.backfilling ? 'Checking older recordings, see the log…'
+      : !on ? 'Turn uploads on first.'
+      : u.unlimited_until ? `Unlimited until ${u.unlimited_until}.`
+      : u.metering_on ? "Older recordings count against this year's free uploads." : '';
   }
   for (const c of clips) {
     const [text, kind] = UP_BADGE[states[c.id]] ?? [];
@@ -1049,6 +1056,20 @@ async function newKey(question) {
     upMsg(err.message, true);
   }
 }
+$('up-backfill').onclick = async () => {
+  $('up-backfill').disabled = true;
+  upMsg();
+  try {
+    const r = await post('/api/browse');
+    if (r.status === 204) return; // cancelled, or no folder picker here
+    if (!r.ok) throw new Error(await r.text());
+    const { dir } = await r.json();
+    await uploadAction('backfill', { dir });
+    upMsg(`Checking ${dir} for recordings the site does not have yet.`);
+  } catch (err) {
+    upMsg(err.message, true);
+  }
+};
 $('up-disconnect').onclick = () => newKey('Disconnect this PC from its account? Clips still upload, as a PC without an account. Connecting again needs a registration code.');
 $('up-reconnect').onclick = () => newKey("This PC's upload key is no longer valid. Make a new one? If this PC was connected to an account, connect it again with a registration code.");
 

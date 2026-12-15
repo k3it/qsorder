@@ -27,6 +27,8 @@ pub struct UploadArgs {
     pub server: Option<String>,
     /// A registration code to connect this computer to an account with, once.
     pub code: Option<String>,
+    /// A folder of older recordings to upload.
+    pub backfill: Option<PathBuf>,
 }
 
 /// A running recorder.
@@ -148,6 +150,11 @@ pub fn start(
                 e.log(Level::Error, format!("registration code: {err}"), None);
             }
         });
+    }
+    if let (Some(u), Some(dir)) = (&uploader, upload_args.backfill)
+        && let Err(err) = u.start_backfill(dir)
+    {
+        engine.log(Level::Error, format!("backfill: {err}"), None);
     }
 
     let mut gui_url = None;
