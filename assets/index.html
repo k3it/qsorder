@@ -48,15 +48,19 @@ button, input, select { font: inherit; color: inherit; }
 .in { border: 2px solid; border-color: var(--lo) var(--hi) var(--hi) var(--lo); }
 
 .warpcenter {
-  position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 12px; padding: 4px 10px;
+  position: sticky; top: 0; z-index: 3; display: flex; align-items: center; gap: 12px; padding: 4px 10px;
   background: var(--face); border-bottom: 2px solid var(--lo-2);
   box-shadow: inset 0 1px 0 var(--hi), inset 0 -1px 0 var(--lo);
 }
 .brand { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; font-weight: 800; }
 .brand svg { width: 26px; height: 26px; }
 #conn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#url { white-space: nowrap; color: var(--accent); }
+:root[data-theme="dark"] #url { color: #8bb8f5; }
+#tile svg { width: 16px; height: 16px; }
 #conn.bad { color: var(--danger); font-weight: 700; }
 #theme svg, #exit svg { width: 16px; height: 16px; }
+@media (max-width: 940px) { .wide-only, #url { display: none; } }
 .icon-moon { display: none; }
 :root[data-theme="dark"] .icon-sun { display: none; }
 :root[data-theme="dark"] .icon-moon { display: inline; }
@@ -67,6 +71,20 @@ button, input, select { font: inherit; color: inherit; }
   max-width: 1500px; margin: 0 auto; padding: 10px;
 }
 @media (max-width: 940px) { .desktop { grid-template-columns: minmax(0, 1fr); padding: 8px; } }
+
+/* Wide screens: windows move by their title bar and resize from the bottom-right corner. */
+.desktop.floating { display: block; position: relative; max-width: none; min-height: calc(100vh - 44px); }
+.floating .win { position: absolute; display: flex; flex-direction: column; resize: both; overflow: hidden; min-width: 300px; min-height: 60px; }
+.floating .win.min { height: auto !important; resize: horizontal; }
+.floating .title { cursor: move; touch-action: none; user-select: none; }
+.floating .win > .body { flex: 1 1 auto; min-height: 0; overflow: auto; }
+/* Extra height goes to the waterfall, the recordings and the log. */
+.floating #console > .body { display: flex; flex-direction: column; }
+.floating #console > .body > * { flex: none; }
+.floating #console .scope { flex: 3 1 240px; min-height: 80px; position: relative; }
+.floating #console #wf { position: absolute; inset: 0; width: 100%; height: 100%; }
+.floating #console #clips { flex: 2 1 142px; height: auto; min-height: 50px; }
+.floating #console #log { flex: 1 1 90px; height: auto; min-height: 40px; }
 
 .win { background: var(--face); min-width: 0; }
 .title {
@@ -175,8 +193,11 @@ systemDark.onchange = applyTheme;
     <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="1" y="1" width="30" height="30" fill="#0a246a" stroke="#fff" stroke-width="1.5"/><path d="M6 16h2m2-4v8m3-12v16m3-11v6m3-10v14m3-10v6m3-4v2" stroke="#63e6e6" stroke-width="2"/></svg>
     Qsorder
   </h1>
-  <span id="conn" class="grow dim" role="status"></span>
+  <span id="conn" class="dim" role="status"></span>
+  <a id="url" class="mono" target="_blank" rel="noopener" hidden></a>
+  <span class="grow"></span>
   <span id="clock" class="mono"></span>
+  <button id="tile" class="btn wide-only" title="Put the windows back in their usual places" aria-label="Tile windows"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="11" height="16"/><rect x="16" y="4" width="5" height="16"/></svg>Tile</button>
   <button id="theme" class="btn" title="Switch between light and dark" aria-label="Switch between light and dark">
     <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4.5"/><path d="M12 1.5v2.5M12 20v2.5M1.5 12h2.5M20 12h2.5M4.6 4.6l1.8 1.8M17.6 17.6l1.8 1.8M19.4 4.6l-1.8 1.8M6.4 17.6l-1.8 1.8"/></svg>
     <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M21 14.5A8.5 8.5 0 019.5 3 7.5 7.5 0 1021 14.5z"/></svg>
@@ -263,6 +284,91 @@ for (const win of document.querySelectorAll('.win')) {
   set(!!localStorage.getItem(`min-${win.id}`));
   button.onclick = () => set(!win.classList.contains('min'));
 }
+
+// Wide screens: the windows start where the tiled layout puts them, then move and resize
+// freely. Places and sizes are remembered; Tile forgets them.
+const desk = document.querySelector('.desktop'), wins = [...desk.querySelectorAll('.win')];
+const wide = matchMedia('(min-width: 941px)');
+let layout = JSON.parse(localStorage.getItem('layout') || '{}'), saveTimer;
+const floating = () => desk.classList.contains('floating');
+const px = v => `${Math.round(v)}px`;
+
+function tile() {
+  desk.classList.remove('floating');
+  desk.removeAttribute('style');
+  for (const w of wins) w.removeAttribute('style');
+}
+function float() {
+  if (!wide.matches) return tile();
+  if (floating()) return;
+  const d = desk.getBoundingClientRect(), rects = wins.map(w => w.getBoundingClientRect());
+  desk.classList.add('floating');
+  wins.forEach((w, i) => {
+    const r = rects[i], s = layout[w.id] ?? {};
+    Object.assign(w.style, { left: px(s.x ?? r.left - d.left), top: px(s.y ?? r.top - d.top), width: px(s.w ?? r.width), zIndex: s.z ?? 1 });
+    if (s.h) w.style.height = px(s.h);
+  });
+  keepOnScreen();
+}
+// Keeps every title bar reachable, and the page tall enough to scroll to every window.
+function keepOnScreen() {
+  if (!floating()) return;
+  let bottom = 0;
+  for (const w of wins) {
+    if (!w.offsetParent) continue; // hidden (Config Console on other computers)
+    const max = desk.clientWidth - 80;
+    if (w.offsetLeft > max) w.style.left = px(Math.max(0, max));
+    if (w.offsetLeft < 80 - w.offsetWidth) w.style.left = px(80 - w.offsetWidth);
+    if (w.offsetTop < 0) w.style.top = '0px';
+    bottom = Math.max(bottom, w.offsetTop + w.offsetHeight);
+  }
+  desk.style.minHeight = px(Math.max(innerHeight - desk.getBoundingClientRect().top - scrollY, bottom + 10));
+}
+function saveLayout() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    for (const w of wins.filter(w => w.offsetParent)) {
+      const h = parseFloat(w.style.height);
+      layout[w.id] = { x: w.offsetLeft, y: w.offsetTop, w: parseFloat(w.style.width), h: h || undefined, z: +w.style.zIndex || 1 };
+    }
+    localStorage.setItem('layout', JSON.stringify(layout));
+    keepOnScreen();
+  }, 200);
+}
+function raise(w) {
+  if (!floating() || +w.style.zIndex === 2) return;
+  for (const o of wins) o.style.zIndex = o === w ? 2 : 1;
+  saveLayout();
+}
+for (const w of wins) {
+  const bar = w.querySelector('.title');
+  w.addEventListener('pointerdown', () => raise(w));
+  bar.addEventListener('pointerdown', e => {
+    if (!floating() || e.button !== 0 || e.target.closest('button')) return;
+    e.preventDefault();
+    const dx = e.clientX - w.offsetLeft, dy = e.clientY - w.offsetTop;
+    bar.setPointerCapture(e.pointerId);
+    bar.onpointermove = m => {
+      w.style.left = px(Math.min(desk.clientWidth - 80, Math.max(80 - w.offsetWidth, m.clientX - dx)));
+      w.style.top = px(Math.max(0, m.clientY - dy));
+    };
+    bar.onpointerup = bar.onpointercancel = () => {
+      bar.onpointermove = bar.onpointerup = bar.onpointercancel = null;
+      saveLayout();
+    };
+  });
+  // The corner grip sets an explicit height; growing content alone does not count as a resize.
+  new ResizeObserver(() => { if (floating() && w.style.height) saveLayout(); }).observe(w);
+}
+$('tile').onclick = () => {
+  layout = {};
+  localStorage.removeItem('layout');
+  tile();
+  float();
+};
+wide.addEventListener('change', float);
+addEventListener('resize', keepOnScreen);
+float();
 $('theme').onclick = () => {
   localStorage.setItem('theme', document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
   applyTheme();
@@ -534,12 +640,18 @@ async function pollStatus() {
         if (e.clip) addClip(e);
       }
       if (s.events.length) { if (atEnd) log.scrollTop = log.scrollHeight; showPlayer(); }
-      $('conn').className = 'grow dim';
+      $('conn').className = 'dim';
+      if (s.url && $('url').href !== s.url) {
+        $('url').href = $('url').textContent = s.url;
+        $('url').title = s.lan ? 'Other computers on the network can open this address to watch and listen' : 'Open in a browser tab';
+      }
+      $('url').hidden = !s.url;
       $('conn').textContent = s.exiting ? 'Quitting as soon as waiting clips are saved…'
         : s.restarting ? 'Restarting as soon as waiting clips are saved…'
         : `v${s.version} · listening on UDP port ${config.port}${s.remote ? ' · remote, listen only' : ''}`;
     } catch {
-      $('conn').className = 'grow bad';
+      $('conn').className = 'bad';
+      $('url').hidden = true;
       $('conn').textContent = 'Not connected: qsorder is not running';
     }
     await sleep(250);

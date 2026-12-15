@@ -6,11 +6,11 @@ use crate::{
     engine::{Engine, Level, lock},
     hotkey,
     ring::Ring,
-    web::Gui,
+    web::{self, Gui},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
     path::PathBuf,
     sync::{Arc, Mutex},
     thread,
@@ -95,7 +95,7 @@ pub fn start(store: Store, gui: bool, restarted: bool, warnings: Vec<String>) ->
         let url = format!("http://127.0.0.1:{port}/");
         s.push(format!("  GUI        {url}"));
         if c.gui_lan {
-            let ip = lan_ip().map_or("<this computer's IP>".into(), |ip| ip.to_string());
+            let ip = web::lan_ip().map_or("<this computer's IP>".into(), |ip| ip.to_string());
             s.push(format!("  remote GUI http://{ip}:{port}/ (listen only, no password)"));
         }
         for e in [dir.err(), opened.err().map(|e| e.context("audio input"))].into_iter().flatten() {
@@ -144,14 +144,6 @@ pub fn udp_port_free_after(port: u16, restarted: bool) -> bool {
         }
         thread::sleep(Duration::from_millis(200));
     }
-}
-
-/// This computer's address on the network, if it has a default route. Sends nothing: connecting
-/// a UDP socket only picks the route.
-fn lan_ip() -> Option<IpAddr> {
-    let s = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
-    s.connect(("192.0.2.1", 9)).ok()?;
-    Some(s.local_addr().ok()?.ip())
 }
 
 /// Binds the GUI port, or one of the next few if it is taken.

@@ -19,6 +19,7 @@ use tauri::{
     AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    webview::NewWindowResponse,
 };
 
 const TITLE: &str = "qsorder";
@@ -50,7 +51,22 @@ fn run() -> Result<()> {
     let e = Arc::clone(&engine);
     tauri::Builder::default()
         .setup(move |a| {
-            WebviewWindowBuilder::new(a, "main", WebviewUrl::External(url.parse()?))
+            let gui: tauri::Url = url.parse()?;
+            let origin = gui.origin();
+            WebviewWindowBuilder::new(a, "main", WebviewUrl::External(gui))
+                // Links that open a new tab (the address in the top bar) go to the default browser.
+                .on_new_window(|to, _| {
+                    app::open(to.as_str());
+                    NewWindowResponse::Deny
+                })
+                // So does any link away from the GUI; the window itself stays on the GUI.
+                .on_navigation(move |to| {
+                    let ours = to.origin() == origin;
+                    if !ours {
+                        app::open(to.as_str());
+                    }
+                    ours
+                })
                 .title(format!("{TITLE} {}", env!("CARGO_PKG_VERSION")))
                 .inner_size(1150.0, 820.0)
                 .min_inner_size(640.0, 480.0)
