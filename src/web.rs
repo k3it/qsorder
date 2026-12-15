@@ -43,6 +43,8 @@ pub struct Gui {
     exiting: AtomicBool,
     /// One settings change at a time, so the running settings always match the saved ones.
     saving: Mutex<()>,
+    /// This computer's name, shown to remote visitors.
+    host: Option<String>,
     /// With `gui_lan`, the address other computers use (if this computer has one).
     lan_url: OnceLock<Option<String>>,
 }
@@ -52,7 +54,18 @@ impl Gui {
         let boot = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let started = engine.cfg();
         let (restarting, exiting, saving) = (AtomicBool::new(false), AtomicBool::new(false), Mutex::new(()));
-        Arc::new(Self { engine, capture, store, started, boot, restarting, exiting, saving, lan_url: OnceLock::new() })
+        Arc::new(Self {
+            engine,
+            capture,
+            store,
+            started,
+            boot,
+            restarting,
+            exiting,
+            saving,
+            host: computer_name(),
+            lan_url: OnceLock::new(),
+        })
     }
 
     /// Serves forever. Each request gets its own thread so a slow audio download never stalls
@@ -100,6 +113,7 @@ impl Gui {
                     "lan_url": self.lan_url.get().cloned().flatten(),
                     "lan": self.started.gui_lan,
                     "remote": remote,
+                    "host": self.host,
                     "device": *lock(&self.capture.device),
                     "level_db": level_db,
                     "pending": self.engine.pending(),
@@ -339,6 +353,16 @@ fn parse_range(r: &str, len: u64) -> Option<(u64, u64)> {
         (a, b) => (a.parse().ok()?, b.parse::<u64>().ok()?.saturating_add(1).min(len)),
     };
     (from < to).then_some((from, to))
+}
+
+/// This computer's name (`SHACK-PC`), if it can be found.
+fn computer_name() -> Option<String> {
+    let name = std::env::var("COMPUTERNAME").ok().or_else(|| {
+        let out = std::process::Command::new("hostname").output().ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    })?;
+    let name = name.trim().trim_end_matches(".local");
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// This computer's address on the network, if it has a default route. Sends nothing: connecting
