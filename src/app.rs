@@ -54,10 +54,15 @@ pub fn init_log(store: &Store, debug: bool) -> Result<Option<PathBuf>, String> {
 /// folder or the audio input are shown there and can be fixed there; without it they are errors.
 pub fn start(mut store: Store, gui: bool, restarted: bool, mut warnings: Vec<String>) -> Result<Started> {
     let mut c = store.effective()?;
-    if gui && c.gui_lan && c.remote_key.is_empty() {
-        // Remote access needs a secret link: make one, and keep it for next time.
+    if gui && (c.remote_new_key || c.gui_lan && c.remote_key.is_empty()) {
+        // Remote access needs a secret link: make one (or a new one, when asked for, so the old
+        // link stops working), and keep it for next time.
         let key = crate::config::new_key();
-        match store.update(&Map::from_iter([("remote_key".to_owned(), Value::from(key.clone()))])) {
+        let patch = Map::from_iter([
+            ("remote_key".to_owned(), Value::from(key.clone())),
+            ("remote_new_key".to_owned(), false.into()),
+        ]);
+        match store.update(&patch) {
             Ok(new) => c = new,
             Err(e) => {
                 warnings.push(format!("could not save the remote access key, it is new each start: {e:#}"));

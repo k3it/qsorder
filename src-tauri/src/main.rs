@@ -55,6 +55,7 @@ fn run() -> Result<()> {
             let gui: tauri::Url = format!("{url}?app").parse()?;
             let origin = gui.origin();
             let (here, handle) = (origin.clone(), a.handle().clone());
+            let (w, h) = window_size(a);
             WebviewWindowBuilder::new(a, "main", WebviewUrl::External(gui))
                 // New tabs (Open in browser, the remote address) go to the default browser. When
                 // that is this GUI with full control, the window steps aside to the tray.
@@ -76,8 +77,9 @@ fn run() -> Result<()> {
                     ours
                 })
                 .title(format!("{TITLE} {}", env!("CARGO_PKG_VERSION")))
-                .inner_size(1150.0, 820.0)
+                .inner_size(w, h)
                 .min_inner_size(640.0, 480.0)
+                .center()
                 .build()?;
             tray(a.handle(), e)?;
             Ok(())
@@ -140,6 +142,15 @@ fn tray(a: &AppHandle, engine: Arc<Engine>) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Big enough to show the whole GUI without scrolling, but no bigger than the screen.
+fn window_size(a: &tauri::App) -> (f64, f64) {
+    const WANT: (f64, f64) = (1100.0, 760.0);
+    let Ok(Some(m)) = a.primary_monitor() else { return WANT };
+    let area = m.work_area().size.to_logical::<f64>(m.scale_factor());
+    // Leave room for the title bar and the frame.
+    (WANT.0.min(area.width - 16.0), WANT.1.min(area.height - 48.0))
+}
+
 fn show_window(a: &AppHandle) {
     if let Some(w) = a.get_webview_window("main") {
         w.show().ok();
@@ -149,7 +160,7 @@ fn show_window(a: &AppHandle) {
 }
 
 /// First start: offers the folder found for recordings (N1MM's, or Documents) or another one,
-/// and saves the choice. It can be changed later in the Config Console.
+/// and saves the choice. It can be changed later in Config.
 fn choose_folder(store: &Store) -> Result<()> {
     let dir = store.effective()?.dir;
     let found = if qsorder::n1mm::recording_dir().is_some() {
@@ -157,7 +168,7 @@ fn choose_folder(store: &Store) -> Result<()> {
     } else {
         "N1MM Logger+ was not found for this user. qsorder will save recordings in:"
     };
-    let text = format!("{found}\n\n{}\n\nYou can change this later in the Config Console.", dir.display());
+    let text = format!("{found}\n\n{}\n\nYou can change this later in Config.", dir.display());
     let answer = MessageDialog::new()
         .set_level(MessageLevel::Info)
         .set_title("qsorder - first start")

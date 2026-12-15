@@ -41,8 +41,10 @@ pub struct Config {
     /// Read at startup only.
     pub debug: bool,
     /// The secret in the remote access link. Visitors from other computers need it; made when
-    /// remote access is first turned on, and replaced by "New secret link".
+    /// remote access is first turned on.
     pub remote_key: String,
+    /// Replace `remote_key` at the next start, so the old link stops working.
+    pub remote_new_key: bool,
 }
 
 /// A new secret for the remote access link: 22 random letters and digits (about 128 bits).
@@ -87,6 +89,7 @@ impl Default for Config {
             gui_lan: false,
             debug: false,
             remote_key: String::new(),
+            remote_new_key: false,
         }
     }
 }
@@ -109,7 +112,7 @@ impl Config {
 
     /// Whether going from `self` to `new` needs an app restart.
     pub fn needs_restart(&self, new: &Config) -> bool {
-        let startup = |c: &Config| (c.hot_key, c.gui_port, c.gui_lan, c.debug);
+        let startup = |c: &Config| (c.hot_key, c.gui_port, c.gui_lan, c.debug, c.remote_new_key);
         startup(self) != startup(new)
     }
 

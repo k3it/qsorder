@@ -48,7 +48,7 @@ override them for that run.
 | `-C, --continuous` | off | also record hourly files in `AUDIO_<year>/` |
 | `-k, --hot-key` | O | Ctrl+Alt+key saves the buffer now (Windows, Linux/X11) |
 | `-P, --port` | 12060 | UDP port the logger broadcasts to |
-| `-p, --path` | see below | output directory: on first run, N1MM's `Contest Recordings` folder (in `Documents\N1MM Logger+`) if N1MM+ is installed, otherwise `Documents\qsorder`; saved, change it in the Config Console |
+| `-p, --path` | see below | output directory: on first run, N1MM's `Contest Recordings` folder (in `Documents\N1MM Logger+`) if N1MM+ is installed, otherwise `Documents\qsorder`; saved, change it in Config |
 | `--gui-port` | 8873 | web GUI at http://127.0.0.1:8873 (next free port if taken; `0` disables it) |
 | `--gui-lan` | off | let other computers open the GUI with the secret link, to watch and listen (see [Remote listening](#remote-listening)) |
 | `--config` | per user | settings file; use separate files to run several copies |
@@ -76,23 +76,24 @@ stop the recorder; closing the console window or pressing Ctrl+C does. Clips sti
 their post-roll are then saved with the audio captured so far, and the hourly file is closed
 properly. Set `--gui-port 0` to turn the GUI off.
 
-- **Qsorder Console**: a live waterfall of the input (time runs left to right, pitch bottom to top,
+- The main view: a live waterfall of the input (time runs left to right, pitch bottom to top,
   up to half the MP3 sample rate) on which CW can be read by eye, the input device, **Snap buffer**,
   a player for this session's recordings, and the log. Clips that look silent are flagged.
-- **Config Console**: every setting. Most apply as soon as they are saved; the hotkey, GUI port,
-  remote access and debug log need a restart, which the GUI offers. It waits for unfinished clips first.
+- **Config** (the gear in the top bar): every setting. Most apply as soon as they are saved; the
+  hotkey, GUI port, remote access and debug log need a restart, which the GUI offers. It waits for
+  unfinished clips first.
 
 Settings are saved in `%APPDATA%\qsorder\config.json` on Windows, `~/.config/qsorder/config.json` on
 Linux and `~/Library/Application Support/qsorder/config.json` on macOS.
 
 ### Remote listening
 
-Start with `--gui-lan`, or tick **Remote access** in the Config Console and restart, to open the GUI
+Start with `--gui-lan`, or tick **Remote access** in Config and restart, to open the GUI
 from another computer, for example so the team lead can replay a recent QSO or listen in. Other
 computers need the **secret link**: the address with a key at the end, such as
 `http://192.168.1.5:8873/?key=k7f3q9…`. qsorder prints it at startup, and **Copy link** in the top
-bar copies it. The key is made once and kept in the settings; **New secret link** in the Config
-Console replaces it, and the old link stops working at once. A visitor's browser keeps the key
+bar copies it. The key is made once and kept in the settings; tick **New link** beside Remote access
+in Config and restart to replace it, and the old link stops working. A visitor's browser keeps the key
 in a cookie, so it can drop it from the address afterwards. Allow qsorder through the Windows
 Firewall if asked.
 
@@ -108,7 +109,7 @@ the secret link with your public address or DDNS name. Know what that means:
 - There is no encryption (plain HTTP). Someone watching the network between you and a listener,
   such as on public Wi-Fi, can see the key and hear the audio.
 - Anyone who has the link can listen, see the log and download this session's recordings. If the
-  link leaks, press **New secret link**.
+  link leaks, make a new one (**New link** in Config).
 - Without the key, visitors get a "secret link needed" page and nothing else. Even so, the built-in
   web server is small, and a determined attacker can tie it up with a flood of connections. That
   could disturb recording on that computer. Turn remote access off when nobody needs it.

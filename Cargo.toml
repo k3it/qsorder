@@ -1,6 +1,6 @@
 [package]
 name = "qsorder"
-version = "3.0.0"
+version = "3.0.2"
 edition = "2024"
 description = "Contest QSO audio recorder for N1MM Logger+"
 license = "GPL-3.0-or-later"

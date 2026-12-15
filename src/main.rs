@@ -119,9 +119,7 @@ fn main() -> Result<()> {
     if first_run && !store.overrides.contains_key("dir") {
         let dir = Map::from_iter([("dir".to_owned(), Value::from(c.dir.to_string_lossy()))]);
         match store.update(&dir) {
-            Ok(_) => {
-                notes.push(format!("first run: recordings go to {} (change it in the Config Console)", c.dir.display()))
-            }
+            Ok(_) => notes.push(format!("first run: recordings go to {} (change it in Config)", c.dir.display())),
             Err(e) => notes.push(format!("first run: could not save settings: {e:#}")),
         }
     }

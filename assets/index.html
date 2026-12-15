@@ -32,7 +32,7 @@
 * { box-sizing: border-box; }
 [hidden], .remote .local-only { display: none !important; }
 body {
-  margin: 0; min-height: 100vh; color: var(--text);
+  margin: 0; height: 100vh; display: flex; flex-direction: column; color: var(--text);
   font: 13px/1.35 system-ui, "Segoe UI", Roboto, sans-serif;
   background: var(--desktop) radial-gradient(var(--pattern) 1px, transparent 1px) 0 0 / 6px 6px;
 }
@@ -54,9 +54,12 @@ button, input, select { font: inherit; color: inherit; }
 }
 #remote { padding: 1px 8px; background: var(--focus); color: #111; font-weight: 700; white-space: nowrap; border: 1px solid var(--lo-2); }
 .brand { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; font-weight: 800; }
-.brand svg { width: 26px; height: 26px; }
+.brand img { width: 28px; height: 28px; }
 #conn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#lan { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+#lan { display: inline-flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
+#lan #url { overflow: hidden; text-overflow: ellipsis; min-width: 6ch; }
+#lan .btn { flex: none; }
+.warpcenter > :not(#conn, #lan, .grow) { flex: none; }
 #lan .btn { min-height: 22px; padding: 0 8px; font-weight: 600; }
 body:not(.remote) .remote-only { display: none !important; }
 #listen svg { width: 16px; height: 16px; }
@@ -64,36 +67,32 @@ body:not(.remote) .remote-only { display: none !important; }
 #listen-state { font-size: 12px; white-space: nowrap; }
 #url { color: var(--accent); }
 :root[data-theme="dark"] #url { color: #8bb8f5; }
-#tile svg, #tab svg { width: 16px; height: 16px; }
+#tab svg, #cfg svg { width: 18px; height: 18px; }
+#tab, #cfg, #theme { padding-inline: 7px; }
+#cfg[aria-expanded="true"] { border-color: var(--lo-2) var(--hi) var(--hi) var(--lo-2); box-shadow: inset 1px 1px 0 var(--lo); background: var(--face-2); }
 #conn.bad { color: var(--danger); font-weight: 700; }
 #theme svg, #exit svg { width: 16px; height: 16px; }
-@media (max-width: 940px) { .wide-only, #lan { display: none; } }
+@media (max-width: 900px) { #lan { display: none; } }
 .icon-moon { display: none; }
 :root[data-theme="dark"] .icon-sun { display: none; }
 :root[data-theme="dark"] .icon-moon { display: inline; }
 #exit:hover:not(:active) { color: var(--danger); }
 
-.desktop {
-  display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 10px; align-items: start;
-  max-width: 1500px; margin: 0 auto; padding: 10px;
+/* The console fills the window; extra height goes to the waterfall, the recordings and the log. */
+#console { flex: 1 1 auto; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 8px 10px 10px; background: var(--face); }
+#console > * { flex: none; }
+#console .scope { flex: 3 1 240px; min-height: 120px; position: relative; }
+#console #wf { position: absolute; inset: 0; width: 100%; height: 100%; }
+#console #clips { flex: 2 1 142px; height: auto; min-height: 60px; }
+#console #log { flex: 1 1 90px; height: auto; min-height: 48px; }
+
+/* Config: a window over the console, opened with the gear button. */
+#settings {
+  position: fixed; z-index: 4; top: 52px; right: 10px; width: min(380px, calc(100vw - 20px));
+  max-height: calc(100vh - 62px); display: flex; flex-direction: column; box-shadow: 4px 4px 0 rgba(0,0,0,.35);
 }
-@media (max-width: 940px) { .desktop { grid-template-columns: minmax(0, 1fr); padding: 8px; } }
-.remote .desktop { grid-template-columns: minmax(0, 1fr); } /* no Config Console for other computers */
-
-/* Wide screens: windows move by their title bar and resize from the bottom-right corner. */
-.desktop.floating { display: block; position: relative; max-width: none; min-height: calc(100vh - 44px); }
-.floating .win { position: absolute; display: flex; flex-direction: column; resize: both; overflow: hidden; min-width: 300px; min-height: 60px; }
-.floating .win.min { height: auto !important; resize: horizontal; }
-.floating .title { cursor: move; touch-action: none; user-select: none; }
-.floating .win > .body { flex: 1 1 auto; min-height: 0; overflow: auto; }
-/* Extra height goes to the waterfall, the recordings and the log. */
-.floating #console > .body { display: flex; flex-direction: column; }
-.floating #console > .body > * { flex: none; }
-.floating #console .scope { flex: 3 1 240px; min-height: 80px; position: relative; }
-.floating #console #wf { position: absolute; inset: 0; width: 100%; height: 100%; }
-.floating #console #clips { flex: 2 1 142px; height: auto; min-height: 50px; }
-.floating #console #log { flex: 1 1 90px; height: auto; min-height: 40px; }
-
+#settings:focus { outline: none; }
+#settings > form { flex: 1 1 auto; min-height: 0; overflow: auto; }
 .win { background: var(--face); min-width: 0; }
 .title {
   display: flex; align-items: center; gap: 8px; min-height: 23px; padding: 2px 4px 2px 8px;
@@ -102,7 +101,6 @@ body:not(.remote) .remote-only { display: none !important; }
 .title h2 { flex: 1; margin: 0; font-size: 14px; }
 .title button { width: 24px; height: 20px; padding: 0; background: var(--face); color: var(--text); line-height: 1; cursor: pointer; }
 .body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 8px; }
-.win.min .body { display: none; }
 
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 28px; padding: 2px 12px;
@@ -128,6 +126,7 @@ input[type=range] { accent-color: var(--ok); cursor: pointer; }
 .tools label { display: inline-flex; align-items: center; gap: 5px; }
 .tools select { width: auto; min-height: 26px; padding: 0 4px; }
 .tools input { width: 90px; }
+.tools label svg { width: 16px; height: 16px; flex: none; }
 #peak { min-width: 12ch; font-weight: 700; }
 #peak.hot { color: var(--warn); }
 #peak.clip { color: var(--danger); }
@@ -199,18 +198,18 @@ systemDark.onchange = applyTheme;
 <body>
 <header class="warpcenter">
   <h1 class="brand">
-    <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="1" y="1" width="30" height="30" fill="#0a246a" stroke="#fff" stroke-width="1.5"/><path d="M6 16h2m2-4v8m3-12v16m3-11v6m3-10v14m3-10v6m3-4v2" stroke="#63e6e6" stroke-width="2"/></svg>
+    <img src="/qsorder-mark.png" alt="">
     Qsorder
   </h1>
   <span id="remote" hidden></span>
   <span id="conn" class="dim" role="status"></span>
-  <span id="lan" class="dim" hidden>· Remote access: <a id="url" class="mono" target="_blank" rel="noopener" title="The address without its key. Copy link gives the full secret link to pass on."></a><button id="copy" class="btn" type="button" title="Copy the secret link: anyone who has it can watch and listen">Copy link</button></span>
+  <span id="lan" class="dim" hidden>· Remote access (read only): <a id="url" class="mono" target="_blank" rel="noopener" title="The address without its key. Copy link gives the full secret link to pass on."></a><button id="copy" class="btn" type="button" title="Copy the secret link: anyone who has it can watch and listen">Copy link</button></span>
   <button id="listen" class="btn remote-only" type="button" title="Listen to the station's audio as it happens"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12"/></svg><span>Listen live</span></button>
   <span id="listen-state" class="dim remote-only" role="status"></span>
   <span class="grow"></span>
   <span id="clock" class="mono"></span>
-  <button id="tab" class="btn local-only" title="Open qsorder in a browser tab; this window goes to the tray and recording carries on" hidden><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v6H4V6h6"/></svg>Open in browser</button>
-  <button id="tile" class="btn wide-only" title="Put the windows back in their usual places" aria-label="Tile windows"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="11" height="16"/><rect x="16" y="4" width="5" height="16"/></svg>Tile</button>
+  <button id="tab" class="btn local-only" title="Open in browser: qsorder moves to a browser tab, this window goes to the tray and recording carries on" aria-label="Open in browser" hidden><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v6H4V6h6"/></svg></button>
+  <button id="cfg" class="btn local-only" title="Config" aria-label="Config" aria-expanded="false" aria-controls="settings"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 114 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 110 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg></button>
   <button id="theme" class="btn" title="Switch between light and dark" aria-label="Switch between light and dark">
     <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4.5"/><path d="M12 1.5v2.5M12 20v2.5M1.5 12h2.5M20 12h2.5M4.6 4.6l1.8 1.8M17.6 17.6l1.8 1.8M19.4 4.6l-1.8 1.8M6.4 17.6l-1.8 1.8"/></svg>
     <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M21 14.5A8.5 8.5 0 019.5 3 7.5 7.5 0 1021 14.5z"/></svg>
@@ -218,18 +217,15 @@ systemDark.onchange = applyTheme;
   <button id="exit" class="btn local-only" title="Quit qsorder" aria-label="Quit qsorder"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v9"/><path d="M6.8 7.2a8 8 0 1010.4 0"/></svg>Exit</button>
 </header>
 
-<main class="desktop">
-  <section class="win out" id="console">
-    <div class="title"><h2>Qsorder Console</h2><button class="out" aria-label="Minimize Qsorder Console" aria-expanded="true">–</button></div>
-    <div class="body">
+<main id="console">
       <div class="scope in"><canvas id="wf" role="img" aria-label="Audio spectrum waterfall: time runs left to right, frequency bottom to top"></canvas></div>
       <div class="row tools">
         <span>Peak <span id="peak" class="mono"></span></span>
         <span class="grow"></span>
-        <label>Spectrogram <select id="span" class="input"><option value="0">full range</option><option value="3000">0–3 kHz</option><option value="1000">0–1 kHz</option></select></label>
-        <label>Channel <select id="ch" class="input"><option value="mix">both</option><option value="left">left</option><option value="right">right</option></select></label>
-        <label title="Reference level: shifts the noise floor darker or brighter (the floor is tracked automatically)">Brightness <input id="bright" type="range" min="-20" max="20" step="1" value="0"></label>
-        <label title="Dynamic range: higher pulls weak signals just above the noise up to bright colours">Contrast <input id="contrast" type="range" min="-10" max="10" step="1" value="0"></label>
+        <label>Spectrogram <select id="span" class="input"><option value="0">full</option><option value="3000">3 kHz</option><option value="1000">1 kHz</option></select></label>
+        <label>Channel <select id="ch" class="input"><option value="mix">L+R</option><option value="left">L</option><option value="right">R</option></select></label>
+        <label title="Brightness: shifts the noise floor darker or brighter (the floor is tracked automatically)"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M19.1 4.9l-1.8 1.8M6.7 17.3l-1.8 1.8"/></svg><input id="bright" type="range" min="-20" max="20" step="1" value="0" aria-label="Brightness"></label>
+        <label title="Contrast: higher pulls weak signals just above the noise up to bright colours"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 010 18z" fill="currentColor"/></svg><input id="contrast" type="range" min="-10" max="10" step="1" value="0" aria-label="Contrast"></label>
       </div>
       <div class="row local-only">
         <label for="input">Input</label>
@@ -252,11 +248,10 @@ systemDark.onchange = applyTheme;
       </div>
       <h3>Log</h3>
       <ul id="log" class="list in" tabindex="0" aria-label="Log"></ul>
-    </div>
-  </section>
+</main>
 
-  <section class="win out local-only" id="settings">
-    <div class="title"><h2>Config Console</h2><button class="out" aria-label="Minimize Config Console" aria-expanded="true">–</button></div>
+<section class="win out local-only" id="settings" role="dialog" aria-labelledby="settings-title" tabindex="-1" hidden>
+    <div class="title"><h2 id="settings-title">Config</h2><button id="close" class="out" type="button" aria-label="Close Config" title="Close">×</button></div>
     <form class="body" id="form" novalidate>
       <div id="groups" class="body" style="padding:0"></div>
       <div id="msg" class="notice" role="status" hidden></div>
@@ -266,8 +261,7 @@ systemDark.onchange = applyTheme;
       </div>
       <div class="dim" style="font-size:12px;overflow-wrap:anywhere">Changes save automatically to <span id="file"></span></div>
     </form>
-  </section>
-</main>
+</section>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -285,101 +279,15 @@ const remember = (id, event = 'change') => {
 
 /* ---------- windows, theme, clock ---------- */
 
-for (const win of document.querySelectorAll('.win')) {
-  const button = win.querySelector('.title button');
-  const set = min => {
-    win.classList.toggle('min', min);
-    button.textContent = min ? '□' : '–';
-    button.ariaExpanded = String(!min);
-    button.ariaLabel = `${min ? 'Restore' : 'Minimize'} ${win.querySelector('h2').textContent}`;
-    localStorage.setItem(`min-${win.id}`, min ? '1' : '');
-  };
-  set(!!localStorage.getItem(`min-${win.id}`));
-  button.onclick = () => set(!win.classList.contains('min'));
+// Config opens over the console with the gear button, and closes with ×, Esc or the gear.
+function showSettings(open) {
+  $('settings').hidden = !open;
+  $('cfg').ariaExpanded = String(open);
+  if (open) $('settings').focus();
 }
-
-// Wide screens: the windows start where the tiled layout puts them, then move and resize
-// freely. Places and sizes are remembered; Tile forgets them.
-const desk = document.querySelector('.desktop'), wins = [...desk.querySelectorAll('.win')];
-const wide = matchMedia('(min-width: 941px)');
-let layout = JSON.parse(localStorage.getItem('layout') || '{}'), saveTimer;
-const floating = () => desk.classList.contains('floating');
-const px = v => `${Math.round(v)}px`;
-
-function tile() {
-  desk.classList.remove('floating');
-  desk.removeAttribute('style');
-  for (const w of wins) w.removeAttribute('style');
-}
-function float() {
-  if (!wide.matches) return tile();
-  if (floating()) return;
-  const d = desk.getBoundingClientRect(), rects = wins.map(w => w.getBoundingClientRect());
-  desk.classList.add('floating');
-  wins.forEach((w, i) => {
-    const r = rects[i], s = layout[w.id] ?? {};
-    Object.assign(w.style, { left: px(s.x ?? r.left - d.left), top: px(s.y ?? r.top - d.top), width: px(s.w ?? r.width), zIndex: s.z ?? 1 });
-    if (s.h) w.style.height = px(s.h);
-  });
-  keepOnScreen();
-}
-// Keeps every title bar reachable, and the page tall enough to scroll to every window.
-function keepOnScreen() {
-  if (!floating()) return;
-  let bottom = 0;
-  for (const w of wins) {
-    if (!w.offsetParent) continue; // hidden (Config Console on other computers)
-    const max = desk.clientWidth - 80;
-    if (w.offsetLeft > max) w.style.left = px(Math.max(0, max));
-    if (w.offsetLeft < 80 - w.offsetWidth) w.style.left = px(80 - w.offsetWidth);
-    if (w.offsetTop < 0) w.style.top = '0px';
-    bottom = Math.max(bottom, w.offsetTop + w.offsetHeight);
-  }
-  desk.style.minHeight = px(Math.max(innerHeight - desk.getBoundingClientRect().top - scrollY, bottom + 10));
-}
-function saveLayout() {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    for (const w of wins.filter(w => w.offsetParent)) {
-      const h = parseFloat(w.style.height);
-      layout[w.id] = { x: w.offsetLeft, y: w.offsetTop, w: parseFloat(w.style.width), h: h || undefined, z: +w.style.zIndex || 1 };
-    }
-    localStorage.setItem('layout', JSON.stringify(layout));
-    keepOnScreen();
-  }, 200);
-}
-function raise(w) {
-  if (!floating() || +w.style.zIndex === 2) return;
-  for (const o of wins) o.style.zIndex = o === w ? 2 : 1;
-  saveLayout();
-}
-for (const w of wins) {
-  const bar = w.querySelector('.title');
-  w.addEventListener('pointerdown', () => raise(w));
-  bar.addEventListener('pointerdown', e => {
-    if (!floating() || e.button !== 0 || e.target.closest('button')) return;
-    e.preventDefault();
-    const dx = e.clientX - w.offsetLeft, dy = e.clientY - w.offsetTop;
-    bar.setPointerCapture(e.pointerId);
-    bar.onpointermove = m => {
-      w.style.left = px(Math.min(desk.clientWidth - 80, Math.max(80 - w.offsetWidth, m.clientX - dx)));
-      w.style.top = px(Math.max(0, m.clientY - dy));
-    };
-    bar.onpointerup = bar.onpointercancel = () => {
-      bar.onpointermove = bar.onpointerup = bar.onpointercancel = null;
-      saveLayout();
-    };
-  });
-  // The corner grip sets an explicit height; growing content alone does not count as a resize.
-  new ResizeObserver(() => { if (floating() && w.style.height) saveLayout(); }).observe(w);
-}
-$('tile').onclick = () => {
-  layout = {};
-  localStorage.removeItem('layout');
-  tile();
-  float();
-};
-wide.addEventListener('change', float);
+$('cfg').onclick = () => showSettings($('settings').hidden);
+$('close').onclick = () => { showSettings(false); $('cfg').focus(); };
+addEventListener('keydown', e => { if (e.key === 'Escape' && !$('settings').hidden) $('close').click(); });
 
 // In the desktop app (which loads the page with ?app): open the full GUI in the default browser.
 // The app sends its window to the tray when it sees this.
@@ -470,8 +378,6 @@ function liveState(text, bad) {
   $('listen-state').className = `${bad ? 'error' : 'dim'} remote-only`;
 }
 $('listen').onclick = () => live.on ? stopLive() : startLive();
-addEventListener('resize', keepOnScreen);
-float();
 $('theme').onclick = () => {
   localStorage.setItem('theme', document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
   applyTheme();
@@ -506,11 +412,12 @@ const COLS_PER_SEC = 100, KEEP = 2600, RIGHT = 46, BOTTOM = 16;
 const wf = { next: 0, bins: 0, binHz: 0, shown: [], queue: [], lo: null, hi: null, credit: 0 };
 const view = $('wf').getContext('2d'), store = document.createElement('canvas'), pic = store.getContext('2d');
 
+const kHz = hz => `${+(hz / 1000).toFixed(1)} kHz`;
 const rows = () => Math.min(wf.bins, Math.round((+$('span').value || Infinity) / wf.binHz));
 
 async function pollWaterfall() {
   for (;;) {
-    if (document.hidden || $('console').classList.contains('min')) { await sleep(200); continue; }
+    if (document.hidden) { await sleep(200); continue; }
     try {
       const ch = $('ch').value;
       const buf = await (await fetch(`/api/waterfall?from=${wf.next}&ch=${ch}`)).arrayBuffer();
@@ -527,6 +434,7 @@ function addColumns(head, data) {
   if (bins !== wf.bins || binHz !== wf.binHz || next < wf.next) {
     Object.assign(wf, { bins, binHz, shown: [], queue: [], lo: null });
     store.width = 0;
+    $('span').options[0].text = kHz(bins * binHz); // the whole recorded band: half the sample rate
   }
   wf.next = next;
   for (let i = 0; i < data.length; i += bins) wf.queue.push(data.subarray(i, i + bins));
@@ -732,9 +640,7 @@ async function pollStatus() {
         $('remote').hidden = !s.remote;
         $('remote').textContent = `REMOTE VIEW of ${host} · listen only`;
         $('remote').title = 'Watching and listening from another computer. Recording, settings and exit work only on the recording computer.';
-        if (!layout.console) { tile(); float(); } // place the windows again for the remote layout
         document.title = s.remote ? `Qsorder · remote: ${host}` : 'Qsorder';
-        document.querySelector('#console h2').textContent = s.remote ? `Qsorder Console · ${host}` : 'Qsorder Console';
         if (!s.remote) await loadInputs();
         await loadConfig();
         continue;
@@ -765,7 +671,7 @@ async function pollStatus() {
       localUrl = s.local_url;
       $('conn').textContent = s.exiting ? 'Quitting as soon as waiting clips are saved…'
         : s.restarting ? 'Restarting as soon as waiting clips are saved…'
-        : `v${s.version} · listening on UDP port ${config.port}`;
+        : `v${s.version} · UDP port ${config.port}`;
     } catch {
       $('conn').className = 'bad';
       $('lan').hidden = true;
@@ -791,7 +697,7 @@ const GROUPS = {
   'Audio': [
     { name: 'device', label: 'Input', type: 'select' },
     { name: 'so2r', label: 'SO2R', type: 'checkbox', hint: 'Radio 1 left, radio 2 right.' },
-    { name: 'rate', label: 'MP3 sample rate', type: 'select', hint: 'Records pitches up to half of this.' },
+    { name: 'rate', label: 'MP3 sample rate', type: 'select', hint: '' },
   ],
   'Logger': [
     num('port', 'UDP port', '', 'Where N1MM broadcasts contacts.', 65535),
@@ -802,7 +708,9 @@ const GROUPS = {
   'Application': [
     { name: 'hot_key', label: 'Hotkey', type: 'text', prefix: 'Ctrl+Alt+', maxLength: 1, restart: true },
     { ...num('gui_port', 'GUI port', '', '', 65535), restart: true },
-    { name: 'gui_lan', label: 'Remote access', type: 'checkbox', hint: 'Other computers can watch, listen live and play recordings, with the secret link (Copy link, top bar). Needs a restart.', restart: true },
+    { name: 'gui_lan', label: 'Remote access', type: 'checkbox', hint: '', restart: true },
+    { name: 'remote_new_key', label: 'New link', type: 'checkbox', hint: '', restart: true, beside: true,
+      title: 'Make a new secret link at the restart; the current one then stops working' },
     { name: 'debug', label: 'Debug log', type: 'checkbox', hint: 'Writes qsorder-debug-log.txt next to the settings file.', restart: true },
   ],
 };
@@ -819,6 +727,12 @@ for (const [title, fields] of Object.entries(GROUPS)) {
     if (f.type === 'number') Object.assign(id, { min: 0, max: f.max ?? 99999, step: 1 });
     if (f.maxLength) id.maxLength = f.maxLength;
     f.note = el('span', { className: 'hint' });
+    if (f.beside) { // a second checkbox beside the one above; that one's note moves under both
+      const row = set.lastChild, both = row.querySelector('.unit'), note = both.querySelector('.hint');
+      both.append(el('label', { className: 'unit', title: f.title, style: 'margin-left:14px' }, id, f.label));
+      row.append(note);
+      continue;
+    }
     let control;
     if (f.type === 'checkbox') control = el('span', { className: 'unit' }, id, f.note);
     else if (f.browse) {
@@ -834,23 +748,13 @@ for (const [title, fields] of Object.entries(GROUPS)) {
   $('groups').append(set);
 }
 
-// Remote access: a new secret link, so the old one (shared too widely) stops working.
-{
-  const renew = el('button', { type: 'button', className: 'btn', textContent: 'New secret link', title: 'Make a new secret link; the current one stops working at once' });
-  FIELDS.find(f => f.name === 'gui_lan').input.closest('.field').append(el('span', { className: 'hint' }, renew));
-  renew.onclick = async () => {
-    if (!confirm('Make a new secret link? The current link stops working at once, and listeners need the new one.')) return;
-    const r = await post('/api/new-key');
-    flash(r.ok ? 'New secret link made. Copy it with Copy link in the top bar.' : 'Could not make a new link.');
-  };
-}
 const group = (label, rates) => {
   const g = el('optgroup', { label });
   g.append(...rates.map(r => new Option(`${r} Hz${r === 11025 ? ' (default)' : ''}`, r)));
   return g;
 };
 FIELDS.find(f => f.name === 'rate').input.append(
-  group('Recommended', RATES.filter(r => r <= 11025)), group('Not recommended: no benefit', RATES.filter(r => r > 11025)));
+  group('Recommended', RATES.filter(r => r <= 11025)), group('Not recommended', RATES.filter(r => r > 11025)));
 
 function read(f) {
   const v = f.input.value.trim();

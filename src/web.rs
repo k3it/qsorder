@@ -4,7 +4,7 @@
 
 use crate::{
     audio::{self, Capture, Msg},
-    config::{self, Config, Store},
+    config::{Config, Store},
     engine::{Engine, lock},
     live,
     ring::Frame,
@@ -204,13 +204,6 @@ impl Gui {
                 req.respond(json_response(&c))
             }
             (false, "/live") => self.live(req),
-            (true, "/api/new-key") => {
-                // The old link stops working at once; visitors need the new one.
-                match self.update(&json!({ "remote_key": config::new_key() }).to_string()) {
-                    Ok(()) => req.respond(Response::empty(204)),
-                    Err(e) => req.respond(Response::from_string(format!("{e:#}")).with_status_code(500)),
-                }
-            }
             (true, "/api/config") => {
                 let mut body = String::new();
                 req.as_reader().take(65536).read_to_string(&mut body)?;
