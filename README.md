@@ -53,6 +53,10 @@ override them for that run.
 | `--gui-lan` | off | let other computers open the GUI with the secret link, to watch and listen (see [Remote listening](#remote-listening)) |
 | `--config` | per user | settings file; use separate files to run several copies |
 | `-D, --debug` | off | write a debug log to `qsorder-debug-log.txt`, next to the settings file |
+| `--upload` | off | upload each QSO clip to qsorder.hamradiomap.com (see [Upload](#upload-to-qsorderhamradiomapcom)) |
+| `--upload-max-kbps` | no cap | cap the upload speed, for shared links |
+| `--registration-code` | — | connect this PC to an account, once (never saved) |
+| `--upload-backfill` | — | also upload the older QSO recordings in this folder that the site does not have |
 
 How it works: audio goes into a rolling buffer. For each `<contactinfo>` packet the clip
 `[timestamp - pre, timestamp + delay]` is cut and written as MP3 once the delay has passed. The
@@ -81,7 +85,8 @@ properly. Set `--gui-port 0` to turn the GUI off.
   a player for this session's recordings, and the log. Clips that look silent are flagged.
 - **Config** (the gear in the top bar): every setting. Most apply as soon as they are saved; the
   hotkey, GUI port, remote access and debug log need a restart, which the GUI offers. It waits for
-  unfinished clips first.
+  unfinished clips first. The **Upload** section at the bottom turns
+  [uploading](#upload-to-qsorderhamradiomapcom) on and off.
 
 Settings are saved in `%APPDATA%\qsorder\config.json` on Windows, `~/.config/qsorder/config.json` on
 Linux and `~/Library/Application Support/qsorder/config.json` on macOS.
@@ -118,6 +123,47 @@ To work on the GUI without a radio: `cargo run --example gui_demo`.
 
 If the UDP port is already taken at startup (usually by another qsorder), qsorder asks whether to
 run on the next free port for this run, or to exit. N1MM must then also send contacts to that port.
+
+## Upload to qsorder.hamradiomap.com
+
+qsorder can upload each QSO clip to [qsorder.hamradiomap.com](https://qsorder.hamradiomap.com),
+where both stations of the contact can find and play it. Uploading is off until you tick
+**Upload QSOs to qsorder.hamradiomap.com** in the Upload section of Config, or start with `--upload`.
+
+**What is shared, and what never is.** Each QSO clip is public as soon as it is uploaded: anyone
+can find it by either callsign. Hotkey and Snap buffer clips and continuous recordings never leave
+your computer. Clips whose names have characters the site does not accept are skipped and logged:
+spaces, `+`, `&`, apostrophes and accented letters, which can come from an N1MM contest name.
+qsorder never moves or deletes your recordings.
+
+**Free and paid uploads.** Every callsign gets a number of free uploads each year. They count
+against the home call, so K3IT/P and W1/K3IT use K3IT's. The Upload section shows how many are
+left, or the date until which uploads are unlimited. For busy contest seasons, **Buy more uploads**
+opens the site's buy page in your browser. Uploads bought there show up in qsorder a few minutes
+later, and the soonest expiry date is shown next to them.
+
+**Registration codes.** Buying from a PC connects that PC to your account. The site also gives
+you a registration code. Enter it under **Connect** in the Upload section, or start once with
+`--registration-code QSO-XXXX-XXXX-XXXX`, to connect another PC (a second operating position, a
+new computer) to the same account. **Disconnect this PC** removes the connection; the PC then
+uploads with free uploads only, under a new key.
+
+**Offline.** Every QSO clip goes into a queue on disk first, and is sent from there one at a time,
+newest first. Without a network, clips wait in the queue, across restarts too, and go out by
+themselves once the network is back; recording never waits for uploads. `--upload-max-kbps` caps
+the speed, for a satellite link shared with others, for example.
+
+**Older recordings.** **Upload older recordings…** (or `--upload-backfill <folder>`) looks through
+a folder, asks the site which of its QSO clips it already has, and queues the rest behind new
+clips. Running it again sends nothing twice.
+
+**Files.** Two things live next to the settings file:
+
+- `credentials.json` holds this PC's upload key. It is never shown in the GUI, also not to remote
+  viewers. Keep it private: whoever has it can upload as this PC. If it is deleted, the PC
+  starts over with a new key and no account.
+- `upload-queue/` holds one small file per clip waiting or sent (sent ones are forgotten after 90
+  days). It can be deleted when uploading is off and nothing is waiting.
 
 ## Desktop app (experimental)
 

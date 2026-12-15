@@ -1,7 +1,7 @@
 # qsorder 4 — design notes
 
-One small cross-platform binary that does what qsorder 2.13 did, plus a local web GUI. Upload to
-hamradiomap is out of scope for now.
+One small cross-platform binary that does what qsorder 2.13 did, plus a local web GUI and an
+opt-in uploader to qsorder.hamradiomap.com.
 
 ## Decisions
 | Topic | Choice | Why |
@@ -16,6 +16,10 @@ hamradiomap is out of scope for now.
 | Hotkey | `global-hotkey` (default feature); Windows thread with its own message loop, Linux X11; not macOS | macOS needs the main-thread run loop |
 | CLI | `clap` derive, same short flags as 2.x where meaning is unchanged | migration is easy for users |
 | Release | static C runtime on Windows; universal (arm64 + x86_64) macOS binary | runs without the VC++ redistributable, and on Intel Macs |
+| HTTP client | `ureq` 3 with rustls and the bundled webpki roots | blocking, fits the std-thread design; no OpenSSL or system TLS library on any platform |
+| Upload queue | one JSON file per clip in `upload-queue/` next to the settings, written through a temp file and a rename | survives crashes and restarts; recording folders (often synced to cloud storage) get no extra files; a change of output folder does not lose jobs; tens of thousands of files a year need no database |
+| Uploader | one background thread, one file at a time | simple to reason about; never competes with itself for a slow link |
+| Upload limits | shown as the server reports them (`GET /v1/me` and each upload's answer) | limits and dates can change without a new release |
 
 ## Audio timing (anchored on the N1MM timestamp)
 - The capture callback copies samples into one fixed ring of `pre + post + 10 s`, indexed by an
@@ -45,6 +49,33 @@ hamradiomap is out of scope for now.
   clips at once with the audio captured so far and end the hourly file, within the ~5 s Windows
   allows for a closed console.
 
+## Upload
+- `Engine` calls a hook with the final path of each written QSO clip (`_2` names included).
+  Hotkey/Snap clips and continuous files never reach it. `upload::names::upload_check` is a second
+  filter: the `<call>_de_<mycall>_…_<band>MHz.mp3` shape, not `HOTKEY`, not under `AUDIO_<year>/`,
+  and only `[a-z0-9._-]` once lower-cased (the server's rule; other names cannot be uploaded).
+- The hook hashes the clip (SHA-256) and adds a job to the queue. Jobs: `pending`, `uploading`,
+  `done`, `conflict`, `rejected`. A job left `uploading` by a crash is `pending` at the next start.
+  A file that changed since it was queued is queued again under its new hash. Finished jobs are
+  pruned after 90 days; pending ones never expire.
+- The uploader thread is idle while `upload` is off (re-checked every few seconds, so no restart
+  is needed). It creates the install key at the first clip, not before. Order: live clips newest
+  first, then backlog oldest first.
+- Each answer is mapped by its `error` code only: success → `done`; refusals and 409 → final;
+  hash/length mismatch → retried twice; 401, 403 `account-disabled` and 402 block the queue until
+  `/v1/me` shows the problem is gone; 429/503 wait for `Retry-After`; network errors, timeouts and
+  other 5xx back off the whole queue (30 s, 1, 2, 5, 10, then every 15 min, ±20 %). While backing
+  off, `/v1/me` probes the link instead of a file.
+- `/v1/me` is asked at start, after connecting, every 2 min for 30 min after opening the buy page,
+  hourly while blocked, and when metering starts or a UTC year begins. Those times use the
+  server's clock (`server_time`), plus up to 10 random minutes so stations do not call at once.
+- `credentials.json` (mode 0600 on Unix) holds the key. The key is never part of `Config` or
+  `/api/status`, which remote viewers can read. A test server (`--upload-server`) gets its own key
+  file and queue (`credentials-<host>.json`, `upload-queue-<host>/`).
+- Backfill walks a folder, hashes what passes `upload_check`, asks `POST /v1/recordings/check` in
+  batches of 500, and queues only what the server lacks, as backlog.
+- Tests run against a scripted fake server (`tests/support/fake_server.rs`), never a real one.
+
 ## Behaviour carried over from 2.13
 Delay (= post-roll), buffer, device selection (index **or name substring**), port, output path,
 SO2R (radio 1 → left channel mono, radio 2 → right channel mono), station/radio filters,
@@ -69,8 +100,11 @@ src/config.rs   settings: defaults < config file < command line
 src/waterfall.rs  spectrogram columns for the GUI
 src/web.rs      local GUI server;  assets/index.html
 src/hotkey.rs   global Ctrl+Alt+<key>
+src/upload/     uploader thread (mod.rs), API client, queue, name check, key file, backfill
 examples/gui_demo.rs  the GUI with synthetic CW and voice
-tests/e2e.rs    synthetic audio + real UDP → MP3 on disk, no sound card needed
+tests/e2e.rs    synthetic audio + real UDP → MP3 on disk, no sound card needed; QSO clips reach a fake upload server
+tests/upload.rs the uploader against the fake upload server
+tests/gui.rs    the GUI's upload API: consent, the key never shown, remote viewers cannot act
 .github/workflows/ci.yml   fmt, clippy, test on Linux/Windows/macOS; release binaries on tags
 ```
 
@@ -85,5 +119,5 @@ timestamp so audio matches the log the way N1MM's own recorder does. Caveat: in 
 station clocks must be synced (N1MM's time sync or NTP).
 
 ## Later
-Upload to qsorder.hamradiomap.com; Tauri app: signing, updater, MSIX for the Microsoft Store; hotkey on macOS;
+Tauri app: signing, updater, MSIX for the Microsoft Store; hotkey on macOS;
 disk-space warning.
