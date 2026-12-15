@@ -45,6 +45,12 @@ pub struct Config {
     pub remote_key: String,
     /// Replace `remote_key` at the next start, so the old link stops working.
     pub remote_new_key: bool,
+    /// Upload each QSO clip to qsorder.hamradiomap.com.
+    pub upload: bool,
+    /// Upload speed cap in kbit/s, for shared links; `None` is no cap.
+    pub upload_max_kbps: Option<u32>,
+    /// When the operator agreed that uploaded clips are public (RFC 3339), or "command line".
+    pub upload_consent: Option<String>,
 }
 
 /// A new secret for the remote access link: 22 random letters and digits (about 128 bits).
@@ -90,6 +96,9 @@ impl Default for Config {
             debug: false,
             remote_key: String::new(),
             remote_new_key: false,
+            upload: false,
+            upload_max_kbps: None,
+            upload_consent: None,
         }
     }
 }
@@ -107,6 +116,9 @@ impl Config {
         ensure!(self.hot_key.is_ascii_alphanumeric(), "the hotkey must be a letter or digit");
         ensure!(self.port != 0 && self.gui_port != 0, "port 0 is not valid");
         ensure!(!self.dir.as_os_str().is_empty(), "the output folder is empty");
+        ensure!(self.upload_max_kbps != Some(0), "the upload speed cap must be above 0");
+        // Uploaded clips are public, so turning uploads on goes through a confirmation.
+        ensure!(!self.upload || self.upload_consent.is_some(), "uploading needs the operator's confirmation first");
         Ok(())
     }
 
@@ -259,5 +271,16 @@ mod tests {
         let (s, warn) = Store::load(file, Map::new());
         assert!(warn.is_some() && s.effective().unwrap() == Config::default());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn upload_needs_consent() {
+        let on = Config { upload: true, ..Config::default() };
+        assert!(on.validate().is_err());
+        assert!(Config { upload_consent: Some("2026-12-15T10:00:00Z".into()), ..on }.validate().is_ok());
+        assert!(Config { upload_max_kbps: Some(0), ..Config::default() }.validate().is_err());
+        // Files from older versions have no upload settings: uploads stay off.
+        let old: Config = serde_json::from_str(r#"{ "pre": 30 }"#).unwrap();
+        assert!(!old.upload && old.upload_consent.is_none() && old.upload_max_kbps.is_none());
     }
 }

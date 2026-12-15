@@ -67,6 +67,12 @@ struct Args {
     /// Write a debug log to qsorder-debug-log.txt, next to the config file.
     #[arg(short = 'D', long)]
     debug: bool,
+    /// Upload each QSO clip to qsorder.hamradiomap.com, where anyone can find it by either callsign.
+    #[arg(long)]
+    upload: bool,
+    /// Cap the upload speed, in kbit/s (for shared links) [default: no cap].
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    upload_max_kbps: Option<u32>,
 }
 
 impl Args {
@@ -88,6 +94,9 @@ impl Args {
             ("gui_port", self.gui_port.filter(|p| *p != 0).map(Value::from)),
             ("gui_lan", flag(self.gui_lan)),
             ("debug", flag(self.debug)),
+            ("upload", flag(self.upload)),
+            ("upload_consent", self.upload.then(|| "command line".into())),
+            ("upload_max_kbps", self.upload_max_kbps.map(Value::from)),
         ];
         all.into_iter().filter_map(|(k, v)| Some((k.to_owned(), v?))).collect()
     }

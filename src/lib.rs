@@ -9,5 +9,6 @@ pub mod hotkey;
 pub mod live;
 pub mod n1mm;
 pub mod ring;
+pub mod upload;
 pub mod waterfall;
 pub mod web;
