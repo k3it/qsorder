@@ -14,7 +14,7 @@ use std::{
     net::UdpSocket,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -60,6 +60,9 @@ const CLOCK_SLACK: i64 = 2;
 /// How long shutting down may take when the console is closed (Windows allows about 5 s).
 const QUICK_EXIT: Duration = Duration::from_secs(2);
 
+/// What is done with a QSO clip once it is written.
+type ClipHook = Box<dyn Fn(&Path) + Send + Sync>;
+
 pub struct Engine {
     cfg: Mutex<Config>,
     pub ring: Arc<Mutex<Ring>>,
@@ -77,6 +80,8 @@ pub struct Engine {
     hold: AtomicBool,
     paused: AtomicBool,
     continuous_running: AtomicBool,
+    /// Called with the path of each QSO clip once it is written (the uploader's queue).
+    on_qso_clip: OnceLock<ClipHook>,
 }
 
 /// Locks a mutex even if another thread panicked while holding it.
@@ -119,6 +124,7 @@ impl Engine {
             hold: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             continuous_running: AtomicBool::new(false),
+            on_qso_clip: OnceLock::new(),
         })
     }
 
@@ -139,6 +145,12 @@ impl Engine {
             lock(&self.ring).grow_into(buf, secs);
         }
         *lock(&self.cfg) = cfg;
+    }
+
+    /// Sets what is done with each QSO clip once it is written. Hotkey and Snap clips and
+    /// continuous recordings never reach it. Only the first call counts.
+    pub fn set_on_qso_clip(&self, f: impl Fn(&Path) + Send + Sync + 'static) {
+        self.on_qso_clip.set(Box::new(f)).ok();
     }
 
     /// Clips that are still waiting for their audio or being written.
@@ -200,7 +212,7 @@ impl Engine {
             self.log(Level::Info, format!("QSO {what}"), None);
             let end = c.time + TimeDelta::seconds(cfg.post as i64);
             let start = c.time - TimeDelta::seconds(cfg.pre as i64);
-            self.clip(start, end, c, ch);
+            self.clip(start, end, c, ch, true);
         }
     }
 
@@ -219,11 +231,12 @@ impl Engine {
             original: true,
         };
         let start = now - TimeDelta::seconds((cfg.pre + cfg.post) as i64);
-        self.clip(start, now, c, Channels::Stereo);
+        self.clip(start, now, c, Channels::Stereo, false);
     }
 
-    /// Writes `[start, end)` to the contact's file once the wall clock has passed `end`.
-    fn clip(self: &Arc<Self>, start: DateTime<Utc>, end: DateTime<Utc>, c: Contact, ch: Channels) {
+    /// Writes `[start, end)` to the contact's file once the wall clock has passed `end`. `qso`:
+    /// a logged contact, not a hotkey or Snap clip.
+    fn clip(self: &Arc<Self>, start: DateTime<Utc>, end: DateTime<Utc>, c: Contact, ch: Channels, qso: bool) {
         if self.closing.load(Ordering::SeqCst) {
             self.log(Level::Warn, format!("{} not recorded: qsorder is shutting down", c.call), None);
             return;
@@ -255,7 +268,12 @@ impl Engine {
                     let text = format!("saved {secs:.0}s peak {db:.0} dBFS{warn} {shown}");
                     let (call, band, mode, contest) = (c.call, c.band, c.mode, c.contest);
                     let clip = Clip { call, band, mode, contest, secs: Some(secs), peak_db: Some(db), path };
+                    let hook = qso.then(|| me.on_qso_clip.get()).flatten();
+                    let file = hook.is_some().then(|| clip.path.clone());
                     me.log(level, text, Some(clip));
+                    if let (Some(f), Some(file)) = (hook, file) {
+                        f(&file);
+                    }
                 }
                 Err(e) => me.log(Level::Error, format!("FAILED {shown}: {e:#}"), None),
             }
@@ -523,6 +541,45 @@ mod tests {
         e.resume();
         e.on_packet(packet(1, "AGAIN").as_bytes(), now);
         assert_eq!(e.pending(), 1);
+    }
+
+    #[test]
+    fn only_qso_clips_reach_the_hook() {
+        let dir = std::env::temp_dir().join(format!("qsorder-hook-{}", std::process::id()));
+        let cfg = Config { pre: 1, post: 0, dir: dir.clone(), ..Config::default() };
+        let ring = Arc::new(Mutex::new(Ring::new(8000, 60)));
+        let now = Utc::now();
+        lock(&ring).push((0..3 * 8000).map(|n| [((n % 20) * 1000) as i16; 2]), now);
+        let e = Engine::new(cfg, ring);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = Arc::clone(&seen);
+        e.set_on_qso_clip(move |p: &Path| lock(&s).push(p.to_owned()));
+
+        let packet = |call: &str, freq: &str| {
+            let ts = now.format("%Y-%m-%d %H:%M:%S").to_string();
+            include_str!("../tests/udp-test-packet.xml")
+                .replace("2016-04-15 02:47:45", &ts)
+                .replace("UT0UM", call)
+                .replace("1402547", freq)
+        };
+        e.on_packet(packet("UT0UM", "1402547").as_bytes(), now);
+        e.on_packet(packet("UT0UM", "1402548").as_bytes(), now); // same call and second: `_2`
+        e.record_now();
+        e.record_now();
+        let until = Instant::now() + Duration::from_secs(5);
+        while e.pending() > 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut seen = lock(&seen).clone();
+        seen.sort();
+        let stamp = now.format("%Y%m%d_%H%M%S");
+        let name = |n: &str| format!("UT0UM_de_K3IT_OKOMDX_DX_CW_{stamp}Z_14MHz{n}.mp3");
+        let year = dir.join(format!("OKOMDX_DX_{}", now.year()));
+        assert_eq!(seen, [year.join(name("")), year.join(name("_2"))], "{:?}", texts(&e));
+        assert!(seen.iter().all(|p| p.is_file()));
+        let hotkeys = std::fs::read_dir(dir.join(format!("AUDIO_{}", now.year()))).unwrap().count();
+        assert_eq!(hotkeys, 2, "the hotkey clips were written but not passed on");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
