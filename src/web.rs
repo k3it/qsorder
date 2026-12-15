@@ -43,8 +43,8 @@ pub struct Gui {
     exiting: AtomicBool,
     /// One settings change at a time, so the running settings always match the saved ones.
     saving: Mutex<()>,
-    /// The address to show in the GUI: the network one with `gui_lan`, else 127.0.0.1.
-    url: OnceLock<String>,
+    /// With `gui_lan`, the address other computers use (if this computer has one).
+    lan_url: OnceLock<Option<String>>,
 }
 
 impl Gui {
@@ -52,19 +52,15 @@ impl Gui {
         let boot = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let started = engine.cfg();
         let (restarting, exiting, saving) = (AtomicBool::new(false), AtomicBool::new(false), Mutex::new(()));
-        Arc::new(Self { engine, capture, store, started, boot, restarting, exiting, saving, url: OnceLock::new() })
+        Arc::new(Self { engine, capture, store, started, boot, restarting, exiting, saving, lan_url: OnceLock::new() })
     }
 
     /// Serves forever. Each request gets its own thread so a slow audio download never stalls
     /// the polling.
     pub fn serve(self: &Arc<Self>, server: Server) {
         let port = server.server_addr().to_ip().map_or(0, |a| a.port());
-        let host = if self.started.gui_lan {
-            lan_ip().map_or("127.0.0.1".into(), |ip| ip.to_string())
-        } else {
-            "127.0.0.1".into()
-        };
-        self.url.set(format!("http://{host}:{port}/")).ok();
+        let lan = self.started.gui_lan.then(lan_ip).flatten();
+        self.lan_url.set(lan.map(|ip| format!("http://{ip}:{port}/"))).ok();
         for req in server.incoming_requests() {
             let me = Arc::clone(self);
             thread::spawn(move || me.handle(req, port).unwrap_or_else(|e| log::debug!("web: {e}")));
@@ -100,7 +96,8 @@ impl Gui {
                 req.respond(json_response(&json!({
                     "boot": self.boot,
                     "version": env!("CARGO_PKG_VERSION"),
-                    "url": self.url.get(),
+                    "local_url": format!("http://127.0.0.1:{port}/"),
+                    "lan_url": self.lan_url.get().cloned().flatten(),
                     "lan": self.started.gui_lan,
                     "remote": remote,
                     "device": *lock(&self.capture.device),

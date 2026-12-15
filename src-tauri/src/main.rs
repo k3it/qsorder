@@ -51,12 +51,20 @@ fn run() -> Result<()> {
     let e = Arc::clone(&engine);
     tauri::Builder::default()
         .setup(move |a| {
-            let gui: tauri::Url = url.parse()?;
+            // `?app` tells the page it is in the app, so it offers "Open in browser".
+            let gui: tauri::Url = format!("{url}?app").parse()?;
             let origin = gui.origin();
+            let (here, handle) = (origin.clone(), a.handle().clone());
             WebviewWindowBuilder::new(a, "main", WebviewUrl::External(gui))
-                // Links that open a new tab (the address in the top bar) go to the default browser.
-                .on_new_window(|to, _| {
+                // New tabs (Open in browser, the remote address) go to the default browser. When
+                // that is this GUI with full control, the window steps aside to the tray.
+                .on_new_window(move |to, _| {
                     app::open(to.as_str());
+                    if to.origin() == here
+                        && let Some(w) = handle.get_webview_window("main")
+                    {
+                        w.hide().ok();
+                    }
                     NewWindowResponse::Deny
                 })
                 // So does any link away from the GUI; the window itself stays on the GUI.

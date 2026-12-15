@@ -55,12 +55,13 @@ button, input, select { font: inherit; color: inherit; }
 .brand { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; font-weight: 800; }
 .brand svg { width: 26px; height: 26px; }
 #conn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#url { white-space: nowrap; color: var(--accent); }
+#lan { white-space: nowrap; }
+#url { color: var(--accent); }
 :root[data-theme="dark"] #url { color: #8bb8f5; }
-#tile svg { width: 16px; height: 16px; }
+#tile svg, #tab svg { width: 16px; height: 16px; }
 #conn.bad { color: var(--danger); font-weight: 700; }
 #theme svg, #exit svg { width: 16px; height: 16px; }
-@media (max-width: 940px) { .wide-only, #url { display: none; } }
+@media (max-width: 940px) { .wide-only, #lan { display: none; } }
 .icon-moon { display: none; }
 :root[data-theme="dark"] .icon-sun { display: none; }
 :root[data-theme="dark"] .icon-moon { display: inline; }
@@ -194,9 +195,10 @@ systemDark.onchange = applyTheme;
     Qsorder
   </h1>
   <span id="conn" class="dim" role="status"></span>
-  <a id="url" class="mono" target="_blank" rel="noopener" hidden></a>
+  <span id="lan" class="dim" hidden>· Remote access: <a id="url" class="mono" target="_blank" rel="noopener" title="Other computers on the network open this address to watch and listen"></a></span>
   <span class="grow"></span>
   <span id="clock" class="mono"></span>
+  <button id="tab" class="btn local-only" title="Open qsorder in a browser tab; this window goes to the tray and recording carries on" hidden><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v6H4V6h6"/></svg>Open in browser</button>
   <button id="tile" class="btn wide-only" title="Put the windows back in their usual places" aria-label="Tile windows"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="11" height="16"/><rect x="16" y="4" width="5" height="16"/></svg>Tile</button>
   <button id="theme" class="btn" title="Switch between light and dark" aria-label="Switch between light and dark">
     <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4.5"/><path d="M12 1.5v2.5M12 20v2.5M1.5 12h2.5M20 12h2.5M4.6 4.6l1.8 1.8M17.6 17.6l1.8 1.8M19.4 4.6l-1.8 1.8M6.4 17.6l-1.8 1.8"/></svg>
@@ -367,6 +369,12 @@ $('tile').onclick = () => {
   float();
 };
 wide.addEventListener('change', float);
+
+// In the desktop app (which loads the page with ?app): open the full GUI in the default browser.
+// The app sends its window to the tray when it sees this.
+let localUrl = null;
+$('tab').hidden = !new URLSearchParams(location.search).has('app');
+$('tab').onclick = () => localUrl && window.open(localUrl, '_blank');
 addEventListener('resize', keepOnScreen);
 float();
 $('theme').onclick = () => {
@@ -641,17 +649,19 @@ async function pollStatus() {
       }
       if (s.events.length) { if (atEnd) log.scrollTop = log.scrollHeight; showPlayer(); }
       $('conn').className = 'dim';
-      if (s.url && $('url').href !== s.url) {
-        $('url').href = $('url').textContent = s.url;
-        $('url').title = s.lan ? 'Other computers on the network can open this address to watch and listen' : 'Open in a browser tab';
+      $('lan').hidden = !s.lan;
+      if (s.lan_url && $('url').href !== s.lan_url) $('url').href = $('url').textContent = s.lan_url;
+      if (s.lan && !s.lan_url) {
+        $('url').removeAttribute('href');
+        $('url').textContent = "on (this computer's address is unknown)";
       }
-      $('url').hidden = !s.url;
+      localUrl = s.local_url;
       $('conn').textContent = s.exiting ? 'Quitting as soon as waiting clips are saved…'
         : s.restarting ? 'Restarting as soon as waiting clips are saved…'
         : `v${s.version} · listening on UDP port ${config.port}${s.remote ? ' · remote, listen only' : ''}`;
     } catch {
       $('conn').className = 'bad';
-      $('url').hidden = true;
+      $('lan').hidden = true;
       $('conn').textContent = 'Not connected: qsorder is not running';
     }
     await sleep(250);
