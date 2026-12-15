@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "qsorder",
+  "mainBinaryName": "qsorder",
+  "identifier": "com.k3it.qsorder",
+  "build": {},
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi", "app", "dmg", "deb", "appimage"],
+    "publisher": "K3IT",
+    "copyright": "GPL-3.0-or-later",
+    "category": "Utility",
+    "shortDescription": "Contest QSO audio recorder for N1MM Logger+",
+    "longDescription": "Keeps a rolling buffer of receiver audio and saves an MP3 around each QSO logged in N1MM Logger+.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper" },
+      "nsis": { "installMode": "currentUser" }
+    }
+  }
+}

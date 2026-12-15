@@ -1,0 +1,892 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qsorder</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="apple-touch-icon" href="/qsorder-mark.png">
+<style>
+/* OS/2 Warp look. Light is the default, dark follows the system or the toggle. */
+:root {
+  color-scheme: light;
+  --desktop: #0f7b7b; --pattern: rgba(255,255,255,.05);
+  --face: #cfcfcf; --face-2: #e4e4e4; --face-3: #f6f6f6;
+  --text: #111; --dim: #4a4a4a;
+  --hi: #fff; --lo: #6b6b6b; --lo-2: #262626;
+  --title-a: #0a246a; --title-b: #3a6ea5;
+  --accent: #0a50a8; --focus: #ffb000;
+  --danger: #b3261e; --ok: #1e7b34; --warn: #7a5200; --current: #d3ead9;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, "SF Mono", Menlo, monospace;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --desktop: #0b2530; --pattern: rgba(255,255,255,.025);
+  --face: #2c3038; --face-2: #353a44; --face-3: #1f2329;
+  --text: #ececec; --dim: #a9b0bb;
+  --hi: #4d5563; --lo: #16191e; --lo-2: #0a0b0d;
+  --title-a: #13306b; --title-b: #2c64b8;
+  --accent: #2f6fc4; --focus: #ffc23d;
+  --danger: #ff8078; --ok: #2c8f4b; --warn: #e6b94a; --current: #1f3a2a;
+}
+* { box-sizing: border-box; }
+[hidden], .remote .local-only { display: none !important; }
+body {
+  margin: 0; height: 100vh; display: flex; flex-direction: column; color: var(--text);
+  font: 13px/1.35 system-ui, "Segoe UI", Roboto, sans-serif;
+  background: var(--desktop) radial-gradient(var(--pattern) 1px, transparent 1px) 0 0 / 6px 6px;
+}
+button, input, select { font: inherit; color: inherit; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 1px; }
+.dim { color: var(--dim); }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.grow { flex: 1; min-width: 0; }
+.row { display: flex; align-items: center; gap: 8px; }
+
+.out, .btn { border: 2px solid; border-color: var(--hi) var(--lo-2) var(--lo-2) var(--hi); }
+.out { box-shadow: inset -1px -1px 0 var(--lo), inset 1px 1px 0 var(--face-2); }
+.in { border: 2px solid; border-color: var(--lo) var(--hi) var(--hi) var(--lo); }
+
+.warpcenter {
+  position: sticky; top: 0; z-index: 3; display: flex; align-items: center; gap: 12px; padding: 4px 10px;
+  background: var(--face); border-bottom: 2px solid var(--lo-2);
+  box-shadow: inset 0 1px 0 var(--hi), inset 0 -1px 0 var(--lo);
+}
+#remote { padding: 1px 8px; background: var(--focus); color: #111; font-weight: 700; white-space: nowrap; border: 1px solid var(--lo-2); }
+.brand { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; font-weight: 800; }
+.brand img { width: 28px; height: 28px; }
+#conn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#lan { display: inline-flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
+#lan #url { overflow: hidden; text-overflow: ellipsis; min-width: 6ch; }
+#lan .btn { flex: none; }
+.warpcenter > :not(#conn, #lan, .grow) { flex: none; }
+#lan .btn { min-height: 22px; padding: 0 8px; font-weight: 600; }
+body:not(.remote) .remote-only { display: none !important; }
+#listen svg { width: 16px; height: 16px; }
+#listen.on { background: var(--ok); color: #fff; }
+#listen-state { font-size: 12px; white-space: nowrap; }
+#url { color: var(--accent); }
+:root[data-theme="dark"] #url { color: #8bb8f5; }
+#tab svg, #cfg svg { width: 18px; height: 18px; }
+#tab, #cfg, #theme { padding-inline: 7px; }
+#cfg[aria-expanded="true"] { border-color: var(--lo-2) var(--hi) var(--hi) var(--lo-2); box-shadow: inset 1px 1px 0 var(--lo); background: var(--face-2); }
+#conn.bad { color: var(--danger); font-weight: 700; }
+#theme svg, #exit svg { width: 16px; height: 16px; }
+@media (max-width: 900px) { #lan { display: none; } }
+.icon-moon { display: none; }
+:root[data-theme="dark"] .icon-sun { display: none; }
+:root[data-theme="dark"] .icon-moon { display: inline; }
+#exit:hover:not(:active) { color: var(--danger); }
+
+/* The console fills the window; extra height goes to the waterfall, the recordings and the log. */
+#console { flex: 1 1 auto; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 8px 10px 10px; background: var(--face); }
+#console > * { flex: none; }
+#console .scope { flex: 3 1 240px; min-height: 120px; position: relative; }
+#console #wf { position: absolute; inset: 0; width: 100%; height: 100%; }
+#console #clips { flex: 2 1 142px; height: auto; min-height: 60px; }
+#console #log { flex: 1 1 90px; height: auto; min-height: 48px; }
+
+/* Config: a window over the console, opened with the gear button. */
+#settings {
+  position: fixed; z-index: 4; top: 52px; right: 10px; width: min(380px, calc(100vw - 20px));
+  max-height: calc(100vh - 62px); display: flex; flex-direction: column; box-shadow: 4px 4px 0 rgba(0,0,0,.35);
+}
+#settings:focus { outline: none; }
+#settings > form { flex: 1 1 auto; min-height: 0; overflow: auto; }
+.win { background: var(--face); min-width: 0; }
+.title {
+  display: flex; align-items: center; gap: 8px; min-height: 23px; padding: 2px 4px 2px 8px;
+  background: linear-gradient(90deg, var(--title-a), var(--title-b)); color: #fff;
+}
+.title h2 { flex: 1; margin: 0; font-size: 14px; }
+.title button { width: 24px; height: 20px; padding: 0; background: var(--face); color: var(--text); line-height: 1; cursor: pointer; }
+.body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 8px; }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 28px; padding: 2px 12px;
+  background: var(--face); box-shadow: inset -1px -1px 0 var(--lo); font-weight: 600; white-space: nowrap; cursor: pointer;
+}
+.btn:active:not(:disabled) { border-color: var(--lo-2) var(--hi) var(--hi) var(--lo-2); box-shadow: inset 1px 1px 0 var(--lo); }
+.btn:disabled { color: var(--dim); opacity: .65; cursor: default; }
+.btn.primary { background: var(--accent); color: #fff; opacity: 1; }
+.btn.primary:disabled { background: var(--face); color: var(--dim); opacity: .65; }
+#record svg { width: 16px; height: 16px; color: var(--ok); }
+.input {
+  width: 100%; min-height: 26px; padding: 2px 7px; background: var(--face-3); border-radius: 0;
+  border: 2px solid; border-color: var(--lo) var(--hi) var(--hi) var(--lo);
+}
+.input:disabled { background: var(--face); color: var(--dim); }
+input[type=checkbox] { flex: none; width: 17px; height: 17px; margin: 0; accent-color: var(--accent); }
+input[type=range] { accent-color: var(--ok); cursor: pointer; }
+
+/* waterfall */
+.scope { background: #03141a; }
+#wf { display: block; width: 100%; height: 240px; }
+.tools { flex-wrap: wrap; row-gap: 6px; font-size: 13px; }
+.tools label { display: inline-flex; align-items: center; gap: 5px; }
+.tools select { width: auto; min-height: 26px; padding: 0 4px; }
+.tools input { width: 90px; }
+.tools label svg { width: 16px; height: 16px; flex: none; }
+#peak { min-width: 12ch; font-weight: 700; }
+#peak.hot { color: var(--warn); }
+#peak.clip { color: var(--danger); }
+
+/* recordings and player */
+h3 { margin: 0; font-size: 13px; }
+.list { margin: 0; padding: 0; list-style: none; background: var(--face-3); overflow-y: auto; }
+#clips { height: 142px; }
+.remote #clips:empty::after { content: "No recordings yet."; }
+#clips:empty::after { content: "No recordings yet. Log a QSO, or press Snap buffer."; display: block; padding: 10px; color: var(--dim); }
+.card {
+  display: flex; align-items: center; gap: 9px; width: 100%; padding: 4px 9px; text-align: left;
+  background: none; border: 0; border-bottom: 1px solid var(--face); cursor: pointer;
+}
+.card:hover { background: var(--face-2); }
+.card:focus-visible { outline-offset: -3px; }
+.card.current { background: var(--current); }
+.card b { min-width: 9ch; }
+.disc { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: var(--ok); color: #fff; }
+.disc svg { width: 13px; height: 13px; fill: currentColor; }
+.badge { padding: 0 6px; background: var(--face); font-size: 12px; white-space: nowrap; }
+.badge.warn { background: none; border: 1px solid; color: var(--warn); font-weight: 700; }
+.card time, .card .len { font-size: 12px; color: var(--dim); white-space: nowrap; }
+.badges { display: flex; gap: 5px; overflow: hidden; }
+#player { padding: 5px 9px; background: var(--face-2); }
+#player button { display: grid; place-items: center; padding: 3px; background: none; border: 0; cursor: pointer; }
+#player button:disabled { opacity: .3; cursor: default; }
+#player button svg { width: 20px; height: 20px; fill: currentColor; }
+#player #pp { width: 34px; height: 34px; border-radius: 50%; background: var(--ok); color: #fff; }
+#now { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#player .mono { width: 5ch; font-size: 11px; color: var(--dim); }
+#seek { width: 100%; height: 14px; margin: 0; }
+
+#log { height: 90px; padding: 4px 8px; font: 12px/1.45 var(--mono); }
+#log li { overflow-wrap: anywhere; }
+.warn { color: var(--warn); }
+.error { color: var(--danger); }
+
+/* config */
+fieldset { margin: 0; padding: 2px 9px 6px; border: 1px solid var(--lo); box-shadow: 1px 1px 0 var(--hi), inset 1px 1px 0 var(--hi); display: grid; gap: 3px; min-width: 0; }
+legend { padding: 0 5px; font-weight: 700; color: var(--accent); }
+:root[data-theme="dark"] legend { color: #8bb8f5; }
+.field { display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 1px 8px; align-items: center; }
+.field .hint { grid-column: 2; font-size: 12px; line-height: 1.3; color: var(--dim); overflow-wrap: anywhere; }
+.field .hint.warn { color: var(--warn); }
+.field .unit { display: flex; align-items: center; gap: 6px; }
+.field .unit .input { width: 86px; }
+.field .input { min-height: 24px; padding-block: 1px; }
+.field .browse { display: flex; align-items: stretch; gap: 6px; }
+.field .browse .input { flex: 1; min-width: 0; }
+.field .browse .btn { flex: 0 0 auto; padding-inline: 8px; display: inline-flex; align-items: center; }
+#groups { gap: 6px; }
+.actions { position: sticky; bottom: 0; padding: 8px 0; background: var(--face); }
+.notice { padding: 7px 10px; background: var(--face-2); border-left: 4px solid var(--ok); overflow-wrap: anywhere; }
+.notice.warn { border-color: #d9a820; color: inherit; }
+.notice.error { border-color: var(--danger); color: inherit; }
+</style>
+<script>
+// Before first paint, so the theme never flashes.
+const systemDark = matchMedia('(prefers-color-scheme: dark)');
+function applyTheme() {
+  const t = localStorage.getItem('theme') ?? (systemDark.matches ? 'dark' : 'light');
+  document.documentElement.dataset.theme = t;
+}
+applyTheme();
+systemDark.onchange = applyTheme;
+</script>
+</head>
+<body>
+<header class="warpcenter">
+  <h1 class="brand">
+    <img src="/qsorder-mark.png" alt="">
+    Qsorder
+  </h1>
+  <span id="remote" hidden></span>
+  <span id="conn" class="dim" role="status"></span>
+  <span id="lan" class="dim" hidden>· Remote access (read only): <a id="url" class="mono" target="_blank" rel="noopener" title="The address without its key. Copy link gives the full secret link to pass on."></a><button id="copy" class="btn" type="button" title="Copy the secret link: anyone who has it can watch and listen">Copy link</button></span>
+  <button id="listen" class="btn remote-only" type="button" title="Listen to the station's audio as it happens"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12"/></svg><span>Listen live</span></button>
+  <span id="listen-state" class="dim remote-only" role="status"></span>
+  <span class="grow"></span>
+  <span id="clock" class="mono"></span>
+  <button id="tab" class="btn local-only" title="Open in browser: qsorder moves to a browser tab, this window goes to the tray and recording carries on" aria-label="Open in browser" hidden><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v6H4V6h6"/></svg></button>
+  <button id="cfg" class="btn local-only" title="Config" aria-label="Config" aria-expanded="false" aria-controls="settings"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 114 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 110 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg></button>
+  <button id="theme" class="btn" title="Switch between light and dark" aria-label="Switch between light and dark">
+    <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4.5"/><path d="M12 1.5v2.5M12 20v2.5M1.5 12h2.5M20 12h2.5M4.6 4.6l1.8 1.8M17.6 17.6l1.8 1.8M19.4 4.6l-1.8 1.8M6.4 17.6l-1.8 1.8"/></svg>
+    <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M21 14.5A8.5 8.5 0 019.5 3 7.5 7.5 0 1021 14.5z"/></svg>
+  </button>
+  <button id="exit" class="btn local-only" title="Quit qsorder" aria-label="Quit qsorder"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v9"/><path d="M6.8 7.2a8 8 0 1010.4 0"/></svg>Exit</button>
+</header>
+
+<main id="console">
+      <div class="scope in"><canvas id="wf" role="img" aria-label="Audio spectrum waterfall: time runs left to right, frequency bottom to top"></canvas></div>
+      <div class="row tools">
+        <span>Peak <span id="peak" class="mono"></span></span>
+        <span class="grow"></span>
+        <label>Spectrogram <select id="span" class="input"><option value="0">full</option><option value="3000">3 kHz</option><option value="1000">1 kHz</option></select></label>
+        <label>Channel <select id="ch" class="input"><option value="mix">L+R</option><option value="left">L</option><option value="right">R</option></select></label>
+        <label title="Brightness: shifts the noise floor darker or brighter (the floor is tracked automatically)"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M19.1 4.9l-1.8 1.8M6.7 17.3l-1.8 1.8"/></svg><input id="bright" type="range" min="-20" max="20" step="1" value="0" aria-label="Brightness"></label>
+        <label title="Contrast: higher pulls weak signals just above the noise up to bright colours"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 010 18z" fill="currentColor"/></svg><input id="contrast" type="range" min="-10" max="10" step="1" value="0" aria-label="Contrast"></label>
+      </div>
+      <div class="row local-only">
+        <label for="input">Input</label>
+        <select id="input" class="input grow"></select>
+        <button id="rescan" class="btn" title="Look for audio devices again">Rescan</button>
+        <button id="record" class="btn" title="Save the audio in the buffer now"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 11A8.6 8.6 0 005.6 6.2L3 9M3 3.5V9h5.5"/><path d="M3.5 13a8.6 8.6 0 0014.9 4.8L21 15M21 20.5V15h-5.5"/></svg>Snap buffer</button>
+      </div>
+      <div id="device" class="dim"></div>
+      <div class="row"><h3 class="grow">Recordings</h3><span id="pending" class="dim" role="status"></span></div>
+      <ul id="clips" class="list in"></ul>
+      <div id="player" class="row in" hidden>
+        <audio id="audio" preload="none"></audio>
+        <button id="prev" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg></button>
+        <button id="pp" aria-label="Play"></button>
+        <button id="next" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M16 6h2v12h-2zM6 6l8.5 6L6 18z"/></svg></button>
+        <div class="grow">
+          <div id="now"></div>
+          <div class="row"><span id="at" class="mono">0:00</span><input id="seek" type="range" min="0" max="0" step="any" value="0" aria-label="Seek"><span id="len" class="mono">0:00</span></div>
+        </div>
+      </div>
+      <h3>Log</h3>
+      <ul id="log" class="list in" tabindex="0" aria-label="Log"></ul>
+</main>
+
+<section class="win out local-only" id="settings" role="dialog" aria-labelledby="settings-title" tabindex="-1" hidden>
+    <div class="title"><h2 id="settings-title">Config</h2><button id="close" class="out" type="button" aria-label="Close Config" title="Close">×</button></div>
+    <form class="body" id="form" novalidate>
+      <div id="groups" class="body" style="padding:0"></div>
+      <div id="msg" class="notice" role="status" hidden></div>
+      <div id="restart" class="notice warn row" hidden><span class="grow">Some changes need a restart to take effect.</span><button type="button" class="btn">Restart now</button></div>
+      <div class="row actions">
+        <button class="btn" type="button" id="defaults" title="Restore every setting to its default value">Restore defaults</button>
+      </div>
+      <div class="dim" style="font-size:12px;overflow-wrap:anywhere">Changes save automatically to <span id="file"></span></div>
+    </form>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const post = (url, body = '') => fetch(url, { method: 'POST', headers: { 'X-Qsorder': '1' }, body });
+const el = (tag, props = {}, ...kids) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids);
+  return e;
+};
+const remember = (id, event = 'change') => {
+  $(id).value = localStorage.getItem(id) ?? $(id).value;
+  $(id).addEventListener(event, () => localStorage.setItem(id, $(id).value));
+};
+
+/* ---------- windows, theme, clock ---------- */
+
+// Config opens over the console with the gear button, and closes with ×, Esc or the gear.
+function showSettings(open) {
+  $('settings').hidden = !open;
+  $('cfg').ariaExpanded = String(open);
+  if (open) $('settings').focus();
+}
+$('cfg').onclick = () => showSettings($('settings').hidden);
+$('close').onclick = () => { showSettings(false); $('cfg').focus(); };
+addEventListener('keydown', e => { if (e.key === 'Escape' && !$('settings').hidden) $('close').click(); });
+
+// In the desktop app (which loads the page with ?app): open the full GUI in the default browser.
+// The app sends its window to the tray when it sees this.
+let localUrl = null;
+$('tab').hidden = !new URLSearchParams(location.search).has('app');
+$('tab').onclick = () => localUrl && window.open(localUrl, '_blank');
+
+let secretLink = null;
+$('copy').onclick = async () => {
+  if (!secretLink) return;
+  try {
+    await navigator.clipboard.writeText(secretLink);
+    $('copy').textContent = 'Copied';
+    setTimeout(() => $('copy').textContent = 'Copy link', 1500);
+  } catch {
+    prompt('Secret link (anyone who has it can watch and listen):', secretLink);
+  }
+};
+
+/* ---------- live listening (other computers) ----------
+   /live is a WebM stream of 20 ms Opus packets. Media Source Extensions play it (they work on
+   plain-HTTP pages, unlike WebCodecs); the player is kept near the live edge, jumping ahead when
+   a slow connection has let it fall behind. */
+const MSE = window.ManagedMediaSource ?? window.MediaSource;
+const LIVE_TYPE = 'audio/webm; codecs="opus"';
+const live = { on: false };
+async function startLive() {
+  stopLive();
+  audio.pause();
+  if (!MSE?.isTypeSupported(LIVE_TYPE)) return liveState('This browser cannot play live audio. Try a current Chrome, Edge, Firefox or Safari.', true);
+  const abort = new AbortController(), player = new Audio(), source = new MSE();
+  player.disableRemotePlayback = true; // needed for ManagedMediaSource (iPhone)
+  player.src = URL.createObjectURL(source);
+  player.play().catch(() => {}); // inside the click, so the browser lets it play
+  Object.assign(live, { on: true, abort, player, source, queue: [] });
+  $('listen').classList.add('on');
+  $('listen').lastChild.textContent = 'Stop listening';
+  liveState('Connecting…');
+  try {
+    await new Promise(r => source.addEventListener('sourceopen', r, { once: true }));
+    const buffer = source.addSourceBuffer(LIVE_TYPE);
+    const feed = () => { if (!buffer.updating && live.queue.length && live.source === source) buffer.appendBuffer(live.queue.shift()); };
+    buffer.addEventListener('updateend', feed);
+    live.timer = setInterval(() => keepLive(player, buffer), 250);
+    const res = await fetch('/live', { signal: abort.signal, cache: 'no-store' });
+    if (!res.ok) throw new Error(res.status === 503 ? 'Too many listeners right now, try again later.' : `The station refused (${res.status}).`);
+    const reader = res.body.getReader();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      live.queue.push(value);
+      feed();
+    }
+    // The station restarted or switched sound cards: reconnect.
+    if (live.abort === abort) { liveState('Reconnecting…'); await sleep(1000); if (live.abort === abort) startLive(); }
+  } catch (e) {
+    if (e.name !== 'AbortError' && live.abort === abort) liveError(e.message);
+  }
+}
+/** Keeps playback a few tenths of a second behind the newest audio, and the buffer small. */
+function keepLive(player, buffer) {
+  if (!buffer.buffered.length || buffer.updating) return;
+  const end = buffer.buffered.end(buffer.buffered.length - 1), behind = end - player.currentTime;
+  if (behind > 1) player.currentTime = end - 0.3; // a slow patch left it behind: catch up
+  if (player.paused && behind > 0.2) player.play().catch(() => {});
+  const start = buffer.buffered.start(0);
+  if (player.currentTime - start > 30) buffer.remove(start, player.currentTime - 10);
+  liveState(`Live, ${Math.max(0, behind).toFixed(1)} s behind`);
+}
+function stopLive() {
+  if (!live.on) return;
+  live.on = false;
+  live.abort?.abort();
+  clearInterval(live.timer);
+  live.player?.pause();
+  if (live.player) URL.revokeObjectURL(live.player.src);
+  Object.assign(live, { abort: null, player: null, source: null, queue: [] });
+  $('listen').classList.remove('on');
+  $('listen').lastChild.textContent = 'Listen live';
+  liveState('');
+}
+function liveError(text) {
+  stopLive();
+  liveState(text, true);
+}
+function liveState(text, bad) {
+  $('listen-state').textContent = text;
+  $('listen-state').className = `${bad ? 'error' : 'dim'} remote-only`;
+}
+$('listen').onclick = () => live.on ? stopLive() : startLive();
+$('theme').onclick = () => {
+  localStorage.setItem('theme', document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+  applyTheme();
+};
+$('exit').onclick = async () => {
+  if (!confirm('Quit qsorder? Recording will stop.')) return;
+  try { await post('/api/exit'); } catch { /* the connection just drops */ }
+};
+const tick = () => { $('clock').textContent = new Date().toISOString().slice(11, 19) + 'Z'; };
+setInterval(tick, 1000);
+tick();
+
+/* ---------- waterfall ---------- */
+
+// The server sends 100 spectra a second, one byte per frequency bin in 0.5 dB steps. Each one is
+// a pixel column. Colours stretch from around the noise floor to the strongest signals, so
+// weak CW shows up without the noise (or the softer parts of speech) being cut away.
+//
+// Display enhancements follow the approach Alex Shovkoplyas VE3NEA describes for CW Skimmer /
+// SkyRoof: a discrete colour palette that spends many high-luminance steps just above the noise
+// floor (so faint keying envelopes stand out), a tracked reference level, and a dynamic-range
+// curve that lifts weak signals without strong ones blooming into neighbouring bins.
+const PALETTE = (() => {
+  const stops = [[2, 6, 18], [10, 30, 92], [20, 96, 176], [34, 176, 200], [120, 224, 150], [248, 236, 120], [255, 255, 255]];
+  return Uint32Array.from({ length: 256 }, (_, i) => {
+    const p = i / 255 * (stops.length - 1), k = Math.min(Math.floor(p), stops.length - 2);
+    const [r, g, b] = stops[k].map((c, j) => Math.round(c + (stops[k + 1][j] - c) * (p - k)));
+    return 0xff000000 | b << 16 | g << 8 | r; // little-endian RGBA
+  });
+})();
+const COLS_PER_SEC = 100, KEEP = 2600, RIGHT = 46, BOTTOM = 16;
+const wf = { next: 0, bins: 0, binHz: 0, shown: [], queue: [], lo: null, hi: null, credit: 0 };
+const view = $('wf').getContext('2d'), store = document.createElement('canvas'), pic = store.getContext('2d');
+
+const kHz = hz => `${+(hz / 1000).toFixed(1)} kHz`;
+const rows = () => Math.min(wf.bins, Math.round((+$('span').value || Infinity) / wf.binHz));
+
+async function pollWaterfall() {
+  for (;;) {
+    if (document.hidden) { await sleep(200); continue; }
+    try {
+      const ch = $('ch').value;
+      const buf = await (await fetch(`/api/waterfall?from=${wf.next}&ch=${ch}`)).arrayBuffer();
+      if (ch === $('ch').value) addColumns(new DataView(buf), new Uint8Array(buf, 12));
+      await sleep(40);
+    } catch {
+      await sleep(500);
+    }
+  }
+}
+
+function addColumns(head, data) {
+  const next = head.getUint32(0, true), bins = head.getUint32(4, true), binHz = head.getFloat32(8, true);
+  if (bins !== wf.bins || binHz !== wf.binHz || next < wf.next) {
+    Object.assign(wf, { bins, binHz, shown: [], queue: [], lo: null });
+    store.width = 0;
+    $('span').options[0].text = kHz(bins * binHz); // the whole recorded band: half the sample rate
+  }
+  wf.next = next;
+  for (let i = 0; i < data.length; i += bins) wf.queue.push(data.subarray(i, i + bins));
+}
+
+function updateLevels() {
+  const n = rows(), hist = new Uint32Array(256), recent = wf.shown.slice(-500);
+  if (!recent.length) return;
+  let total = 0;
+  for (let c = 0; c < recent.length; c += 4) for (let i = 1; i < n; i += 2) { hist[recent[c][i]]++; total++; }
+  const percentile = p => { let sum = 0, v = 0; while (v < 255 && (sum += hist[v]) < total * p) v++; return v; };
+  // Show at most the top 45 dB (a narrow receiver filter leaves most bins empty) and at least 25 dB.
+  const top = percentile(.997), lo = Math.max(percentile(.5) - 3, top - 90), hi = Math.max(top, lo + 50);
+  const first = wf.lo === null, k = first ? 1 : .15;
+  wf.lo = first ? lo : wf.lo + (lo - wf.lo) * k;
+  wf.hi = first ? hi : wf.hi + (hi - wf.hi) * k;
+  if (first) store.width = 0; // repaint with proper colours
+}
+
+function paint(columns, x) {
+  const n = rows(), img = pic.createImageData(columns.length, n), px = new Uint32Array(img.data.buffer);
+  // Reference level: the tracked noise floor, shifted by Brightness (down = brighter).
+  const lo = wf.lo - (+$('bright').value) * 2;
+  // Dynamic range: Contrast narrows the span mapped to the palette, and the gamma curve lifts the
+  // lower end so signals just above the floor reach bright colours (VE3NEA).
+  const span = Math.max(4, (wf.hi - lo) * Math.pow(0.9, +$('contrast').value));
+  const gamma = 0.8;
+  columns.forEach((col, c) => {
+    for (let i = 0; i < n; i++) {
+      let t = (col[i] - lo) / span;
+      t = t <= 0 ? 0 : t >= 1 ? 255 : Math.pow(t, gamma) * 255;
+      px[(n - 1 - i) * columns.length + c] = PALETTE[t | 0];
+    }
+  });
+  pic.putImageData(img, x, 0);
+}
+
+function drawWaterfall(now) {
+  requestAnimationFrame(drawWaterfall);
+  const dt = Math.min(1, (now - (wf.time ?? now)) / 1000);
+  wf.time = now;
+  if (!wf.bins) return;
+
+  // Feed columns at a steady pace around a small backlog, so it scrolls smoothly between polls.
+  wf.credit += dt * COLS_PER_SEC * (1 + (wf.queue.length - 12) * .03);
+  let take = Math.max(0, Math.floor(wf.credit));
+  wf.credit -= take;
+  if (wf.queue.length > 100) take = wf.queue.length;
+  const fresh = wf.queue.splice(0, take);
+  wf.shown.push(...fresh);
+  if (wf.shown.length > KEEP) wf.shown.splice(0, wf.shown.length - KEEP);
+  if (wf.lo === null || now - (wf.levelled ?? 0) > 250) { updateLevels(); wf.levelled = now; }
+  if (wf.lo === null) return;
+
+  const canvas = $('wf'), dpr = devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w) return;
+  const pw = Math.max(1, w - RIGHT), ph = h - BOTTOM, n = rows();
+  if (store.width !== pw || store.height !== n) {
+    Object.assign(store, { width: pw, height: n });
+    const last = wf.shown.slice(-pw);
+    paint(last, pw - last.length);
+  } else if (fresh.length) {
+    const add = fresh.slice(-pw);
+    pic.globalCompositeOperation = 'copy';
+    pic.drawImage(store, -add.length, 0);
+    pic.globalCompositeOperation = 'source-over';
+    paint(add, pw - add.length);
+  }
+
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    Object.assign(canvas, { width: Math.round(w * dpr), height: Math.round(h * dpr) });
+  }
+  view.setTransform(dpr, 0, 0, dpr, 0, 0);
+  view.fillStyle = '#03141a';
+  view.fillRect(0, 0, w, h);
+  view.drawImage(store, 0, 0, pw, ph);
+
+  view.font = '11px ui-monospace, Consolas, monospace';
+  view.textBaseline = 'middle';
+  const top = n * wf.binHz, step = [100, 200, 500, 1000, 2000, 5000].find(s => top / s <= 8) ?? 10000;
+  for (let f = step; f < top; f += step) {
+    const y = ph * (1 - f / top);
+    view.fillStyle = 'rgba(255,255,255,.1)';
+    view.fillRect(0, y, pw, 1);
+    view.fillStyle = '#9fd4d8';
+    view.fillRect(pw, y, 4, 1);
+    if (y > 6) view.fillText(String(f), pw + 7, y);
+  }
+  view.fillText('Hz', pw + 7, h - BOTTOM / 2);
+  for (let s = 1; s * COLS_PER_SEC < pw - 14; s++) {
+    const x = pw - s * COLS_PER_SEC;
+    view.fillRect(x, ph, 1, 4);
+    view.fillText(`-${s}s`, x - 10, h - 6);
+  }
+}
+
+for (const id of ['span', 'ch']) remember(id);
+for (const id of ['bright', 'contrast']) {
+  remember(id, 'input');
+  $(id).addEventListener('input', () => { store.width = 0; });
+}
+$('span').addEventListener('change', () => { wf.lo = null; });
+$('ch').addEventListener('change', () => Object.assign(wf, { next: 0, shown: [], queue: [], lo: null }));
+
+function showPeak(db) {
+  $('peak').className = 'mono' + (db > -1 ? ' clip' : db > -6 ? ' hot' : '');
+  $('peak').textContent = db <= -90 ? 'silence' : `${db.toFixed(0)} dBFS${db > -1 ? ' clipping' : ''}`;
+}
+
+/* ---------- recordings and player ---------- */
+
+const ICON = {
+  play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>',
+};
+const NAMES = { HOTKEY: 'Manual', CONTINUOUS: 'Continuous' };
+const audio = $('audio');
+let clips = [], current = null, boot = null, lastEvent = 0; // clips: newest first
+
+const clock = s => Number.isFinite(s) ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}` : '0:00';
+const callOf = c => NAMES[c.call] ?? c.call;
+
+function addClip(e) {
+  const c = e.clip, manual = c.call in NAMES;
+  const badges = el('span', { className: 'badges grow' });
+  if (c.peak_db !== null && c.peak_db < -60) badges.append(el('span', { className: 'badge warn', title: 'Check the input device' }, 'silent?'));
+  if (!manual) badges.append(...[`${c.band} MHz`, c.mode, c.contest].map(t => el('span', { className: 'badge' }, t)));
+  const disc = el('span', { className: 'disc' });
+  const card = el('button', { className: 'card', type: 'button' }, disc, el('b', {}, callOf(c)), badges,
+    el('span', { className: 'len mono' }, c.secs === null ? 'hourly file' : `${Math.round(c.secs)} s`),
+    el('time', { className: 'mono' }, e.time.slice(6) + 'Z'));
+  const clip = { ...c, id: e.id, card, disc };
+  card.onclick = () => current === clip ? toggle() : play(clip);
+  clips.unshift(clip);
+  $('clips').prepend(el('li', {}, card));
+  if (clips.length > 500) { clips.pop(); $('clips').lastChild.remove(); }
+}
+
+function play(clip) {
+  current = clip;
+  audio.src = `/clip/${clip.id}?b=${boot}`;
+  $('player').hidden = false;
+  $('now').replaceChildren(el('b', {}, callOf(clip)), [clip.band !== '0' && clip.band && `${clip.band} MHz`, clip.mode !== 'RF' && clip.mode].filter(Boolean).map(t => ` · ${t}`).join(''));
+  $('seek').value = 0;
+  audio.play().catch(() => {});
+  showPlayer();
+}
+function toggle() {
+  audio.paused ? audio.play().catch(() => {}) : audio.pause();
+}
+const step = by => { const c = clips[clips.indexOf(current) + by]; if (c) play(c); };
+
+function showPlayer() {
+  for (const c of clips) {
+    const on = c === current && !audio.paused;
+    c.card.classList.toggle('current', c === current);
+    c.card.ariaLabel = `${on ? 'Pause' : 'Play'} ${callOf(c)}`;
+    if (c.on !== on) c.disc.innerHTML = ICON[on ? 'pause' : 'play'];
+    c.on = on;
+  }
+  if (!current) return;
+  $('pp').innerHTML = ICON[audio.paused ? 'play' : 'pause'];
+  $('pp').ariaLabel = audio.paused ? 'Play' : 'Pause';
+  const i = clips.indexOf(current);
+  $('prev').disabled = i <= 0;
+  $('next').disabled = i < 0 || i >= clips.length - 1;
+}
+$('pp').onclick = toggle;
+$('prev').onclick = () => step(-1);
+$('next').onclick = () => step(1);
+audio.onplay = () => { stopLive(); showPlayer(); };
+audio.onpause = showPlayer;
+audio.onended = () => step(1);
+audio.onerror = () => { if (current) $('now').replaceChildren(el('span', { className: 'error' }, `Can't play ${callOf(current)}: the file is missing or not readable.`)); };
+audio.ondurationchange = () => {
+  if (Number.isFinite(audio.duration)) $('seek').max = audio.duration;
+  $('len').textContent = clock(audio.duration);
+};
+audio.ontimeupdate = () => { $('seek').value = audio.currentTime; $('at').textContent = clock(audio.currentTime); };
+$('seek').oninput = () => { audio.currentTime = $('seek').value; };
+
+/* ---------- status ---------- */
+
+function reset() {
+  audio.pause();
+  audio.removeAttribute('src');
+  Object.assign(wf, { next: 0, shown: [], queue: [], lo: null });
+  clips = []; current = null; lastEvent = 0;
+  $('player').hidden = true;
+  $('clips').replaceChildren();
+  $('log').replaceChildren();
+}
+
+async function pollStatus() {
+  for (;;) {
+    try {
+      const s = await (await fetch(`/api/status?since=${lastEvent}`)).json();
+      if (s.boot !== boot) { // first contact, or the app was restarted
+        reset();
+        boot = s.boot;
+        document.body.classList.toggle('remote', s.remote); // other computers can only look and listen
+        const host = s.host ?? 'the recording computer';
+        $('remote').hidden = !s.remote;
+        $('remote').textContent = `REMOTE VIEW of ${host} · listen only`;
+        $('remote').title = 'Watching and listening from another computer. Recording, settings and exit work only on the recording computer.';
+        document.title = s.remote ? `Qsorder · remote: ${host}` : 'Qsorder';
+        if (!s.remote) await loadInputs();
+        await loadConfig();
+        continue;
+      }
+      showPeak(s.level_db);
+      $('device').textContent = s.device.startsWith('error') ? s.device : `Recording from ${s.device}`;
+      $('device').className = s.device.startsWith('error') ? 'error' : 'dim';
+      $('pending').textContent = s.pending ? `${s.pending} clip${s.pending > 1 ? 's' : ''} waiting to be saved` : '';
+      const log = $('log'), atEnd = log.scrollTop + log.clientHeight > log.scrollHeight - 8;
+      for (const e of s.events) {
+        lastEvent = e.id;
+        log.append(el('li', { className: e.level }, `${e.time} ${e.text}`));
+        if (log.childElementCount > 300) log.firstChild.remove();
+        if (e.clip) addClip(e);
+      }
+      if (s.events.length) { if (atEnd) log.scrollTop = log.scrollHeight; showPlayer(); }
+      $('conn').className = 'dim';
+      $('lan').hidden = !s.lan || s.remote; // remote visitors are already on that address
+      if (s.lan_url && secretLink !== s.lan_url) {
+        secretLink = s.lan_url;
+        $('url').href = s.lan_url;
+        $('url').textContent = s.lan_url.split('?')[0];
+      }
+      if (s.lan && !s.lan_url) {
+        $('url').removeAttribute('href');
+        $('url').textContent = "on (this computer's address is unknown)";
+      }
+      localUrl = s.local_url;
+      $('conn').textContent = s.exiting ? 'Quitting as soon as waiting clips are saved…'
+        : s.restarting ? 'Restarting as soon as waiting clips are saved…'
+        : `v${s.version} · UDP port ${config.port}`;
+    } catch {
+      $('conn').className = 'bad';
+      $('lan').hidden = true;
+      $('conn').textContent = 'Not connected: qsorder is not running';
+    }
+    await sleep(250);
+  }
+}
+$('record').onclick = async () => {
+  $('record').disabled = true;
+  try { await post('/api/record'); } catch { /* the status line shows it */ } finally { setTimeout(() => $('record').disabled = false, 1000); }
+};
+
+/* ---------- config ---------- */
+
+const num = (name, label, unit, hint, max) => ({ name, label, unit, hint, max, type: 'number' });
+const GROUPS = {
+  'Recording': [
+    num('pre', 'Before the QSO', 'seconds', '', 600),
+    num('post', 'After the QSO', 'seconds', 'Clips are saved after this delay.', 600),
+    { name: 'continuous', label: 'Continuous', type: 'checkbox', hint: 'Also record hourly files.' },
+  ],
+  'Audio': [
+    { name: 'device', label: 'Input', type: 'select' },
+    { name: 'so2r', label: 'SO2R', type: 'checkbox', hint: 'Radio 1 left, radio 2 right.' },
+    { name: 'rate', label: 'MP3 sample rate', type: 'select', hint: '' },
+  ],
+  'Logger': [
+    num('port', 'UDP port', '', 'Where N1MM broadcasts contacts.', 65535),
+    { ...num('station', 'Only station', '', 'Station number; empty for all.'), optional: true },
+    { ...num('radio', 'Only radio', '', 'Radio number; empty for all.'), optional: true },
+  ],
+  'Files': [{ name: 'dir', label: 'Output folder', type: 'text', browse: true }],
+  'Application': [
+    { name: 'hot_key', label: 'Hotkey', type: 'text', prefix: 'Ctrl+Alt+', maxLength: 1, restart: true },
+    { ...num('gui_port', 'GUI port', '', '', 65535), restart: true },
+    { name: 'gui_lan', label: 'Remote access', type: 'checkbox', hint: '', restart: true },
+    { name: 'remote_new_key', label: 'New link', type: 'checkbox', hint: '', restart: true, beside: true,
+      title: 'Make a new secret link at the restart; the current one then stops working' },
+    { name: 'debug', label: 'Debug log', type: 'checkbox', hint: 'Writes qsorder-debug-log.txt next to the settings file.', restart: true },
+  ],
+};
+const FIELDS = Object.values(GROUPS).flat();
+const RATES = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
+let config = {}, info = {}, inputs = [];
+
+for (const [title, fields] of Object.entries(GROUPS)) {
+  const set = el('fieldset', {}, el('legend', {}, title));
+  for (const f of fields) {
+    const id = f.input = el(f.type === 'select' ? 'select' : 'input', { id: `f-${f.name}` });
+    if (f.type !== 'select') id.type = f.type;
+    if (f.type !== 'checkbox') id.className = 'input';
+    if (f.type === 'number') Object.assign(id, { min: 0, max: f.max ?? 99999, step: 1 });
+    if (f.maxLength) id.maxLength = f.maxLength;
+    f.note = el('span', { className: 'hint' });
+    if (f.beside) { // a second checkbox beside the one above; that one's note moves under both
+      const row = set.lastChild, both = row.querySelector('.unit'), note = both.querySelector('.hint');
+      both.append(el('label', { className: 'unit', title: f.title, style: 'margin-left:14px' }, id, f.label));
+      row.append(note);
+      continue;
+    }
+    let control;
+    if (f.type === 'checkbox') control = el('span', { className: 'unit' }, id, f.note);
+    else if (f.browse) {
+      const pick = el('button', { type: 'button', className: 'btn', title: 'Browse for a folder', ariaLabel: 'Browse for a folder' });
+      pick.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+      pick.onclick = () => browse(f, pick);
+      f.pick = pick;
+      control = el('span', { className: 'browse' }, id, pick);
+    } else if (f.unit || f.prefix) control = el('span', { className: 'unit' }, f.prefix ?? '', id, f.unit ?? '');
+    else control = el('span', {}, id);
+    set.append(el('div', { className: 'field' }, el('label', { htmlFor: id.id }, f.label), control, ...(f.type === 'checkbox' ? [] : [f.note])));
+  }
+  $('groups').append(set);
+}
+
+const group = (label, rates) => {
+  const g = el('optgroup', { label });
+  g.append(...rates.map(r => new Option(`${r} Hz${r === 11025 ? ' (default)' : ''}`, r)));
+  return g;
+};
+FIELDS.find(f => f.name === 'rate').input.append(
+  group('Recommended', RATES.filter(r => r <= 11025)), group('Not recommended', RATES.filter(r => r > 11025)));
+
+function read(f) {
+  const v = f.input.value.trim();
+  if (f.type === 'checkbox') return f.input.checked;
+  if (f.name === 'device') return f.input.value || null;
+  if (f.name === 'rate') return Number(v);
+  if (f.type === 'number') return v === '' ? (f.optional ? null : NaN) : Number(v);
+  return f.name === 'hot_key' ? v.toUpperCase() : v;
+}
+function fill(f, v) {
+  if (f.type === 'checkbox') f.input.checked = v;
+  else if (f.name === 'device') setDevice(f.input, v);
+  else f.input.value = v ?? '';
+}
+const changes = () => Object.fromEntries(FIELDS.map(f => [f.name, read(f)]).filter(([k, v]) => !Object.is(v, config[k])));
+function message(text, level = '') {
+  $('msg').hidden = !text;
+  $('msg').className = `notice ${level}`;
+  $('msg').textContent = text ?? '';
+}
+let flashTimer;
+/** Briefly shows a confirmation, then clears it. */
+function flash(text) {
+  message(text);
+  clearTimeout(flashTimer);
+  flashTimer = setTimeout(() => { if ($('msg').textContent === text) message(); }, 2000);
+}
+
+/** Lists the devices, keeping a selected one that is missing (unplugged, or given as part of its name). */
+function setDevice(select, value) {
+  const options = [new Option('System default', ''), ...inputs.map((n, i) => new Option(n, inputs.indexOf(n) === inputs.lastIndexOf(n) ? n : i))];
+  if (value && !options.some(o => o.value === value)) {
+    const found = /^\d+$/.test(value) ? inputs[value] : inputs.find(n => n.toLowerCase().includes(value.toLowerCase()));
+    options.push(new Option(found ? `${found} ("${value}")` : `${value} (not found)`, value));
+  }
+  select.replaceChildren(...options);
+  select.value = value ?? '';
+}
+
+function showConfig(next, keepEdits = false) {
+  const edits = keepEdits ? changes() : {};
+  info = next;
+  config = next.config;
+  for (const f of FIELDS) {
+    const locked = info.locked.includes(f.name);
+    f.input.disabled = locked;
+    if (f.pick) f.pick.disabled = locked;
+    f.note.textContent = [locked ? 'Set on the command line for this run.' : f.hint, f.restart && !locked && 'Needs a restart.'].filter(Boolean).join(' ');
+    fill(f, f.name in edits ? edits[f.name] : config[f.name]);
+  }
+  const dir = FIELDS.find(f => f.name === 'dir');
+  if (info.dir !== config.dir) dir.note.textContent = `${info.dir} ${dir.note.textContent}`;
+  const rate = FIELDS.find(f => f.name === 'rate'), high = config.rate > info.defaults.rate;
+  rate.note.classList.toggle('warn', high);
+  if (high) rate.note.textContent = `Higher than needed: radio filters pass 3 kHz or less, and ${info.defaults.rate} Hz already records up to 5.5 kHz. The MP3 bitrate is fixed, so a higher rate can make clips sound worse. ${info.locked.includes('rate') ? rate.note.textContent : ''}`;
+  setDevice($('input'), config.device);
+  $('input').disabled = info.locked.includes('device');
+  $('file').textContent = info.file;
+  $('restart').hidden = !info.restart;
+}
+const loadConfig = async () => showConfig(await (await fetch('/api/config')).json());
+const loadInputs = async () => { inputs = await (await fetch('/api/inputs')).json(); };
+
+async function save(patch, keepEdits) {
+  try {
+    const r = await post('/api/config', JSON.stringify(patch));
+    if (!r.ok) throw new Error(await r.text());
+    showConfig(await r.json(), keepEdits);
+    return true;
+  } catch (e) {
+    message(`Not saved: ${e.message}`, 'error');
+    return false;
+  }
+}
+// Auto-save: every change is saved as it is made (field blur, Enter, or toggle); no Save button.
+async function autosave() {
+  const patch = changes();
+  if (!Object.keys(patch).length) return;
+  const bad = FIELDS.find(f => f.name in patch && (Number.isNaN(patch[f.name]) || !f.input.checkValidity()));
+  if (bad) return message(`${bad.label}: ${bad.input.validationMessage || 'enter a number'}`, 'error');
+  if (await save(patch)) flash('Saved.');
+}
+// Opens the native folder picker (served by this local app) and saves the chosen folder.
+async function browse(f, pick) {
+  pick.disabled = true;
+  try {
+    const r = await post('/api/browse');
+    if (r.status === 204) return; // cancelled, or no picker on this machine
+    if (!r.ok) throw new Error(await r.text());
+    const { dir } = await r.json();
+    f.input.value = dir;
+    await autosave();
+  } catch (e) {
+    message(`Could not open the folder picker — type the path instead. (${e.message})`, 'error');
+  } finally {
+    pick.disabled = f.input.disabled;
+  }
+}
+$('form').addEventListener('change', autosave);
+$('form').onsubmit = e => { e.preventDefault(); autosave(); }; // Enter inside a field
+$('defaults').onclick = async () => {
+  if (!confirm('Restore every setting to its default value?')) return;
+  const patch = Object.fromEntries(FIELDS.filter(f => !f.input.disabled).map(f => [f.name, info.defaults[f.name]]));
+  if (await save(patch)) flash('Settings restored to defaults.');
+};
+$('input').onchange = async () => {
+  if (!await save({ device: $('input').value || null }, true)) setDevice($('input'), config.device);
+};
+$('rescan').onclick = async () => {
+  $('rescan').disabled = true;
+  try { await loadInputs(); showConfig(info, true); } catch { /* the status line shows it */ } finally { $('rescan').disabled = false; }
+};
+$('restart').querySelector('button').onclick = async e => {
+  e.target.disabled = true;
+  try {
+    const port = config.gui_port, moved = info.gui_moved;
+    await post('/api/restart');
+    // On the same port the status polling notices the new process by itself.
+    while (moved) {
+      await sleep(500);
+      try {
+        await fetch(`http://127.0.0.1:${port}/`, { mode: 'no-cors' });
+        location.href = `http://127.0.0.1:${port}/`;
+        return;
+      } catch { /* not up yet */ }
+    }
+  } finally { e.target.disabled = false; }
+};
+
+pollStatus();
+pollWaterfall();
+requestAnimationFrame(drawWaterfall);
+</script>
+</body>
+</html>

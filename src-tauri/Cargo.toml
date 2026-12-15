@@ -1,0 +1,28 @@
+# The qsorder desktop app: the recorder and its web GUI in a window of their own, with a tray
+# icon and installers (Tauri 2). The console program is the root crate.
+[package]
+name = "qsorder-app"
+version = "4.0.2"
+edition = "2024"
+description = "Contest QSO audio recorder for N1MM Logger+ (desktop app)"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/k3it/qsorder"
+
+# Its own workspace, so the console program's build and Cargo.lock stay as they are.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+qsorder = { path = ".." }
+tauri = { version = "2", features = ["tray-icon"] }
+anyhow = "1"
+serde_json = "1"
+rfd = { version = "0.18.0", default-features = false, features = ["gtk3", "common-controls-v6"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

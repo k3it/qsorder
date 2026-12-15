@@ -1,36 +1,155 @@
-[![Maintainability Rating](https://sonarcloud.io/api/project_badges/measure?project=k3it_qsorder&metric=sqale_rating)](https://sonarcloud.io/summary/new_code?id=k3it_qsorder)
-[![Reliability Rating](https://sonarcloud.io/api/project_badges/measure?project=k3it_qsorder&metric=reliability_rating)](https://sonarcloud.io/summary/new_code?id=k3it_qsorder)
-[![Security Rating](https://sonarcloud.io/api/project_badges/measure?project=k3it_qsorder&metric=security_rating)](https://sonarcloud.io/summary/new_code?id=k3it_qsorder)
-[![Vulnerabilities](https://sonarcloud.io/api/project_badges/measure?project=k3it_qsorder&metric=vulnerabilities)](https://sonarcloud.io/summary/new_code?id=k3it_qsorder)
+<p align="center">
+  <img src="qsorder-mark.png" alt="qsorder — QSO Recorder (K3IT)" width="150">
+</p>
 
-[![Bugs](https://sonarcloud.io/api/project_badges/measure?project=k3it_qsorder&metric=bugs)](https://sonarcloud.io/summary/new_code?id=k3it_qsorder)
-[![Code Smells](https://sonarcloud.io/api/project_badges/measure?project=k3it_qsorder&metric=code_smells)](https://sonarcloud.io/summary/new_code?id=k3it_qsorder)
-                
+# qsorder 4
 
-qsorder - audio recordig app for N1MM and TR4W contest QSOs.
-================================================================
-Download stable windows executable under [Releases](https://github.com/k3it/qsorder/releases)
+[![CI](https://github.com/k3it/qsorder/actions/workflows/ci.yml/badge.svg)](https://github.com/k3it/qsorder/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/k3it/qsorder/branch/master/graph/badge.svg)](https://codecov.io/gh/k3it/qsorder)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 
+Contest QSO audio recorder for **N1MM Logger+** (and TR4W). A single small executable for
+Windows, Linux and macOS — no `lame.exe` and no Python — with a built-in local web GUI.
 
-![screenshot](https://raw.githubusercontent.com/k3it/qsorder/master/qsorder.png)
+qsorder keeps a rolling buffer of your receiver audio and listens for the "Contact" UDP
+broadcasts N1MM sends when you log a QSO. Each broadcast triggers an MP3 clip cut around
+**N1MM's own QSO timestamp**, so the audio lines up with the log entry. File and folder names
+match the 2.x version, so playback from the N1MM+ log window keeps working.
 
-qsorder.exe - a console app for audio recordimg of N1MM contest QSOs.
+## Install
 
-v2.13
+Download the executable for your platform from [Releases](https://github.com/k3it/qsorder/releases),
+or [build from source](#building-from-source). Release archives ship with a `SHA256SUMS.txt` so
+you can verify the download. The Windows build needs no Visual C++ runtime, and the macOS build
+runs on both Apple Silicon and Intel Macs.
 
-this is an external "plug-in" for N1MM which adds a QSO audio recording function. qsorder maintains a buffer in memory and listens for "Contact" UDP broadcasts sent by the logging program. The broadcasts trigger a dump of the audio buffer to a file after a specified delay time (default is 20 secs). The delay helps with capturing a tail-end after a QSO was entered into the log.
+## Usage
 
-# Basic usage
+```
+qsorder                 # console + web GUI; system default input, N1MM on UDP 12060
+qsorder -q              # list input devices
+qsorder -i 2            # record from input #2
+qsorder -i "USB Audio" -S -C   # input by name, SO2R, plus continuous hourly files
+qsorder --help
+```
 
-Download and unpack both the qsorder executable and lame.exe to the directory which will contain the contest audio (e.g. c:\contest-qsos\). If prefer to save uncompressed WAV files instead of mp3's then simply delete lame.exe. ('Lame' is a very fast, free MP3 encoder)
+Settings changed in the GUI are saved and used from then on. Options given on the command line
+override them for that run.
 
-Find the [ExternalBroadcast] section in your N1MM Logger.ini and include the lines below. This enables local QSO info UDP broadcast. For more info see N1MM UDP documentation. Restart N1MM after making changes.
+| option | default | |
+|---|---|---|
+| `-b, --pre` | 25 | seconds before the QSO (replaces 2.x `-l`, which still works) |
+| `-d, --delay` | 20 | seconds after the QSO |
+| `-i, --device` | system default | input index or part of its name |
+| `-q, --query-inputs` | — | list input devices and exit |
+| `-R, --sample-rate` | 11025 | MP3 sample rate (32 kbps CBR); [higher is not better](#sample-rate) |
+| `-S, --so2r` | off | radio 1 = left channel, radio 2 = right channel |
+| `-s / -r` | all | only this network station / radio number |
+| `-C, --continuous` | off | also record hourly files in `AUDIO_<year>/` |
+| `-k, --hot-key` | O | Ctrl+Alt+key saves the buffer now (Windows, Linux/X11) |
+| `-P, --port` | 12060 | UDP port the logger broadcasts to |
+| `-p, --path` | see below | output directory: on first run, N1MM's `Contest Recordings` folder (in `Documents\N1MM Logger+`) if N1MM+ is installed, otherwise `Documents\qsorder`; saved, change it in Config |
+| `--gui-port` | 8873 | web GUI at http://127.0.0.1:8873 (next free port if taken; `0` disables it) |
+| `--gui-lan` | off | let other computers open the GUI with the secret link, to watch and listen (see [Remote listening](#remote-listening)) |
+| `--config` | per user | settings file; use separate files to run several copies |
+| `-D, --debug` | off | write a debug log to `qsorder-debug-log.txt`, next to the settings file |
 
-(alternative instructions here: https://n1mmwp.hamdocs.com/appendices/third-party-software/#qsorder-by-vasily-k3it )
+How it works: audio goes into a rolling buffer. For each `<contactinfo>` packet the clip
+`[timestamp - pre, timestamp + delay]` is cut and written as MP3 once the delay has passed. The
+delay captures the tail end of a contact after it was entered into the log. Edits, deletions,
+call lookups, score reports and spots never trigger a recording. Pressing the hotkey
+(default Ctrl+Alt+O) saves the current buffer immediately into `AUDIO_<year>/` — use it whenever
+you hear something interesting, even when N1MM is not running.
 
+### Sample rate
 
-_N1MM+: files should be extracted to ..Documents\N1MM Logger+\QsoRecording in order to play correctly from the N1MM+ log window._
+Keep the default 11025 Hz. It records audio up to 5.5 kHz, while radio filters usually pass 3 kHz or
+less, and 500 Hz or less on CW. The extra room is for the local operator's voice, which can be a
+little wider than the DX station's. A higher rate adds nothing from the radio, and because the MP3
+bitrate is fixed at 32 kbps, it spreads the same bits thinner and can make clips sound worse.
 
+## Web GUI
+
+qsorder always runs a console and serves a local web GUI at `http://127.0.0.1:8873`, printing the
+clickable link at startup and opening it as a tab in your default browser. Closing the tab does not
+stop the recorder; closing the console window or pressing Ctrl+C does. Clips still waiting for
+their post-roll are then saved with the audio captured so far, and the hourly file is closed
+properly. Set `--gui-port 0` to turn the GUI off.
+
+- The main view: a live waterfall of the input (time runs left to right, pitch bottom to top,
+  up to half the MP3 sample rate) on which CW can be read by eye, the input device, **Snap buffer**,
+  a player for this session's recordings, and the log. Clips that look silent are flagged.
+- **Config** (the gear in the top bar): every setting. Most apply as soon as they are saved; the
+  hotkey, GUI port, remote access and debug log need a restart, which the GUI offers. It waits for
+  unfinished clips first.
+
+Settings are saved in `%APPDATA%\qsorder\config.json` on Windows, `~/.config/qsorder/config.json` on
+Linux and `~/Library/Application Support/qsorder/config.json` on macOS.
+
+### Remote listening
+
+Start with `--gui-lan`, or tick **Remote access** in Config and restart, to open the GUI
+from another computer, for example so the team lead can replay a recent QSO or listen in. Other
+computers need the **secret link**: the address with a key at the end, such as
+`http://192.168.1.5:8873/?key=k7f3q9…`. qsorder prints it at startup, and **Copy link** in the top
+bar copies it. The key is made once and kept in the settings; tick **New link** beside Remote access
+in Config and restart to replace it, and the old link stops working. A visitor's browser keeps the key
+in a cookie, so it can drop it from the address afterwards. Allow qsorder through the Windows
+Firewall if asked.
+
+Remote visitors see a **REMOTE VIEW** label, the waterfall and the log, can play this session's
+recordings, and can **Listen live**. Live listening is Opus at about 24 kbps (32 kbps with SO2R)
+and runs about a third of a second behind the radio, so it keeps up with the waterfall. Up to 10
+people can listen at once. Recording, settings, restart and exit work only on the recording
+computer itself.
+
+To listen from outside your network, forward the GUI port (TCP 8873) on your router and pass on
+the secret link with your public address or DDNS name. Know what that means:
+
+- There is no encryption (plain HTTP). Someone watching the network between you and a listener,
+  such as on public Wi-Fi, can see the key and hear the audio.
+- Anyone who has the link can listen, see the log and download this session's recordings. If the
+  link leaks, make a new one (**New link** in Config).
+- Without the key, visitors get a "secret link needed" page and nothing else. Even so, the built-in
+  web server is small, and a determined attacker can tie it up with a flood of connections. That
+  could disturb recording on that computer. Turn remote access off when nobody needs it.
+
+To work on the GUI without a radio: `cargo run --example gui_demo`.
+
+If the UDP port is already taken at startup (usually by another qsorder), qsorder asks whether to
+run on the next free port for this run, or to exit. N1MM must then also send contacts to that port.
+
+## Desktop app (experimental)
+
+`src-tauri/` builds the same recorder as a desktop app (Tauri 2). It uses the same web GUI, shown
+in a window of its own, with a tray icon: Show, Snap buffer, Open recordings folder, Exit.
+Closing the window keeps recording. On first start it asks where to save recordings, and the same
+port check is a dialog. The installers are NSIS/MSI on Windows, .dmg on macOS, and .deb/AppImage
+on Linux. CI builds them on the `tauri` branch
+(`.github/workflows/tauri.yml`).
+
+```
+cargo install tauri-cli --version "^2" --locked
+cd src-tauri
+cargo tauri dev      # run it
+cargo tauri build    # installers in src-tauri/target/release/bundle/
+```
+
+On Linux it needs `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev`.
+
+<!-- TODO: add web GUI screenshot once the new interface is finalized -->
+
+## Set up N1MM+ to broadcast contacts
+
+qsorder listens for N1MM's local "Contact" UDP broadcast on port 12060. Configure it in the N1MM+
+GUI:
+
+1. Launch N1MM+.
+2. On the entry window choose **Config → Configure Ports, Mode Control, Audio, Other…**
+3. Open the **Broadcast Data** tab.
+4. Tick the **Contact** box.
+
+Equivalent `[ExternalBroadcast]` section in `N1MM Logger.ini`:
 
 ```
 [ExternalBroadcast]
@@ -38,186 +157,49 @@ DestinationIPs=127.0.0.1
 DestinationPort=12060
 IsBroadcastContact=True
 ```
-Alternate broadcast configuration example (N1MM v13 and up):
-```
-[ExternalBroadcast]
-BroadcastContactAddr=127.0.0.1:12060
-IsBroadcastContact=True
-```
 
-In recent versions of N1MM+ it is no longer necessary to edit the .ini file directly. All configuration can be done throught the GUI:
+If prompted by the Windows Firewall, allow local network communication. For playback from the N1MM+
+log window, point `--path` at `…\Documents\N1MM Logger+\QsoRecording`. See also the
+[N1MM third-party software notes](https://n1mmwp.hamdocs.com/appendices/third-party-software/#qsorder-by-vasily-k3it).
 
-1) launch N1MM+
-2) on the entry window, select Config, then Configure Ports, Mode Control, Audio, Other..
-3) Click on the Broadcast Data tab.
-4) Tic the box labeled Contact.  
+### Multi-station setups
 
-_Addtl note from Victor WB0TEV_: There is also a box next to it labelled All QSOs, I'm not sure what that one does, but I notice that I checked it on the laptop I used in Belize.  I'm not sure if that was necessary or superfulous.  I don't seem to have that box checked on my desktop computer in my home ham shack.  I guess I need to read the N1MM+ documentation to learn more.  After checking that box QSOrder started working as intended.
+Give each networked station its own UDP port (Station 0 → 12060, Station 1 → 12061, …) and start
+qsorder with the matching `--port`, or run one port and filter with `--station-nr` / `--radio-nr`.
+Contacts that a networked N1MM computer passes on from another station (`IsOriginal` false) are
+skipped, so each qsorder records only QSOs logged on its own computer.
 
-
-Start qsorder.exe. If prompted by the Windows Firewall software make sure you allow local network communication. qsorder should tell you which audio input was selected. If it's not the right one, go to windows audio settings and change the "Default Recording Device" to the one you like. (note: rec input selection flag is not yet implemented)
-Make QSOs in N1MM. 
-
-Pressing a HOTKEY (CTRL+ALT+M or specified with --hot-key option) will save the current audio buffer to a file in AUDIO_YYYY directory.  The hotkey should be recognized even when qsorder window is not in focus. Use this key whenever you hear something interesting, outside of a normal QSO (even when N1MM is not running!)
-
-the audio files are saved to a subdirectory `<contest>-<year>`. Note that only a parital file name is printed to save screen space.
-
-ReplayGain indicates the perceived loudness of the recording as reported by lame. This info is also embedded to mp3 files.
-
-to stop qsorder either close the command window or Ctrl-Break. (the window may not react to a Ctrl-C right away - this is normal;)
-This is it. For any feedback please post a comment at the SF or email k3it
-Advanced usage
-
-qsorder supports optional command line flags:
-
-# Advanced Usage: qsorder.py [options]
+## Building from source
 
 ```
-Options:
-
-  -h, --help            show this help message and exit
-  -D, --debug           Save debug info[default=False]
-  -d DELAY, --delay=DELAY
-                        Capture x seconds after QSO log entry [default=20]
-  -i DEVICE_INDEX, --device-index=DEVICE_INDEX
-                        Index of the recording input (use -q to list)
-                        [default=none]
-  -k HOT_KEY, --hot-key=HOT_KEY
-                        Hotkey for manual recording Ctrl-Alt-<hot_key>
-                        [default=O]
-  -l BUFFER_LENGTH, --buffer-length=BUFFER_LENGTH
-                        Audio buffer length in secs [default=45]
-  -C, --continuous      Record continuous audio stream in addition to
-                        individual QSOs[default=False]
-  -P PORT, --port=PORT  UDP Port [default=12060]
-  -p PATH, --path=PATH  Base directory for audio files [default=none]
-  -q, --query-inputs    Query and print input devices [default=False]
-  -S, --so2r            SO2R mode, downmix to mono: Left Ch - Radio1 QSOs,
-                        Right Ch - Radio2 QSOs [default=False]
-  -s STATION_NR, --station-nr=STATION_NR
-                        Network Station Number [default=none]
-  -R SAMPLE_RATE, --sample-rate SAMPLE_RATE
-                        Audio sampling rate [default=11025]
+cargo build --release      # Linux also needs libasound2-dev
+cargo test                 # tests need no sound card
 ```
 
-Multi Multi Configuration Example N1MM Logger.ini file   
-```
-  Station 0 should be  DestinationPort=12060
- 	Station 1 should be  DestinationPort=12061
- 	Station 2 should be  DestinationPort=12062
- 	And use --port option 
+Pushing a `v*` tag builds release binaries for all three platforms in GitHub Actions and publishes
+them (with checksums) to a GitHub Release.
 
-	Alternatively set staion NR  using --station-nr option
-  	(tnx ve2ebk)
-```   
+## Hardware notes
 
+When possible use an isolation transformer (one salvaged from an old modem works) on the audio
+input; for a mic-in recording use an attenuator to prevent hiss and clipping.
 
-# Additional info
+> _WB0TEV:_ With a TS-590SG passing audio over its USB CODEC I initially got only RX audio, not my
+> own mic. The fix is Menu 75 (*Mixing Beep Tones for ACC2/USB Audio Output*) set to ON — on
+> non-SG TS-590 models it's a different menu number. With an IC-7300 + microHam interface, the
+> USB CODEC audio feed found via `qsorder -q` carried both RX and TX audio.
 
-written in python 2.7, using threading and pyaudio libraries:
+## Acknowledgments
 
-Main Thread - listens for UDP broadcasts from N1MM on port 12060
+The waterfall display follows the techniques Alex Shovkoplyas **VE3NEA** describes for CW Skimmer
+and SkyRoof — a tracked noise-floor reference, dynamic-range compression that lifts weak signals,
+and a palette that spends its brightest steps just above the noise so faint CW stands out.
 
-Sound card I/O thread - maintains a double ended FIFO audio buffer of the specified length (default: 45 secs)
+## Legacy 2.x (Python)
 
-File I/O thread(s) - dump_audio function saves the buffer to a wav file and (optionally) converts to mp3 using lame encoder. This function uses threading.timer module for scheduling
-
-python script is repackaged into a windows executable with pyinstaller.
-
-Tips for audio input: when possible use an isolation transformer (salvage from an old modem). For Mic In recordings use an attenuator to prevent hiss and clipping.
-
-
-# Hardware notes
-
-WB0TEV:
-> Also in regards to QSOrder, when I first tested it out here at home (just before going to Belize) I found that I was only getting the RX audio, but not the audio of me speaking into the microphone.  At home I'm using a TS-590SG and passing audio to/from my computer using the USB CODEC in the TS-590.  I wanted to know if there was a way to also get the audio from the TS-590SG's front panel microphone into the USB CODEC stream so that QSOrder would pick it up as well.  A post to the TS590 Yahoo group yielded the answer.  Its pretty obscure but the answer is to select Menu 75 (called Mixing Beep Tones for ACC2/USB Audio Output) and set it to ON.  That worked.  On the earlier TS590 models (not SG) its a different Menu # (68? I think).  
-
-> When in Belize, the set up in the rental shack  had an IC-7300 and microHam interface into which I plug the microphone connector from my headset.   One of the audio feeds I found with qsorder -q  had both the RX and TX audio in it and so I used it.  I can't explain how it worked, it just did.  I think it was a USB CODEC stream to/from the microHam interface box.
-
-# Change history
-v2.15
-  - add --sample-rate flag
-  - switch from pyaudio to sounddevice module
-
-v2.14
-  - in SO2R mode use -mr and -ml flags for mp3 encoding (N5HC)
-
-v2.13
-  - include MSVC redistributable
-  - rebuild with cx_freeze and make installable package (MSI)
-  - Add Id tags to the MP3 files
-
-v2.12
-  - hotkey function is back
-  - attempt to guess recording devices charset
-
-v2.11
-  - small fixes related to non-ascii character handling
-  - convert code to python 3 format
-
-v2.10
- - add radio_nr flag. records qso's only from a specified Radio NR
-
-v2.9
- - minor bug fixes
- - restructured code in prep for the qtgui version
- - xml parsing exception handling
-
-v2.8
- - uninterrupted recording mode (with the -C or "--continuous" flag), parrallel to recording of individual QSOs
-   hourly audio files are saved in the AUDIO_YEAR directory, a new mp3 file is created at the top of each hour.
-   Extra Disk space required for this option: ~360 MB per 24 hours
- - increased sampling rate from 8000 to 11025
- - pyaduio library updated to version 0.2.8 https://people.csail.mit.edu/hubert/pyaudio/
- - allow cp1251 character set in the recording device names (tnx ua9lif)
- 
-v2.7
- - pyinstaller updated to 2.1 https://github.com/pyinstaller/pyinstaller/wiki
-
-v2.6b
-input selection options, debug option, skip old qsos
-	- new flags -q, -i, -D to allow sound input selection and the debug log.
-	- skip udp packets for old QSO, for example ignore QSO edits
-
-v2.5b
- - fixes for N1MM integration issues. Play Contact now works for phone contests 
- - SO2R Mode (--so2r flag).  Connect Left Radio to Left audio channel, Right Radio to the Right channel.  
-     In this mode QSORDER will downmix the "active" audio input to MP3 mono, and mute the "inactive" radio input. 
-     In other words - Radio 1 QSOs will be recorded from the Left Ch, Radio 2 QSOs - from the Right Ch.
-     without this flag both Left and Right channels are saved to a stereo file.
-     HOT KEY - always saves in stereo
- - yet another change of the default global hot-key (to CTRL-ALT-O)
- - see BUGS.txt for known issues with qsorder
-
-
-v2.4b
-change to CTRL-ALT-M as the default hot-key. 
-Bug fix in mp3 conversion routine
-
-v2.3b
-added a global hot-key (default CTRL+ALT+R).  
-  pushing the hotkey immediately saves the current audio buffer to a file.  
-  (qsorder window does not need to be in focus).  
-improvement in file/directory naming
-
-
-v2.2b
-added UDP --port and --station-nr options for Multi-Multi setups
-
-v2.1b
-added optional -l (buffer length), -d (delay), -p (path), command line flags
-added conversion to mp3 with (included) lame.exe encoder
-fix handling of / in callsigns
-add ReplayGain indicator to the output
-save audio files into a <contest-year> directory
-v2.1a
-
-initial version (tnx n4zr,dk8nt,n2ic and others)
-
-Future plans:
-Audio input selection - DONE
-Integration with N1MM log GUI (if N1MM team's time permits) - DONE
-Integration with iTunes (just kidding)
-
+The original Python 2.x implementation lives on the [`legacy/python-2.x`](https://github.com/k3it/qsorder/tree/legacy/python-2.x)
+branch, and the last Windows build of it is the [v2.13 release](https://github.com/k3it/qsorder/releases/tag/v2.13).
+It is no longer maintained — qsorder 4 replaces it. (The Python builds went up to 3.2, so the
+Rust version starts at 4.)
 
 73! Vasiliy K3IT
