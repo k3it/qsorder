@@ -73,6 +73,12 @@ struct Args {
     /// Cap the upload speed, in kbit/s (for shared links) [default: no cap].
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     upload_max_kbps: Option<u32>,
+    /// Connect this PC to an account with a registration code (used once, never saved).
+    #[arg(long, value_name = "CODE")]
+    registration_code: Option<String>,
+    /// Upload server, for testing (its key and queue are kept apart from the real ones).
+    #[arg(long, hide = true)]
+    upload_server: Option<String>,
 }
 
 impl Args {
@@ -140,7 +146,8 @@ fn main() -> Result<()> {
 
     let mut warnings: Vec<String> = warning.into_iter().collect();
     warnings.extend(debug_log.as_ref().err().cloned());
-    let started = app::start(store, gui, restarted, warnings)?;
+    let upload = app::UploadArgs { server: a.upload_server.clone(), code: a.registration_code.clone() };
+    let started = app::start(store, gui, restarted, warnings, upload)?;
     let engine = started.engine;
     for line in started.summary.iter().chain(&notes) {
         println!("{line}");

@@ -130,6 +130,6 @@ fn main() -> anyhow::Result<()> {
     if let Some(ip) = lan.then(qsorder::web::lan_ip).flatten() {
         println!("remote: http://{ip}:8099/?key={remote_key}");
     }
-    Gui::new(engine, capture, store).serve(server);
+    Gui::new(engine, capture, store, None).serve(server);
     Ok(())
 }

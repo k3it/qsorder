@@ -8,6 +8,7 @@ use crate::{
     engine::{Engine, lock},
     live,
     ring::Frame,
+    upload::Uploader,
     waterfall,
 };
 use serde::Serialize;
@@ -50,6 +51,7 @@ pub struct Gui {
     pub engine: Arc<Engine>,
     pub capture: Capture,
     pub store: Store,
+    pub uploader: Option<Arc<Uploader>>,
     /// Settings at startup, to tell which changes still need a restart.
     started: Config,
     /// Tells the page that it is talking to a new process.
@@ -65,7 +67,7 @@ pub struct Gui {
 }
 
 impl Gui {
-    pub fn new(engine: Arc<Engine>, capture: Capture, store: Store) -> Arc<Self> {
+    pub fn new(engine: Arc<Engine>, capture: Capture, store: Store, uploader: Option<Arc<Uploader>>) -> Arc<Self> {
         let boot = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let started = engine.cfg();
         let (restarting, exiting, saving) = (AtomicBool::new(false), AtomicBool::new(false), Mutex::new(()));
@@ -73,6 +75,7 @@ impl Gui {
             engine,
             capture,
             store,
+            uploader,
             started,
             boot,
             restarting,
@@ -177,6 +180,7 @@ impl Gui {
                     "restarting": self.restarting.load(Ordering::SeqCst),
                     "exiting": self.exiting.load(Ordering::SeqCst),
                     "events": self.engine.events_since(number("since")),
+                    "upload": self.uploader.as_ref().map(|u| u.status()),
                 })))
             }
             (false, "/api/waterfall") => {
@@ -455,7 +459,7 @@ fn same(guess: &str, key: &str) -> bool {
 }
 
 /// This computer's name (`SHACK-PC`), if it can be found.
-fn computer_name() -> Option<String> {
+pub fn computer_name() -> Option<String> {
     let name = std::env::var("COMPUTERNAME").ok().or_else(|| {
         let out = std::process::Command::new("hostname").output().ok()?;
         Some(String::from_utf8_lossy(&out.stdout).into_owned())

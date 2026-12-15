@@ -44,7 +44,7 @@ fn run() -> Result<()> {
 
     let mut warnings: Vec<String> = warning.into_iter().collect();
     warnings.extend(debug_log.err());
-    let started = app::start(store, true, restarted, warnings)?;
+    let started = app::start(store, true, restarted, warnings, app::UploadArgs::default())?;
     let url = started.gui_url.context("the GUI did not start")?;
     let engine = started.engine;
 
