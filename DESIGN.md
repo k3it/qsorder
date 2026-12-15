@@ -1,4 +1,4 @@
-# qsorder 3 — design notes
+# qsorder 4 — design notes
 
 One small cross-platform binary that does what qsorder 2.13 did, plus a local web GUI. Upload to
 hamradiomap is out of scope for now.

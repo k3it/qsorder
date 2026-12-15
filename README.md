@@ -2,7 +2,7 @@
   <img src="qsorder-mark.png" alt="qsorder — QSO Recorder (K3IT)" width="150">
 </p>
 
-# qsorder 3
+# qsorder 4
 
 [![CI](https://github.com/k3it/qsorder/actions/workflows/ci.yml/badge.svg)](https://github.com/k3it/qsorder/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/k3it/qsorder/branch/master/graph/badge.svg)](https://codecov.io/gh/k3it/qsorder)
@@ -199,6 +199,7 @@ and a palette that spends its brightest steps just above the noise so faint CW s
 
 The original Python 2.x implementation lives on the [`legacy/python-2.x`](https://github.com/k3it/qsorder/tree/legacy/python-2.x)
 branch, and the last Windows build of it is the [v2.13 release](https://github.com/k3it/qsorder/releases/tag/v2.13).
-It is no longer maintained — qsorder 3 replaces it.
+It is no longer maintained — qsorder 4 replaces it. (The Python builds went up to 3.2, so the
+Rust version starts at 4.)
 
 73! Vasiliy K3IT
