@@ -1,15 +1,24 @@
 //! End to end without a sound card: a feeder thread plays the capture callback's role, real UDP
-//! packets go to the engine, and MP3 files must appear with real audio in them.
+//! packets go to the engine, MP3 files must appear with real audio in them, and the QSO clips
+//! (only those) reach a fake upload server.
+
+mod support;
 
 use chrono::{TimeDelta, Utc};
-use qsorder::{config::Config, engine::Engine, ring::Ring};
+use qsorder::{
+    config::Config,
+    engine::Engine,
+    ring::Ring,
+    upload::{Options, Timing, Uploader},
+};
 use std::{
     net::UdpSocket,
     path::PathBuf,
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+use support::fake_server::FakeServer;
 
 const RATE: u32 = 16000;
 const PACKET: &str = include_str!("udp-test-packet.xml");
@@ -42,10 +51,25 @@ fn feeder(ring: Arc<Mutex<Ring>>) {
 #[test]
 fn records_qsos_from_udp() {
     let dir = std::env::temp_dir().join(format!("qsorder-e2e-{}", std::process::id()));
-    let cfg = Config { pre: 1, post: 1, so2r: true, continuous: true, dir: dir.clone(), ..Config::default() };
+    let cfg = Config {
+        pre: 1,
+        post: 1,
+        so2r: true,
+        continuous: true,
+        dir: dir.clone(),
+        upload: true,
+        upload_consent: Some("test".into()),
+        ..Config::default()
+    };
     let ring = Arc::new(Mutex::new(Ring::new(RATE, cfg.buffer_secs())));
     feeder(Arc::clone(&ring));
     let engine = Engine::new(cfg, ring);
+    let server = FakeServer::start();
+    let timing = Timing { idle: Duration::from_millis(20), ..Timing::default() };
+    let opts = Options { server: server.url.clone(), timing };
+    let uploader = Uploader::spawn(Arc::clone(&engine), &dir.join("config.json"), opts).unwrap();
+    let u = Arc::clone(&uploader);
+    engine.set_on_qso_clip(move |p| u.enqueue(p, true));
 
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = sock.local_addr().unwrap();
@@ -103,5 +127,18 @@ fn records_qsos_from_udp() {
     assert!(log.iter().any(|t| t.contains("RELAY") && t.contains("relayed")), "{log:?}");
     assert!(log.iter().any(|t| t == "continuous: stopped"), "{log:?}");
     assert!(!log.iter().any(|t| t.contains("SILENT") || t.contains("FAILED") || t.contains("lost")), "{log:?}");
+
+    // The two QSO clips reach the site once each; the hotkey clips never do.
+    let end = Instant::now() + Duration::from_secs(10);
+    while server.seen("put").len() < 2 && Instant::now() < end {
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(200));
+    let lower = |p: &PathBuf| p.file_name().unwrap().to_string_lossy().to_lowercase();
+    assert_eq!(server.files(), [lower(&expect[1]), lower(&expect[0])], "G4XYZ sorts first");
+    let puts = server.seen("put");
+    assert_eq!(puts.len(), 2, "{:?}", puts.iter().map(|p| &p.path).collect::<Vec<_>>());
+    assert!(puts.iter().all(|p| !p.path.contains("hotkey")));
+    uploader.stop();
     std::fs::remove_dir_all(dir).ok();
 }
