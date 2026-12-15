@@ -183,6 +183,23 @@ legend { padding: 0 5px; font-weight: 700; color: var(--accent); }
 .notice { padding: 7px 10px; background: var(--face-2); border-left: 4px solid var(--ok); overflow-wrap: anywhere; }
 .notice.warn { border-color: #d9a820; color: inherit; }
 .notice.error { border-color: var(--danger); color: inherit; }
+
+/* upload */
+#up { gap: 5px; }
+#up .hint { font-size: 12px; line-height: 1.3; color: var(--dim); overflow-wrap: anywhere; }
+#up .hint.warn { color: var(--warn); font-weight: 600; }
+#up .hint.error { color: var(--danger); }
+#up-on-row { font-weight: 600; }
+#up-detail { font-size: 12px; }
+#up .row .input { min-height: 26px; }
+#upline { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge.up { background: none; border: 1px solid var(--lo); }
+.badge.up.done { border-color: var(--ok); color: var(--ok); }
+.badge.up.failed { border-color: var(--warn); color: var(--warn); }
+#consent { max-width: min(440px, calc(100vw - 20px)); padding: 0; color: var(--text); }
+#consent::backdrop { background: rgba(0,0,0,.35); }
+#consent p { margin: 4px 2px 8px; }
+#consent .row { justify-content: flex-end; }
 </style>
 <script>
 // Before first paint, so the theme never flashes.
@@ -234,7 +251,7 @@ systemDark.onchange = applyTheme;
         <button id="record" class="btn" title="Save the audio in the buffer now"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 11A8.6 8.6 0 005.6 6.2L3 9M3 3.5V9h5.5"/><path d="M3.5 13a8.6 8.6 0 0014.9 4.8L21 15M21 20.5V15h-5.5"/></svg>Snap buffer</button>
       </div>
       <div id="device" class="dim"></div>
-      <div class="row"><h3 class="grow">Recordings</h3><span id="pending" class="dim" role="status"></span></div>
+      <div class="row"><h3>Recordings</h3><span id="upline" class="dim grow" role="status"></span><span id="pending" class="dim" role="status"></span></div>
       <ul id="clips" class="list in"></ul>
       <div id="player" class="row in" hidden>
         <audio id="audio" preload="none"></audio>
@@ -254,6 +271,22 @@ systemDark.onchange = applyTheme;
     <div class="title"><h2 id="settings-title">Config</h2><button id="close" class="out" type="button" aria-label="Close Config" title="Close">×</button></div>
     <form class="body" id="form" novalidate>
       <div id="groups" class="body" style="padding:0"></div>
+      <fieldset id="up">
+        <legend>Upload</legend>
+        <label id="up-on-row" class="row"><input type="checkbox" id="up-on"> Upload QSOs to qsorder.hamradiomap.com</label>
+        <div id="up-limits" hidden><b id="up-main"></b> <span id="up-detail" class="dim"></span></div>
+        <div id="up-state" class="hint" role="status"></div>
+        <div id="up-lock" class="hint" hidden>Set on the command line for this run.</div>
+        <div id="up-more" class="body" style="padding:0;gap:6px">
+          <div class="row"><button type="button" id="up-buy" class="btn">Buy more uploads</button><button type="button" id="up-reconnect" class="btn" hidden title="Make a new key for this PC">Reconnect</button></div>
+          <div id="up-buy-note" class="hint"></div>
+          <div id="up-buy-link" class="hint" hidden></div>
+          <div id="up-connect-row" class="row"><input id="up-code" class="input grow" placeholder="Registration code" autocomplete="off" spellcheck="false" aria-label="Registration code"><button type="button" id="up-connect" class="btn">Connect</button></div>
+          <div id="up-connected" class="hint" hidden>This PC is connected to an account.</div>
+          <div class="row"><button type="button" id="up-disconnect" class="btn" hidden>Disconnect this PC</button></div>
+          <div id="up-msg" class="hint" role="status"></div>
+        </div>
+      </fieldset>
       <div id="msg" class="notice" role="status" hidden></div>
       <div id="restart" class="notice warn row" hidden><span class="grow">Some changes need a restart to take effect.</span><button type="button" class="btn">Restart now</button></div>
       <div class="row actions">
@@ -262,6 +295,16 @@ systemDark.onchange = applyTheme;
       <div class="dim" style="font-size:12px;overflow-wrap:anywhere">Changes save automatically to <span id="file"></span></div>
     </form>
 </section>
+
+<dialog id="consent" class="win out" aria-labelledby="consent-title">
+  <form method="dialog">
+    <div class="title"><h2 id="consent-title">Upload QSOs</h2></div>
+    <div class="body">
+      <p>Each QSO clip will be public: anyone can find it by either callsign on qsorder.hamradiomap.com. Hotkey, Snap buffer and continuous recordings never leave this computer.</p>
+      <div class="row"><button class="btn primary" value="on">Turn on</button><button class="btn" value="cancel">Cancel</button></div>
+    </div>
+  </form>
+</dialog>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -287,7 +330,7 @@ function showSettings(open) {
 }
 $('cfg').onclick = () => showSettings($('settings').hidden);
 $('close').onclick = () => { showSettings(false); $('cfg').focus(); };
-addEventListener('keydown', e => { if (e.key === 'Escape' && !$('settings').hidden) $('close').click(); });
+addEventListener('keydown', e => { if (e.key === 'Escape' && !$('settings').hidden && !$('consent').open) $('close').click(); });
 
 // In the desktop app (which loads the page with ?app): open the full GUI in the default browser.
 // The app sends its window to the tray when it sees this.
@@ -566,7 +609,7 @@ function addClip(e) {
   const card = el('button', { className: 'card', type: 'button' }, disc, el('b', {}, callOf(c)), badges,
     el('span', { className: 'len mono' }, c.secs === null ? 'hourly file' : `${Math.round(c.secs)} s`),
     el('time', { className: 'mono' }, e.time.slice(6) + 'Z'));
-  const clip = { ...c, id: e.id, card, disc };
+  const clip = { ...c, id: e.id, card, disc, badges };
   card.onclick = () => current === clip ? toggle() : play(clip);
   clips.unshift(clip);
   $('clips').prepend(el('li', {}, card));
@@ -657,6 +700,7 @@ async function pollStatus() {
         if (e.clip) addClip(e);
       }
       if (s.events.length) { if (atEnd) log.scrollTop = log.scrollHeight; showPlayer(); }
+      showUpload(s.upload, s.upload_states ?? {});
       $('conn').className = 'dim';
       $('lan').hidden = !s.lan || s.remote; // remote visitors are already on that address
       if (s.lan_url && secretLink !== s.lan_url) {
@@ -814,6 +858,10 @@ function showConfig(next, keepEdits = false) {
   $('input').disabled = info.locked.includes('device');
   $('file').textContent = info.file;
   $('restart').hidden = !info.restart;
+  const upLocked = info.locked.includes('upload');
+  $('up-on').checked = !!config.upload;
+  $('up-on').disabled = upLocked;
+  $('up-lock').hidden = !upLocked;
 }
 const loadConfig = async () => showConfig(await (await fetch('/api/config')).json());
 const loadInputs = async () => { inputs = await (await fetch('/api/inputs')).json(); };
@@ -883,6 +931,126 @@ $('restart').querySelector('button').onclick = async e => {
     }
   } finally { e.target.disabled = false; }
 };
+
+/* ---------- upload ---------- */
+
+const UP_BADGE = { done: ['Uploaded', 'done'], pending: ['Queued', ''], uploading: ['Queued', ''], conflict: ['Failed', 'failed'], rejected: ['Failed', 'failed'] };
+const count = n => Number(n).toLocaleString('en-US');
+
+function upMsg(text, bad) {
+  $('up-msg').textContent = text ?? '';
+  $('up-msg').className = `hint${bad ? ' error' : ''}`;
+}
+
+/** The Upload section, the line above the recordings and the badges on the clips. */
+function showUpload(u, states) {
+  const on = !!u?.enabled;
+  $('upline').textContent = on ? `· Upload: ${u.state}${u.limits ? ` · ${u.limits}` : ''}` : '';
+  $('upline').className = `grow ${u?.blocked ? 'warn' : 'dim'}`;
+  $('up-limits').hidden = !u?.limits;
+  $('up-main').textContent = u?.limits ?? '';
+  $('up-detail').textContent = u?.limits_detail ? `· ${u.limits_detail}` : '';
+  $('up-state').textContent = !u ? 'Uploads are not possible this run; see the log.' : on ? u.state : '';
+  $('up-state').className = `hint${u?.blocked ? ' warn' : ''}`;
+  $('up-more').hidden = !u;
+  if (u) {
+    $('up-reconnect').hidden = u.blocked !== 'reconnect';
+    $('up-connected').hidden = !u.connected;
+    $('up-connect-row').hidden = !!u.connected;
+    $('up-disconnect').hidden = !u.has_key;
+    const free = u.free_per_year ? count(u.free_per_year) : 'Some';
+    $('up-buy-note').textContent = `${free} uploads per callsign per year are free; buy more for heavy contest seasons.`
+      + (u.unlimited_until ? ` Uploads bought now count from ${u.unlimited_until}.` : '');
+  }
+  for (const c of clips) {
+    const [text, kind] = UP_BADGE[states[c.id]] ?? [];
+    if (!text) { c.up?.remove(); c.up = null; continue; }
+    if (!c.up) c.badges.append(c.up = el('span', { className: 'badge up' }));
+    c.up.textContent = text;
+    c.up.className = `badge up ${kind}`;
+    c.up.title = kind === 'failed' ? 'Not uploaded: see the log' : '';
+  }
+}
+
+function askConsent() {
+  return new Promise(done => {
+    const d = $('consent');
+    d.returnValue = '';
+    d.addEventListener('close', () => done(d.returnValue === 'on'), { once: true });
+    d.showModal();
+  });
+}
+
+async function uploadAction(action, body = {}) {
+  const r = await post(`/api/upload/${action}`, JSON.stringify(body));
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
+$('up-on').addEventListener('change', async e => {
+  e.stopPropagation(); // not a setting for the autosave
+  const box = $('up-on'), want = box.checked;
+  upMsg();
+  if (want && !config.upload_consent) {
+    box.checked = false;
+    if (!await askConsent()) return;
+    box.checked = true;
+  }
+  box.disabled = true;
+  try {
+    await uploadAction(want ? 'enable' : 'disable');
+    await loadConfig();
+  } catch (err) {
+    box.checked = !want;
+    upMsg(err.message, true);
+  } finally {
+    box.disabled = info.locked?.includes('upload');
+  }
+});
+
+$('up-buy').onclick = async () => {
+  $('up-buy').disabled = true;
+  upMsg();
+  try {
+    const { url } = await uploadAction('buy');
+    $('up-buy-link').hidden = false;
+    $('up-buy-link').replaceChildren('The buy page opened in your browser (if it did not, ',
+      el('a', { href: url, target: '_blank', rel: 'noopener' }, 'open it here'),
+      '). New uploads show up here a few minutes after buying.');
+  } catch (err) {
+    upMsg(err.message, true);
+  } finally {
+    $('up-buy').disabled = false;
+  }
+};
+
+$('up-connect').onclick = async () => {
+  const code = $('up-code').value.trim();
+  if (!code) return upMsg('Enter the registration code.', true);
+  $('up-connect').disabled = true;
+  try {
+    const { paid } = await uploadAction('connect', { code });
+    $('up-code').value = '';
+    upMsg(`Connected. The account has ${count(paid)} paid uploads.`);
+  } catch (err) {
+    upMsg(err.message, true);
+  } finally {
+    $('up-connect').disabled = false;
+  }
+};
+$('up-code').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('up-connect').click(); } });
+
+async function newKey(question) {
+  if (!confirm(question)) return;
+  try {
+    await uploadAction('disconnect');
+    upMsg('Disconnected. A new key is made at the next upload.');
+  } catch (err) {
+    upMsg(err.message, true);
+  }
+}
+$('up-disconnect').onclick = () => newKey('Disconnect this PC from its account? Clips still upload, as a PC without an account. Connecting again needs a registration code.');
+$('up-reconnect').onclick = () => newKey("This PC's upload key is no longer valid. Make a new one? If this PC was connected to an account, connect it again with a registration code.");
 
 pollStatus();
 pollWaterfall();

@@ -176,6 +176,13 @@ impl Engine {
         lock(&self.events).iter().filter(|e| e.id > id).cloned().collect()
     }
 
+    /// QSO clips still in the event list: event id and file.
+    pub fn qso_clips(&self) -> Vec<(u64, PathBuf)> {
+        let events = lock(&self.events);
+        let qso = |c: &&Clip| c.secs.is_some() && c.call != "HOTKEY";
+        events.iter().filter_map(|e| e.clip.as_ref().filter(qso).map(|c| (e.id, c.path.clone()))).collect()
+    }
+
     /// File of the recording announced by event `id`.
     pub fn clip_file(&self, id: u64) -> Option<PathBuf> {
         lock(&self.events).iter().find(|e| e.id == id)?.clip.as_ref().map(|c| c.path.clone())

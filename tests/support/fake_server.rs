@@ -290,7 +290,11 @@ fn default_answer(
             }
             Answer::new(200, json!({ "present": present, "conflict": conflict, "invalid": [] }))
         }
-        "redeem" => Answer::new(200, json!({ "account": { "paid": 2500 } })),
+        "redeem" => {
+            s.me["account"] = json!({ "paid": 2500, "packs": [] });
+            s.me["install"]["connected"] = json!(true);
+            Answer::new(200, json!({ "account": { "paid": 2500 } }))
+        }
         "buy" => Answer::new(200, json!({ "url": format!("{base}/buy?t=token") })),
         "revoke" => {
             s.keys.remove(key);

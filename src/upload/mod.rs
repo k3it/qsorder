@@ -137,6 +137,8 @@ pub struct Status {
     pub limits_detail: Option<String>,
     /// The metering start date while uploads are unlimited: "1 January 2027".
     pub unlimited_until: Option<String>,
+    /// The free uploads per callsign per year, once the site has shown it.
+    pub free_per_year: Option<u64>,
 }
 
 pub struct Uploader {
@@ -289,8 +291,8 @@ impl Uploader {
         }
     }
 
-    /// Wakes the thread early.
-    fn poke(&self) {
+    /// Wakes the thread early, to look at the settings and the queue now.
+    pub fn poke(&self) {
         lock(&self.st).woken = true;
         self.wake.notify_all();
     }
@@ -663,6 +665,7 @@ impl Uploader {
             limits,
             limits_detail,
             unlimited_until: me.filter(|_| on == Some(false)).map(|m| utc_date(m.metering.starts_at)),
+            free_per_year: st.full_free,
         }
     }
 

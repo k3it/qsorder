@@ -12,7 +12,7 @@ use crate::{
     waterfall,
 };
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use std::{
     fs::File,
     io::{Cursor, Read, Seek, SeekFrom, Write},
@@ -181,6 +181,7 @@ impl Gui {
                     "exiting": self.exiting.load(Ordering::SeqCst),
                     "events": self.engine.events_since(number("since")),
                     "upload": self.uploader.as_ref().map(|u| u.status()),
+                    "upload_states": self.upload_states(),
                 })))
             }
             (false, "/api/waterfall") => {
@@ -209,11 +210,22 @@ impl Gui {
             }
             (false, "/live") => self.live(req),
             (true, "/api/config") => {
-                let mut body = String::new();
-                req.as_reader().take(65536).read_to_string(&mut body)?;
+                let body = read_body(&mut req)?;
                 match self.update(&body) {
                     Ok(()) => req.respond(json_response(&self.config())),
                     Err(e) => req.respond(Response::from_string(format!("{e:#}")).with_status_code(400)),
+                }
+            }
+            (true, p) if p.starts_with("/api/upload/") => {
+                let Some(u) = self.uploader.clone() else {
+                    let text = "uploads are not possible this run, see the log";
+                    return req.respond(Response::from_string(text).with_status_code(503));
+                };
+                let body: Value = serde_json::from_str(&read_body(&mut req)?).unwrap_or_default();
+                let answer = self.upload_action(&u, &p["/api/upload/".len()..], &body);
+                match answer {
+                    Ok(v) => req.respond(json_response(&v)),
+                    Err((status, text)) => req.respond(Response::from_string(text).with_status_code(status)),
                 }
             }
             (true, "/api/record") => {
@@ -290,10 +302,58 @@ impl Gui {
         })
     }
 
+    /// Upload actions from this computer's GUI: the answer, or an HTTP status and message.
+    fn upload_action(&self, u: &Uploader, action: &str, body: &Value) -> Result<Value, (u16, String)> {
+        let bad = |e: anyhow::Error| (400, format!("{e:#}"));
+        match action {
+            "enable" => {
+                let patch = json!({ "upload": true, "upload_consent": chrono::Utc::now().to_rfc3339() });
+                self.apply(patch.as_object().expect("an object")).map_err(bad)?;
+                u.poke();
+                Ok(json!(u.status()))
+            }
+            "disable" => {
+                self.apply(json!({ "upload": false }).as_object().expect("an object")).map_err(bad)?;
+                u.poke();
+                Ok(json!(u.status()))
+            }
+            "connect" => {
+                let code = body["code"].as_str().unwrap_or_default();
+                if code.trim().is_empty() {
+                    return Err((400, "Enter the registration code.".into()));
+                }
+                u.connect(code).map(|paid| json!({ "paid": paid })).map_err(|e| (400, e))
+            }
+            "disconnect" => u.disconnect().map(|()| json!({})).map_err(|e| (500, format!("{e:#}"))),
+            "buy" => {
+                let qsos = body["qsos"].as_u64().map(|n| n as u32);
+                let url = u.buy_link(qsos).map_err(|e| (502, e))?;
+                // In the system browser, never inside the desktop app's window.
+                crate::app::open(&url);
+                Ok(json!({ "url": url }))
+            }
+            _ => Err((404, "no such action".into())),
+        }
+    }
+
+    /// The upload state of each QSO clip in the event list, by event id.
+    fn upload_states(&self) -> Map<String, Value> {
+        let Some(u) = &self.uploader else { return Map::new() };
+        let clips = self.engine.qso_clips();
+        clips.into_iter().filter_map(|(id, path)| Some((id.to_string(), json!(u.state_of(&path)?)))).collect()
+    }
+
     fn update(&self, body: &str) -> anyhow::Result<()> {
+        let patch: Map<String, Value> = serde_json::from_str(body)?;
+        // Uploaded clips are public: uploads are turned on through their own confirmation.
+        anyhow::ensure!(!patch.contains_key("upload_consent"), "uploads are turned on in the Upload section");
+        self.apply(&patch)
+    }
+
+    fn apply(&self, patch: &Map<String, Value>) -> anyhow::Result<()> {
         let _one_at_a_time = lock(&self.saving);
         let old = self.engine.cfg();
-        let new = self.store.update(&serde_json::from_str(body)?)?;
+        let new = self.store.update(patch)?;
         let device = (new.device != old.device).then(|| new.device.clone());
         self.engine.set_cfg(new);
         if let Some(d) = device {
@@ -395,6 +455,13 @@ fn pick_folder(start: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// A request body, up to 64 kB.
+fn read_body(req: &mut Request) -> std::io::Result<String> {
+    let mut body = String::new();
+    req.as_reader().take(65536).read_to_string(&mut body)?;
+    Ok(body)
 }
 
 fn header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
