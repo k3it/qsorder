@@ -1,10 +1,12 @@
-//! Local web GUI: one embedded page polling a small API, served on 127.0.0.1, or
-//! on every interface with `gui_lan`. Other computers can then look and listen but change nothing.
+//! Local web GUI: one embedded page polling a small API, served on 127.0.0.1, or on every
+//! interface with `gui_lan`. Other computers then need the secret link (`?key=`, kept in a
+//! cookie afterwards), and can look and listen but change nothing.
 
 use crate::{
     audio::{self, Capture, Msg},
-    config::{Config, Store},
+    config::{self, Config, Store},
     engine::{Engine, lock},
+    live,
     ring::Frame,
     waterfall,
 };
@@ -12,12 +14,12 @@ use serde::Serialize;
 use serde_json::json;
 use std::{
     fs::File,
-    io::{Cursor, Read, Seek, SeekFrom},
+    io::{Cursor, Read, Seek, SeekFrom, Write},
     net::{IpAddr, UdpSocket},
     path::Path,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{SystemTime, UNIX_EPOCH},
@@ -30,6 +32,19 @@ const MARK: &[u8] = include_bytes!("../qsorder-mark.png");
 
 /// Set in the environment of a process started by the GUI's Restart button.
 pub const RESTARTED: &str = "QSORDER_RESTARTED";
+
+/// Requests handled at once. More are turned away with 503, so a flood of requests cannot
+/// start unlimited threads in the recorder's process.
+const MAX_REQUESTS: usize = 64;
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// What other computers may fetch (with the key). Everything else is for this computer only.
+const REMOTE_PATHS: [&str; 7] =
+    ["/", "/favicon.ico", "/qsorder-mark.png", "/api/status", "/api/waterfall", "/api/config", "/live"];
+
+const NO_KEY: &str = "<!doctype html><meta charset=utf-8><title>Secret link needed</title>\
+    <p style=\"font:16px system-ui;margin:2em\">This page needs its secret link, the address that ends in \
+    <code>?key=…</code>. Ask the station for it.</p>";
 
 pub struct Gui {
     pub engine: Arc<Engine>,
@@ -45,7 +60,7 @@ pub struct Gui {
     saving: Mutex<()>,
     /// This computer's name, shown to remote visitors.
     host: Option<String>,
-    /// With `gui_lan`, the address other computers use (if this computer has one).
+    /// With `gui_lan`, the address other computers use, without the key (if this computer has one).
     lan_url: OnceLock<Option<String>>,
 }
 
@@ -75,30 +90,70 @@ impl Gui {
         let lan = self.started.gui_lan.then(lan_ip).flatten();
         self.lan_url.set(lan.map(|ip| format!("http://{ip}:{port}/"))).ok();
         for req in server.incoming_requests() {
+            if ACTIVE.fetch_add(1, Ordering::SeqCst) >= MAX_REQUESTS {
+                ACTIVE.fetch_sub(1, Ordering::SeqCst);
+                req.respond(Response::empty(503)).ok();
+                continue;
+            }
             let me = Arc::clone(self);
-            thread::spawn(move || me.handle(req, port).unwrap_or_else(|e| log::debug!("web: {e}")));
+            thread::spawn(move || {
+                me.handle(req, port).unwrap_or_else(|e| log::debug!("web: {e}"));
+                ACTIVE.fetch_sub(1, Ordering::SeqCst);
+            });
         }
     }
 
     fn handle(self: &Arc<Self>, mut req: Request, port: u16) -> std::io::Result<()> {
         let post = *req.method() == Method::Post;
-        // DNS rebinding guard, and custom-header CSRF guard (cross-site pages can't set it without a preflight).
-        if !host_ok(header(&req, "Host"), port, self.started.gui_lan)
-            || (post && header(&req, "X-Qsorder") != Some("1"))
-        {
-            return req.respond(Response::empty(403));
-        }
-        // There is no password, so every action (all of them are POSTs) is for this computer only.
-        let remote = !req.remote_addr().is_some_and(|a| a.ip().is_loopback());
-        if remote && post {
-            return req.respond(Response::from_string("only possible on the recording computer").with_status_code(403));
-        }
         let url = req.url().to_owned();
         let (path, query) = url.split_once('?').unwrap_or((&url, ""));
         let param = |name| query.split('&').filter_map(|p| p.split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v);
         let number = |name| param(name).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        // A proxy or tunnel on this computer (forwarding headers) relays other computers.
+        let forwarded = ["X-Forwarded-For", "Forwarded", "X-Real-IP"].iter().any(|h| header(&req, h).is_some());
+        let remote = forwarded || !req.remote_addr().is_some_and(|a| a.ip().is_loopback());
+        if !remote {
+            // DNS rebinding guard, and custom-header CSRF guard (cross-site pages can't set it without a preflight).
+            if !host_ok(header(&req, "Host"), port, self.started.gui_lan)
+                || (post && header(&req, "X-Qsorder") != Some("1"))
+            {
+                return req.respond(Response::empty(403));
+            }
+        } else {
+            // Other computers need the secret link. It works from any host name (DDNS, a public
+            // address), since a rebinding site cannot know the key or read its cookie.
+            let key = self.engine.cfg().remote_key;
+            let cookie = cookie_name(port);
+            let in_url = param("key").is_some_and(|k| same(k, &key));
+            let in_cookie =
+                header(&req, "Cookie").and_then(|c| cookie_value(c, &cookie)).is_some_and(|k| same(k, &key));
+            if key.is_empty() || !(in_url || in_cookie) {
+                let page = typed(Response::from_string(NO_KEY), "text/html; charset=utf-8");
+                return req.respond(page.with_status_code(403));
+            }
+            if post {
+                return req
+                    .respond(Response::from_string("only possible on the recording computer").with_status_code(403));
+            }
+            if !(REMOTE_PATHS.contains(&path) || path.starts_with("/clip/")) {
+                return req.respond(Response::empty(403));
+            }
+            if in_url && path == "/" {
+                // Keep the key in a cookie and take it out of the address bar.
+                let set = format!("{cookie}={key}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax");
+                let resp =
+                    Response::empty(303).with_header(field("Location", "/")).with_header(field("Set-Cookie", &set));
+                return req.respond(resp);
+            }
+        }
         match (post, path) {
-            (false, "/") => req.respond(typed(Response::from_string(INDEX), "text/html; charset=utf-8")),
+            (false, "/") => {
+                // Never inside another site's frame, where a hidden page could steer clicks.
+                let page = typed(Response::from_string(INDEX), "text/html; charset=utf-8")
+                    .with_header(field("X-Frame-Options", "DENY"))
+                    .with_header(field("Content-Security-Policy", "frame-ancestors 'none'"));
+                req.respond(page)
+            }
             (false, "/favicon.ico") => req.respond(typed(Response::from_data(ICON), "image/x-icon")),
             (false, "/qsorder-mark.png") => req.respond(typed(Response::from_data(MARK), "image/png")),
             (false, "/api/status") => {
@@ -110,7 +165,9 @@ impl Gui {
                     "boot": self.boot,
                     "version": env!("CARGO_PKG_VERSION"),
                     "local_url": format!("http://127.0.0.1:{port}/"),
-                    "lan_url": self.lan_url.get().cloned().flatten(),
+                    // The full secret link, for this computer to copy and pass on.
+                    "lan_url": (!remote).then(|| self.lan_url.get().cloned().flatten()).flatten()
+                        .map(|u| format!("{u}?key={}", self.engine.cfg().remote_key)),
                     "lan": self.started.gui_lan,
                     "remote": remote,
                     "host": self.host,
@@ -139,7 +196,21 @@ impl Gui {
                 req.respond(typed(Response::from_data(body), "application/octet-stream"))
             }
             (false, "/api/inputs") => req.respond(json_response(&audio::inputs())),
-            (false, "/api/config") => req.respond(json_response(&self.config())),
+            (false, "/api/config") => {
+                let mut c = self.config();
+                if remote {
+                    c["config"]["remote_key"] = "".into();
+                }
+                req.respond(json_response(&c))
+            }
+            (false, "/live") => self.live(req),
+            (true, "/api/new-key") => {
+                // The old link stops working at once; visitors need the new one.
+                match self.update(&json!({ "remote_key": config::new_key() }).to_string()) {
+                    Ok(()) => req.respond(Response::empty(204)),
+                    Err(e) => req.respond(Response::from_string(format!("{e:#}")).with_status_code(500)),
+                }
+            }
             (true, "/api/config") => {
                 let mut body = String::new();
                 req.as_reader().take(65536).read_to_string(&mut body)?;
@@ -186,6 +257,27 @@ impl Gui {
             }
             _ => req.respond(Response::empty(404)),
         }
+    }
+
+    /// Streams live audio (see `live`) until the listener leaves.
+    fn live(self: &Arc<Self>, req: Request) -> std::io::Result<()> {
+        let Some(_slot) = live::Slot::take() else {
+            return req.respond(Response::from_string("too many listeners, try again later").with_status_code(503));
+        };
+        let stream = match live::Live::new(Arc::clone(&self.engine)) {
+            Ok(s) => s,
+            Err(e) => return req.respond(Response::from_string(format!("{e:#}")).with_status_code(500)),
+        };
+        // Straight to the socket, flushed every 20 ms: tiny_http's chunked responses would hold
+        // back 8 kB (two seconds of audio).
+        let mut out = req.into_writer();
+        write!(
+            out,
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-store\r\n\
+             X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+            live::CONTENT_TYPE
+        )?;
+        stream.run(&mut out)
     }
 
     fn config(&self) -> serde_json::Value {
@@ -353,6 +445,20 @@ fn parse_range(r: &str, len: u64) -> Option<(u64, u64)> {
         (a, b) => (a.parse().ok()?, b.parse::<u64>().ok()?.saturating_add(1).min(len)),
     };
     (from < to).then_some((from, to))
+}
+
+/// The key cookie's name. Cookies ignore the port, so each qsorder on a computer gets its own.
+fn cookie_name(port: u16) -> String {
+    format!("qsorder_key_{port}")
+}
+
+fn cookie_value<'a>(cookies: &'a str, name: &str) -> Option<&'a str> {
+    cookies.split(';').filter_map(|c| c.trim().split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v)
+}
+
+/// Compares a guess with the key in time that does not depend on where they differ.
+fn same(guess: &str, key: &str) -> bool {
+    guess.len() == key.len() && guess.bytes().zip(key.bytes()).fold(0, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
 /// This computer's name (`SHACK-PC`), if it can be found.

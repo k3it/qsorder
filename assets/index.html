@@ -56,7 +56,12 @@ button, input, select { font: inherit; color: inherit; }
 .brand { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; font-weight: 800; }
 .brand svg { width: 26px; height: 26px; }
 #conn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#lan { white-space: nowrap; }
+#lan { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+#lan .btn { min-height: 22px; padding: 0 8px; font-weight: 600; }
+body:not(.remote) .remote-only { display: none !important; }
+#listen svg { width: 16px; height: 16px; }
+#listen.on { background: var(--ok); color: #fff; }
+#listen-state { font-size: 12px; white-space: nowrap; }
 #url { color: var(--accent); }
 :root[data-theme="dark"] #url { color: #8bb8f5; }
 #tile svg, #tab svg { width: 16px; height: 16px; }
@@ -199,7 +204,9 @@ systemDark.onchange = applyTheme;
   </h1>
   <span id="remote" hidden></span>
   <span id="conn" class="dim" role="status"></span>
-  <span id="lan" class="dim" hidden>· Remote access: <a id="url" class="mono" target="_blank" rel="noopener" title="Other computers on the network open this address to watch and listen"></a></span>
+  <span id="lan" class="dim" hidden>· Remote access: <a id="url" class="mono" target="_blank" rel="noopener" title="The address without its key. Copy link gives the full secret link to pass on."></a><button id="copy" class="btn" type="button" title="Copy the secret link: anyone who has it can watch and listen">Copy link</button></span>
+  <button id="listen" class="btn remote-only" type="button" title="Listen to the station's audio as it happens"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12"/></svg><span>Listen live</span></button>
+  <span id="listen-state" class="dim remote-only" role="status"></span>
   <span class="grow"></span>
   <span id="clock" class="mono"></span>
   <button id="tab" class="btn local-only" title="Open qsorder in a browser tab; this window goes to the tray and recording carries on" hidden><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v6H4V6h6"/></svg>Open in browser</button>
@@ -379,6 +386,90 @@ wide.addEventListener('change', float);
 let localUrl = null;
 $('tab').hidden = !new URLSearchParams(location.search).has('app');
 $('tab').onclick = () => localUrl && window.open(localUrl, '_blank');
+
+let secretLink = null;
+$('copy').onclick = async () => {
+  if (!secretLink) return;
+  try {
+    await navigator.clipboard.writeText(secretLink);
+    $('copy').textContent = 'Copied';
+    setTimeout(() => $('copy').textContent = 'Copy link', 1500);
+  } catch {
+    prompt('Secret link (anyone who has it can watch and listen):', secretLink);
+  }
+};
+
+/* ---------- live listening (other computers) ----------
+   /live is a WebM stream of 20 ms Opus packets. Media Source Extensions play it (they work on
+   plain-HTTP pages, unlike WebCodecs); the player is kept near the live edge, jumping ahead when
+   a slow connection has let it fall behind. */
+const MSE = window.ManagedMediaSource ?? window.MediaSource;
+const LIVE_TYPE = 'audio/webm; codecs="opus"';
+const live = { on: false };
+async function startLive() {
+  stopLive();
+  audio.pause();
+  if (!MSE?.isTypeSupported(LIVE_TYPE)) return liveState('This browser cannot play live audio. Try a current Chrome, Edge, Firefox or Safari.', true);
+  const abort = new AbortController(), player = new Audio(), source = new MSE();
+  player.disableRemotePlayback = true; // needed for ManagedMediaSource (iPhone)
+  player.src = URL.createObjectURL(source);
+  player.play().catch(() => {}); // inside the click, so the browser lets it play
+  Object.assign(live, { on: true, abort, player, source, queue: [] });
+  $('listen').classList.add('on');
+  $('listen').lastChild.textContent = 'Stop listening';
+  liveState('Connecting…');
+  try {
+    await new Promise(r => source.addEventListener('sourceopen', r, { once: true }));
+    const buffer = source.addSourceBuffer(LIVE_TYPE);
+    const feed = () => { if (!buffer.updating && live.queue.length && live.source === source) buffer.appendBuffer(live.queue.shift()); };
+    buffer.addEventListener('updateend', feed);
+    live.timer = setInterval(() => keepLive(player, buffer), 250);
+    const res = await fetch('/live', { signal: abort.signal, cache: 'no-store' });
+    if (!res.ok) throw new Error(res.status === 503 ? 'Too many listeners right now, try again later.' : `The station refused (${res.status}).`);
+    const reader = res.body.getReader();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      live.queue.push(value);
+      feed();
+    }
+    // The station restarted or switched sound cards: reconnect.
+    if (live.abort === abort) { liveState('Reconnecting…'); await sleep(1000); if (live.abort === abort) startLive(); }
+  } catch (e) {
+    if (e.name !== 'AbortError' && live.abort === abort) liveError(e.message);
+  }
+}
+/** Keeps playback a few tenths of a second behind the newest audio, and the buffer small. */
+function keepLive(player, buffer) {
+  if (!buffer.buffered.length || buffer.updating) return;
+  const end = buffer.buffered.end(buffer.buffered.length - 1), behind = end - player.currentTime;
+  if (behind > 1) player.currentTime = end - 0.3; // a slow patch left it behind: catch up
+  if (player.paused && behind > 0.2) player.play().catch(() => {});
+  const start = buffer.buffered.start(0);
+  if (player.currentTime - start > 30) buffer.remove(start, player.currentTime - 10);
+  liveState(`Live, ${Math.max(0, behind).toFixed(1)} s behind`);
+}
+function stopLive() {
+  if (!live.on) return;
+  live.on = false;
+  live.abort?.abort();
+  clearInterval(live.timer);
+  live.player?.pause();
+  if (live.player) URL.revokeObjectURL(live.player.src);
+  Object.assign(live, { abort: null, player: null, source: null, queue: [] });
+  $('listen').classList.remove('on');
+  $('listen').lastChild.textContent = 'Listen live';
+  liveState('');
+}
+function liveError(text) {
+  stopLive();
+  liveState(text, true);
+}
+function liveState(text, bad) {
+  $('listen-state').textContent = text;
+  $('listen-state').className = `${bad ? 'error' : 'dim'} remote-only`;
+}
+$('listen').onclick = () => live.on ? stopLive() : startLive();
 addEventListener('resize', keepOnScreen);
 float();
 $('theme').onclick = () => {
@@ -606,7 +697,8 @@ function showPlayer() {
 $('pp').onclick = toggle;
 $('prev').onclick = () => step(-1);
 $('next').onclick = () => step(1);
-audio.onplay = audio.onpause = showPlayer;
+audio.onplay = () => { stopLive(); showPlayer(); };
+audio.onpause = showPlayer;
 audio.onended = () => step(1);
 audio.onerror = () => { if (current) $('now').replaceChildren(el('span', { className: 'error' }, `Can't play ${callOf(current)}: the file is missing or not readable.`)); };
 audio.ondurationchange = () => {
@@ -661,7 +753,11 @@ async function pollStatus() {
       if (s.events.length) { if (atEnd) log.scrollTop = log.scrollHeight; showPlayer(); }
       $('conn').className = 'dim';
       $('lan').hidden = !s.lan || s.remote; // remote visitors are already on that address
-      if (s.lan_url && $('url').href !== s.lan_url) $('url').href = $('url').textContent = s.lan_url;
+      if (s.lan_url && secretLink !== s.lan_url) {
+        secretLink = s.lan_url;
+        $('url').href = s.lan_url;
+        $('url').textContent = s.lan_url.split('?')[0];
+      }
       if (s.lan && !s.lan_url) {
         $('url').removeAttribute('href');
         $('url').textContent = "on (this computer's address is unknown)";
@@ -706,7 +802,7 @@ const GROUPS = {
   'Application': [
     { name: 'hot_key', label: 'Hotkey', type: 'text', prefix: 'Ctrl+Alt+', maxLength: 1, restart: true },
     { ...num('gui_port', 'GUI port', '', '', 65535), restart: true },
-    { name: 'gui_lan', label: 'Remote access', type: 'checkbox', hint: 'Other computers on the network can watch and play recordings. No password.', restart: true },
+    { name: 'gui_lan', label: 'Remote access', type: 'checkbox', hint: 'Other computers can watch, listen live and play recordings, with the secret link (Copy link, top bar). Needs a restart.', restart: true },
     { name: 'debug', label: 'Debug log', type: 'checkbox', hint: 'Writes qsorder-debug-log.txt next to the settings file.', restart: true },
   ],
 };
@@ -736,6 +832,17 @@ for (const [title, fields] of Object.entries(GROUPS)) {
     set.append(el('div', { className: 'field' }, el('label', { htmlFor: id.id }, f.label), control, ...(f.type === 'checkbox' ? [] : [f.note])));
   }
   $('groups').append(set);
+}
+
+// Remote access: a new secret link, so the old one (shared too widely) stops working.
+{
+  const renew = el('button', { type: 'button', className: 'btn', textContent: 'New secret link', title: 'Make a new secret link; the current one stops working at once' });
+  FIELDS.find(f => f.name === 'gui_lan').input.closest('.field').append(el('span', { className: 'hint' }, renew));
+  renew.onclick = async () => {
+    if (!confirm('Make a new secret link? The current link stops working at once, and listeners need the new one.')) return;
+    const r = await post('/api/new-key');
+    flash(r.ok ? 'New secret link made. Copy it with Copy link in the top bar.' : 'Could not make a new link.');
+  };
 }
 const group = (label, rates) => {
   const g = el('optgroup', { label });

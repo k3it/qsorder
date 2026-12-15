@@ -6,6 +6,7 @@ pub mod config;
 pub mod encode;
 pub mod engine;
 pub mod hotkey;
+pub mod live;
 pub mod n1mm;
 pub mod ring;
 pub mod waterfall;

@@ -9,6 +9,7 @@ use crate::{
     web::{self, Gui},
 };
 use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Map, Value};
 use std::{
     net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
     path::PathBuf,
@@ -51,8 +52,20 @@ pub fn init_log(store: &Store, debug: bool) -> Result<Option<PathBuf>, String> {
 /// Starts recording: audio capture, the N1MM listener, continuous files, the hotkey and (with
 /// `gui`) the web GUI. `warnings` go into the GUI log. With the GUI, problems with the output
 /// folder or the audio input are shown there and can be fixed there; without it they are errors.
-pub fn start(store: Store, gui: bool, restarted: bool, warnings: Vec<String>) -> Result<Started> {
-    let c = store.effective()?;
+pub fn start(mut store: Store, gui: bool, restarted: bool, mut warnings: Vec<String>) -> Result<Started> {
+    let mut c = store.effective()?;
+    if gui && c.gui_lan && c.remote_key.is_empty() {
+        // Remote access needs a secret link: make one, and keep it for next time.
+        let key = crate::config::new_key();
+        match store.update(&Map::from_iter([("remote_key".to_owned(), Value::from(key.clone()))])) {
+            Ok(new) => c = new,
+            Err(e) => {
+                warnings.push(format!("could not save the remote access key, it is new each start: {e:#}"));
+                store.overrides.insert("remote_key".into(), key.clone().into());
+                c.remote_key = key;
+            }
+        }
+    }
     let dir = std::fs::create_dir_all(&c.dir).with_context(|| format!("output directory {}", c.dir.display()));
     let ring = Arc::new(Mutex::new(Ring::new(c.rate, c.buffer_secs())));
     let (capture, opened) = audio::spawn(c.device.clone(), Arc::clone(&ring));
@@ -96,7 +109,7 @@ pub fn start(store: Store, gui: bool, restarted: bool, warnings: Vec<String>) ->
         s.push(format!("  GUI        {url}"));
         if c.gui_lan {
             let ip = web::lan_ip().map_or("<this computer's IP>".into(), |ip| ip.to_string());
-            s.push(format!("  remote GUI http://{ip}:{port}/ (listen only, no password)"));
+            s.push(format!("  remote GUI http://{ip}:{port}/?key={} (watch and listen only)", c.remote_key));
         }
         for e in [dir.err(), opened.err().map(|e| e.context("audio input"))].into_iter().flatten() {
             engine.log(Level::Error, format!("{e:#}"), None);

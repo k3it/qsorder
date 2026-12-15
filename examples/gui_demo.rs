@@ -44,7 +44,19 @@ fn morse(text: &str) -> Vec<bool> {
 
 fn main() -> anyhow::Result<()> {
     let dir = std::env::temp_dir().join("qsorder-gui-demo");
-    let cfg = Config { pre: 6, post: 2, dir: dir.join("clips"), gui_port: 8099, port: 12099, ..Config::default() };
+    // QSORDER_DEMO_LAN=1: remote access on, to try the secret link and live listening.
+    let lan = std::env::var_os("QSORDER_DEMO_LAN").is_some();
+    let remote_key = if lan { qsorder::config::new_key() } else { String::new() };
+    let cfg = Config {
+        pre: 6,
+        post: 2,
+        dir: dir.join("clips"),
+        gui_port: 8099,
+        port: 12099,
+        gui_lan: lan,
+        remote_key: remote_key.clone(),
+        ..Config::default()
+    };
     let file = dir.join("config.json");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(&file, serde_json::to_vec(&cfg)?)?;
@@ -112,8 +124,12 @@ fn main() -> anyhow::Result<()> {
     let (tx, _rx) = mpsc::channel();
     let capture = Capture { tx, device: Arc::new(Mutex::new(format!("Demo receiver ({RATE} Hz, 2 ch)"))) };
     let (store, _) = Store::load(file, serde_json::Map::new());
-    let server = tiny_http::Server::http("127.0.0.1:8099").map_err(|e| anyhow::anyhow!(e))?;
+    let server =
+        tiny_http::Server::http(if lan { "0.0.0.0:8099" } else { "127.0.0.1:8099" }).map_err(|e| anyhow::anyhow!(e))?;
     println!("http://127.0.0.1:8099/");
+    if let Some(ip) = lan.then(qsorder::web::lan_ip).flatten() {
+        println!("remote: http://{ip}:8099/?key={remote_key}");
+    }
     Gui::new(engine, capture, store).serve(server);
     Ok(())
 }

@@ -40,6 +40,23 @@ pub struct Config {
     pub gui_lan: bool,
     /// Read at startup only.
     pub debug: bool,
+    /// The secret in the remote access link. Visitors from other computers need it; made when
+    /// remote access is first turned on, and replaced by "New secret link".
+    pub remote_key: String,
+}
+
+/// A new secret for the remote access link: 22 random letters and digits (about 128 bits).
+pub fn new_key() -> String {
+    const ABC: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut key = String::new();
+    while key.len() < 22 {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).expect("the system random number generator works");
+        // 248 = 4 × 62: dropping larger bytes keeps every character equally likely.
+        key.extend(bytes.iter().filter(|&&b| b < 248).map(|&b| ABC[b as usize % 62] as char));
+    }
+    key.truncate(22);
+    key
 }
 
 /// Default output folder: N1MM's "Contest Recordings" folder when N1MM+ is installed, otherwise
@@ -69,6 +86,7 @@ impl Default for Config {
             gui_port: 8873,
             gui_lan: false,
             debug: false,
+            remote_key: String::new(),
         }
     }
 }
@@ -191,6 +209,14 @@ fn write(file: &Path, c: &Config) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn keys_are_random_and_url_safe() {
+        let (a, b) = (new_key(), new_key());
+        assert_eq!(a.len(), 22);
+        assert_ne!(a, b);
+        assert!(a.chars().all(|c| c.is_ascii_alphanumeric()));
+    }
 
     #[test]
     fn default_dir_is_not_the_executable_folder() {

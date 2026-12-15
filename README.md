@@ -50,7 +50,7 @@ override them for that run.
 | `-P, --port` | 12060 | UDP port the logger broadcasts to |
 | `-p, --path` | see below | output directory: on first run, N1MM's `Contest Recordings` folder (in `Documents\N1MM Logger+`) if N1MM+ is installed, otherwise `Documents\qsorder`; saved, change it in the Config Console |
 | `--gui-port` | 8873 | web GUI at http://127.0.0.1:8873 (next free port if taken; `0` disables it) |
-| `--gui-lan` | off | let other computers open the GUI, listen only (see [Remote listening](#remote-listening)) |
+| `--gui-lan` | off | let other computers open the GUI with the secret link, to watch and listen (see [Remote listening](#remote-listening)) |
 | `--config` | per user | settings file; use separate files to run several copies |
 | `-D, --debug` | off | write a debug log to `qsorder-debug-log.txt`, next to the settings file |
 
@@ -88,14 +88,30 @@ Linux and `~/Library/Application Support/qsorder/config.json` on macOS.
 ### Remote listening
 
 Start with `--gui-lan`, or tick **Remote access** in the Config Console and restart, to open the GUI
-from another computer, for example so the team lead can replay a recent QSO. qsorder prints the
-address to use, such as `http://192.168.1.5:8873/`; the computer's plain name (`http://shack-pc:8873/`)
-works too if the network resolves it. Allow qsorder through the Windows Firewall if asked.
+from another computer, for example so the team lead can replay a recent QSO or listen in. Other
+computers need the **secret link**: the address with a key at the end, such as
+`http://192.168.1.5:8873/?key=k7f3q9…`. qsorder prints it at startup, and **Copy link** in the top
+bar copies it. The key is made once and kept in the settings; **New secret link** in the Config
+Console replaces it, and the old link stops working at once. A visitor's browser keeps the key
+in a cookie, so it can drop it from the address afterwards. Allow qsorder through the Windows
+Firewall if asked.
 
-Remote visitors see the waterfall and log and can play this session's recordings. Recording,
-settings, restart and exit work only on the recording computer itself. There is no password or
-encryption: anyone who can reach the port can listen, so use it on a trusted network or VPN and do
-not forward the port to the internet.
+Remote visitors see a **REMOTE VIEW** label, the waterfall and the log, can play this session's
+recordings, and can **Listen live**. Live listening is Opus at about 24 kbps (32 kbps with SO2R)
+and runs about a third of a second behind the radio, so it keeps up with the waterfall. Up to 10
+people can listen at once. Recording, settings, restart and exit work only on the recording
+computer itself.
+
+To listen from outside your network, forward the GUI port (TCP 8873) on your router and pass on
+the secret link with your public address or DDNS name. Know what that means:
+
+- There is no encryption (plain HTTP). Someone watching the network between you and a listener,
+  such as on public Wi-Fi, can see the key and hear the audio.
+- Anyone who has the link can listen, see the log and download this session's recordings. If the
+  link leaks, press **New secret link**.
+- Without the key, visitors get a "secret link needed" page and nothing else. Even so, the built-in
+  web server is small, and a determined attacker can tie it up with a flood of connections. That
+  could disturb recording on that computer. Turn remote access off when nobody needs it.
 
 To work on the GUI without a radio: `cargo run --example gui_demo`.
 
