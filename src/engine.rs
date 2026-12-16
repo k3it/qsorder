@@ -2,7 +2,7 @@
 
 use crate::{
     config::Config,
-    encode::{Channels, Mp3, write_clip},
+    encode::{Channels, DEFAULT_ARTIST, Mp3, Tags, write_clip},
     n1mm::{self, Contact, Dedup},
     ring::{Frame, Ring, peak_db},
 };
@@ -266,7 +266,11 @@ impl Engine {
             let res = if frames.is_empty() {
                 Err(anyhow::anyhow!("no audio captured"))
             } else {
-                write_clip(&path, rate, cfg.rate, ch, &frames, &title, &end.year().to_string())
+                // Logged contacts are filed under the operator's call and the contest.
+                let (artist, album) = if qso { (c.mycall.as_str(), c.contest.as_str()) } else { (DEFAULT_ARTIST, "") };
+                let year = end.year().to_string();
+                let tags = Tags { title: &title, artist, album, year: &year };
+                write_clip(&path, rate, cfg.rate, ch, &frames, &tags)
             };
             lock(&me.writing).remove(&path);
             match res {
@@ -450,8 +454,9 @@ impl Engine {
                     // Restarted within the same minute: don't overwrite the first file.
                     path = dir.join(format!("CONTEST_AUDIO_{}Z.mp3", now.format("%Y%m%d_%H%M%S")));
                 }
-                let title = "Qsorder Contest Recording";
-                match Mp3::create(&path, rate, cfg.rate, Channels::Stereo, title, &now.year().to_string()) {
+                let year = now.year().to_string();
+                let tags = Tags { title: "Qsorder Contest Recording", artist: DEFAULT_ARTIST, album: "", year: &year };
+                match Mp3::create(&path, rate, cfg.rate, Channels::Stereo, &tags) {
                     Ok(mp3) => {
                         let text = format!("continuous: recording {}", path.display());
                         let clip = Clip {
