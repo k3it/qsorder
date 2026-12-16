@@ -66,7 +66,7 @@ fn records_qsos_from_udp() {
     let engine = Engine::new(cfg, ring);
     let server = FakeServer::start();
     let timing = Timing { idle: Duration::from_millis(20), ..Timing::default() };
-    let opts = Options { server: server.url.clone(), timing };
+    let opts = Options { server: server.url.clone(), timing, queue_wait: Duration::ZERO };
     let uploader = Uploader::spawn(Arc::clone(&engine), &dir.join("config.json"), opts).unwrap();
     let u = Arc::clone(&uploader);
     engine.set_on_qso_clip(move |p| u.enqueue(p, true));

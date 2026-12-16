@@ -1,7 +1,13 @@
 //! Uploading older recordings: finds the QSO clips in a folder that the site does not have yet
 //! and queues them behind live clips. Off unless asked for.
 
-use super::{Uploader, client::Fail, names, queue::sha256_file, thousands};
+use super::{
+    Uploader,
+    client::Fail,
+    names,
+    queue::{New, sha256_file},
+    thousands,
+};
 use crate::engine::Level;
 use chrono::Utc;
 use std::path::{Path, PathBuf};
@@ -92,6 +98,7 @@ impl Uploader {
                 Fail::Offline(e) => anyhow::anyhow!("the site could not be reached ({e}), try again later"),
                 f => anyhow::anyhow!("{f}"),
             })?;
+            let mut new = vec![];
             for (path, name, sha, size) in batch {
                 if answer.present.contains(name) {
                     sum.present += 1;
@@ -100,7 +107,13 @@ impl Uploader {
                     sum.conflict += 1;
                 } else if answer.invalid.contains(name) {
                     sum.skipped_name += 1;
-                } else if self.queue.add(path.clone(), name.clone(), sha.clone(), *size, false, Utc::now())? {
+                } else {
+                    let (path, basename, sha256) = (path.clone(), name.clone(), sha.clone());
+                    new.push(New { path, basename, sha256, size: *size, live: false });
+                }
+            }
+            for added in self.queue.add_all(new, Utc::now())? {
+                if added {
                     sum.queued += 1;
                 } else {
                     sum.present += 1;

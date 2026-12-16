@@ -44,7 +44,7 @@ impl Station {
             purchase_for: Duration::from_secs(1),
             switch_jitter: Duration::from_millis(50),
         };
-        let opts = Options { server: self.server.url.clone(), timing };
+        let opts = Options { server: self.server.url.clone(), timing, queue_wait: Duration::ZERO };
         Uploader::spawn(Arc::clone(&self.engine), &self.dir.join("config.json"), opts).unwrap()
     }
 
@@ -272,6 +272,7 @@ fn a_restart_mid_queue_sends_every_clip_once() {
     }
     until("two uploads", || s.server.seen("put").len() >= 2);
     u.stop();
+    drop(u);
     let first = s.server.seen("put").len();
     assert!(first < clips.len());
 
@@ -319,8 +320,9 @@ fn backfill_queues_only_what_the_site_lacks() {
     u.enqueue(&on_site, true);
     until("the first upload", || done(&u, &on_site));
     // The site has it from another computer: the local queue does not know.
-    std::fs::remove_dir_all(s.dir.join(format!("upload-queue-{}", host(&s.server.url)))).unwrap();
     u.stop();
+    drop(u);
+    std::fs::remove_file(s.dir.join(format!("upload-queue-{}.redb", host(&s.server.url)))).unwrap();
     let u = s.uploader();
 
     let old: Vec<PathBuf> = ["OLD1", "OLD2"].iter().map(|c| s.clip(c)).collect();

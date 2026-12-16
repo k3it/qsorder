@@ -62,11 +62,13 @@ pub struct Options {
     /// The upload server (a test server with `--upload-server`).
     pub server: String,
     pub timing: Timing,
+    /// How long to wait for the queue while another qsorder (one restarting) still has it.
+    pub queue_wait: Duration,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { server: client::SERVER.into(), timing: Timing::default() }
+        Options { server: client::SERVER.into(), timing: Timing::default(), queue_wait: Duration::ZERO }
     }
 }
 
@@ -104,7 +106,6 @@ struct Inner {
     /// When to ask `/v1/me` again because metering starts or a new year begins.
     switch_at: Option<Instant>,
     announced: bool,
-    pruned: Option<Instant>,
 }
 
 /// A snapshot for the GUI. Never holds the key.
@@ -258,7 +259,7 @@ impl Uploader {
         // real ones.
         let suffix = client::suffix(&server);
         let cred_file = config_file.with_file_name(format!("credentials{suffix}.json"));
-        let queue = Queue::open(&config_file.with_file_name(format!("upload-queue{suffix}")))?;
+        let queue = Queue::open(&config_file.with_file_name(format!("upload-queue{suffix}.redb")), opts.queue_wait)?;
         let creds = match credentials::load(&cred_file) {
             Ok(c) => c.filter(|c| c.server.trim_end_matches('/') == server),
             Err(e) => {
@@ -376,9 +377,6 @@ impl Uploader {
             {
                 return until - now;
             }
-        }
-        if st_pruned_due(&self.st) {
-            self.queue.prune(Utc::now());
         }
         let job = self.queue.next(Utc::now());
         // The key is made when there is something to send, not before.
@@ -759,15 +757,6 @@ impl Uploader {
     pub fn check(&self, items: &[(String, String)]) -> Result<client::Checked, Fail> {
         self.client()?.check(items)
     }
-}
-
-fn st_pruned_due(st: &Mutex<Inner>) -> bool {
-    let mut st = lock(st);
-    let due = st.pruned.is_none_or(|t| t.elapsed() >= Duration::from_secs(24 * 3600));
-    if due {
-        st.pruned = Some(Instant::now());
-    }
-    due
 }
 
 /// Metering is on if the site said so, or its start has passed by the site's clock since.

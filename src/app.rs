@@ -127,7 +127,8 @@ pub fn start(
     }
 
     let server = upload_args.server.unwrap_or_else(|| upload::client::SERVER.into());
-    let opts = upload::Options { server: server.clone(), ..Default::default() };
+    let queue_wait = Duration::from_secs(if restarted { 5 } else { 0 });
+    let opts = upload::Options { server: server.clone(), queue_wait, ..Default::default() };
     let uploader = match Uploader::spawn(Arc::clone(&engine), &store.file, opts) {
         Ok(u) => {
             let hook = Arc::clone(&u);

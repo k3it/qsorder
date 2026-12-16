@@ -46,7 +46,7 @@ fn setup(name: &str) -> Setup {
     let engine = Engine::new(store.effective().unwrap(), Arc::new(Mutex::new(Ring::new(8000, 60))));
     let server = FakeServer::start();
     let timing = Timing { idle: Duration::from_millis(20), ..Timing::default() };
-    let opts = Options { server: server.url.clone(), timing };
+    let opts = Options { server: server.url.clone(), timing, queue_wait: Duration::ZERO };
     let uploader = Uploader::spawn(Arc::clone(&engine), &file, opts).unwrap();
     let (tx, rx) = mpsc::channel();
     let capture = Capture { tx, device: Arc::new(Mutex::new("test input".into())) };
