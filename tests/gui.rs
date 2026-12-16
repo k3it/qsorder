@@ -110,7 +110,7 @@ fn the_key_never_reaches_the_gui() {
     let s = setup("key");
     s.post("/api/upload/enable", json!({}));
     let (status, text) = s.post("/api/upload/connect", json!({ "code": "qso-aaaa-bbbb-cccc" }));
-    assert_eq!((status, text.as_str()), (200, r#"{"paid":2500}"#));
+    assert_eq!((status, text.as_str()), (200, r#"{"backfill":null,"paid":2500}"#));
     assert_eq!(s.server.seen("redeem")[0].body, br#"{"code":"qso-aaaa-bbbb-cccc"}"#);
     let saved = std::fs::read_dir(&s.dir)
         .unwrap()
@@ -123,10 +123,32 @@ fn the_key_never_reaches_the_gui() {
     }
 
     let (status, text) = s.post("/api/upload/connect", json!({ "code": " " }));
-    assert_eq!((status, text.as_str()), (400, "Enter the registration code."));
-    s.server.script("redeem", [support::fake_server::Answer::error(404, "invalid-code")]);
+    assert_eq!((status, text.as_str()), (400, "Enter a code."));
     let (status, text) = s.post("/api/upload/connect", json!({ "code": "QSO-NOPE" }));
     assert_eq!((status, text.as_str()), (400, "That code is not valid."));
+}
+
+#[test]
+fn codes_switch_accounts_only_when_asked_and_add_backfill() {
+    let s = setup("codes");
+    s.post("/api/upload/enable", json!({}));
+    assert_eq!(s.post("/api/upload/connect", json!({ "code": "QSO-AAAA-BBBB-CCCC" })).0, 200);
+    // Another account's code: the page asks first, then sends it again with `switch`.
+    let (status, text) = s.post("/api/upload/connect", json!({ "code": "QSO-OTHR-ACCT-0001" }));
+    assert_eq!((status, text.as_str()), (409, "other-account"));
+    assert_eq!(s.server.state().account.as_deref(), Some("first"), "nothing changed");
+    let (status, text) = s.post("/api/upload/connect", json!({ "code": "QSO-OTHR-ACCT-0001", "switch": true }));
+    assert_eq!((status, text.as_str()), (200, r#"{"backfill":null,"paid":100}"#));
+    assert_eq!(s.server.seen("redeem").last().unwrap().body, br#"{"code":"QSO-OTHR-ACCT-0001","switch":true}"#);
+
+    // A backfill code joins the PC's codes; the account stays.
+    let (status, text) = s.post("/api/upload/connect", json!({ "code": "QSO-BACK-FILL-0001" }));
+    assert_eq!(status, 200, "{text}");
+    let r: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!((r["paid"].as_u64(), r["backfill"]["remaining"].as_u64()), (Some(100), Some(50_000)));
+    assert_eq!(s.server.state().account.as_deref(), Some("second"));
+    until("the code in the status", || s.status()["upload"]["backfills"].as_array().is_some_and(|b| b.len() == 1));
+    assert_eq!(s.status()["upload"]["backfills"][0]["calls"], json!(["k3it"]));
 }
 
 #[test]

@@ -191,6 +191,7 @@ legend { padding: 0 5px; font-weight: 700; color: var(--accent); }
 #up .hint.error { color: var(--danger); }
 #up-on-row { font-weight: 600; }
 #up-shared { font-weight: 600; }
+#up-codes { margin: 0; padding-left: 16px; }
 #up-detail { font-size: 12px; }
 #up .row .input { min-height: 26px; }
 /* The sharing light in the top bar: opens Share; on other computers, just the light. */
@@ -315,9 +316,9 @@ systemDark.onchange = applyTheme;
           <div id="up-buy-link" class="hint" hidden></div>
         </fieldset>
         <fieldset>
-          <legend>Account</legend>
-          <div id="up-connect-row" class="row"><input id="up-code" class="input grow" placeholder="Registration code" autocomplete="off" spellcheck="false" aria-label="Registration code"><button type="button" id="up-connect" class="btn">Connect</button></div>
-          <div id="up-connected" class="hint" hidden>This PC is connected to an account.</div>
+          <legend>Account and codes</legend>
+          <div class="row"><input id="up-code" class="input grow" placeholder="Registration or backfill code" autocomplete="off" spellcheck="false" aria-label="Registration or backfill code"><button type="button" id="up-connect" class="btn">Enter</button></div>
+          <ul id="up-codes" class="hint"></ul>
           <div class="row"><button type="button" id="up-disconnect" class="btn" hidden>Disconnect this PC</button><button type="button" id="up-reconnect" class="btn" hidden title="Make a new key for this PC">Reconnect</button></div>
         </fieldset>
         <fieldset>
@@ -1019,7 +1020,7 @@ function showUpload(u, states) {
   $('up-more').hidden = !u;
   if (u) {
     $('up-reconnect').hidden = u.blocked !== 'reconnect';
-    $('up-connected').hidden = !u.connected;
+    showCodes(u);
     $('up-shared').textContent = `${count(u.shared)} QSO${u.shared === 1 ? '' : 's'} shared from this PC`
       + (u.done_today ? ` · ${count(u.done_today)} today` : '');
     const failed = u.conflict + u.rejected;
@@ -1027,7 +1028,6 @@ function showUpload(u, states) {
       u.queued ? `${count(u.queued)} waiting to upload` + (u.queued_live ? `, ${count(u.queued_live)} of them new` : '') : on ? 'Nothing waiting' : '',
       failed ? `${count(failed)} not uploaded, see the log` : '',
     ].filter(Boolean).join(' · ');
-    $('up-connect-row').hidden = !!u.connected;
     $('up-disconnect').hidden = !u.has_key;
     $('up-buy-note').textContent = (u.free_per_year ? `${count(u.free_per_year)} uploads per callsign per year are free`
       : 'Each callsign gets free uploads every year') + '; buy more for heavy contest seasons.'
@@ -1048,6 +1048,27 @@ function showUpload(u, states) {
   }
 }
 
+// "1 January 2027", in UTC like the site.
+const day = secs => new Date(secs * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+const callName = c => c.replaceAll('-', '/').toUpperCase();
+
+/** What this PC holds: its account (or none) and each backfill code. */
+function showCodes(u) {
+  const items = [];
+  if (u.connected === false) items.push('No account: free uploads only.');
+  if (u.account) {
+    const soon = u.account.packs.filter(p => p.remaining > 0 && p.expires_at > 0).map(p => p.expires_at).sort()[0];
+    items.push(`Account: ${count(u.account.paid)} paid uploads` + (soon ? `, the first expire ${day(soon)}` : '') + '.');
+  }
+  for (const g of u.backfills ?? []) {
+    items.push(`Backfill code: ${g.calls.map(callName).join(', ')} QSOs before ${day(g.qso_before)}, ${count(g.remaining)} left, valid until ${day(g.expires_at)}.`);
+  }
+  const text = items.join('\n');
+  if ($('up-codes').dataset.text === text) return;
+  $('up-codes').dataset.text = text;
+  $('up-codes').replaceChildren(...items.map(t => el('li', {}, t)));
+}
+
 function askConsent() {
   return new Promise(done => {
     const d = $('consent');
@@ -1059,7 +1080,7 @@ function askConsent() {
 
 async function uploadAction(action, body = {}) {
   const r = await post(`/api/upload/${action}`, JSON.stringify(body));
-  if (!r.ok) throw new Error(await r.text());
+  if (!r.ok) throw Object.assign(new Error(await r.text()), { status: r.status });
   return r.json();
 }
 
@@ -1101,12 +1122,22 @@ $('up-buy').onclick = async () => {
 
 $('up-connect').onclick = async () => {
   const code = $('up-code').value.trim();
-  if (!code) return upMsg('Enter the registration code.', true);
+  if (!code) return upMsg('Enter a registration or backfill code.', true);
   $('up-connect').disabled = true;
+  upMsg();
   try {
-    const { paid } = await uploadAction('connect', { code });
+    let r;
+    try {
+      r = await uploadAction('connect', { code });
+    } catch (err) {
+      if (err.status !== 409) throw err;
+      if (!confirm('This PC is connected to another account. Switch to the new one? Its paid uploads stop applying to this PC.')) return;
+      r = await uploadAction('connect', { code, switch: true });
+    }
     $('up-code').value = '';
-    upMsg(`Connected. The account has ${count(paid)} paid uploads.`);
+    const g = r.backfill;
+    upMsg(g ? `Backfill code added: ${g.calls.map(callName).join(', ')} QSOs before ${day(g.qso_before)}, ${count(g.remaining)} uploads.`
+      : `Connected. The account has ${count(r.paid ?? 0)} paid uploads.`);
   } catch (err) {
     upMsg(err.message, true);
   } finally {
@@ -1138,7 +1169,7 @@ $('up-backfill').onclick = async () => {
     upMsg(err.message, true);
   }
 };
-$('up-disconnect').onclick = () => newKey('Disconnect this PC from its account? Clips still upload, as a PC without an account. Connecting again needs a registration code.');
+$('up-disconnect').onclick = () => newKey('Disconnect this PC from its account? Clips still upload, as a PC without an account. Connecting again needs a registration code, and backfill codes entered on this PC must be entered again.');
 $('up-reconnect').onclick = () => newKey("This PC's upload key is no longer valid. Make a new one? If this PC was connected to an account, connect it again with a registration code.");
 
 pollStatus();

@@ -47,7 +47,7 @@ impl Answer {
 #[derive(Clone, Debug)]
 pub struct Seen {
     pub method: String,
-    /// `installs`, `me`, `put`, `check`, `redeem`, `buy`, `revoke` or `other`.
+    /// `installs`, `me`, `put`, `check`, `assess`, `redeem`, `buy`, `revoke` or `other`.
     pub route: &'static str,
     pub path: String,
     /// Lower-case names.
@@ -74,6 +74,23 @@ pub struct State {
     next_key: u32,
     /// Files the site holds: name → sha256.
     files: HashMap<String, String>,
+    /// Codes the site knows: `Code::account` for a registration code, else a backfill grant.
+    pub codes: HashMap<String, Code>,
+    /// The account this PC is on, by the codes' account names.
+    pub account: Option<String>,
+    /// Backlogs larger than this get `contact_needed` (with metering on).
+    pub threshold: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum Code {
+    Account { name: String, paid: u64 },
+    Backfill(Value),
+}
+
+/// A backfill grant as the site shows it.
+pub fn grant(calls: &[&str], qso_before: i64, remaining: u64) -> Value {
+    json!({ "calls": calls, "qso_before": qso_before, "remaining": remaining, "expires_at": unix_now() + 90 * 86400 })
 }
 
 pub struct FakeServer {
@@ -91,6 +108,9 @@ pub fn me(on: bool, starts_at: i64, free: Value, account: Value) -> Value {
         "install": { "key_id": "k", "label": "TEST-PC", "connected": !account.is_null() },
         "account": account,
         "free": free,
+        "free_per_year": 1000,
+        "free_caps": {},
+        "backfills": [],
         "max_bytes": 512000,
         "metering": { "on": on, "starts_at": starts_at },
         "server_time": unix_now(),
@@ -106,6 +126,7 @@ fn route(method: &str, path: &str) -> &'static str {
         ("POST", "/v1/installs") => "installs",
         ("GET", "/v1/me") => "me",
         ("POST", "/v1/recordings/check") => "check",
+        ("POST", "/v1/backfill/assess") => "assess",
         ("PUT", p) if p.starts_with("/v1/recordings/") => "put",
         ("POST", "/v1/redeem") => "redeem",
         ("POST", "/v1/buy-link") => "buy",
@@ -120,7 +141,13 @@ impl FakeServer {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(State {
             me: me(false, unix_now() + 30 * 86400, json!({}), Value::Null),
-            left: json!({ "call": "k3it", "free": 1000, "paid": 0 }),
+            left: json!({ "call": "k3it", "free": 1000, "paid": 0, "backfill": 0 }),
+            codes: HashMap::from([
+                ("QSO-AAAA-BBBB-CCCC".into(), Code::Account { name: "first".into(), paid: 2500 }),
+                ("QSO-OTHR-ACCT-0001".into(), Code::Account { name: "second".into(), paid: 100 }),
+                ("QSO-BACK-FILL-0001".into(), Code::Backfill(grant(&["k3it"], unix_now(), 50_000))),
+            ]),
+            threshold: 20_000,
             ..State::default()
         }));
         let st = Arc::clone(&state);
@@ -269,31 +296,67 @@ fn default_answer(
             if headers.get("x-content-sha256") != Some(&sha) {
                 return Answer::error(400, "hash-mismatch");
             }
+            let counted = if s.me["metering"]["on"] == true { "free" } else { "none" };
             match s.files.get(&name) {
-                Some(have) if *have == sha => {
-                    Answer::new(200, json!({ "status": "already-indexed", "basename": name, "left": s.left }))
-                }
+                Some(have) if *have == sha => Answer::new(
+                    200,
+                    json!({ "status": "already-indexed", "basename": name, "counted": "none", "left": s.left }),
+                ),
                 Some(_) => Answer::error(409, "conflict"),
-                None => Answer::new(201, json!({ "status": "indexed", "basename": name, "left": s.left })),
+                None => Answer::new(
+                    201,
+                    json!({ "status": "indexed", "basename": name, "counted": counted, "left": s.left }),
+                ),
             }
         }
         "check" => {
+            // Present only with the same contents; another file under the name is in no list.
             let v: Value = serde_json::from_slice(body).unwrap_or_default();
-            let (mut present, mut conflict) = (vec![], vec![]);
+            let (mut present, mut invalid) = (vec![], vec![]);
             for item in v["items"].as_array().into_iter().flatten() {
                 let name = item["basename"].as_str().unwrap_or_default().to_ascii_lowercase();
-                match s.files.get(&name) {
-                    Some(h) if Some(h.as_str()) == item["sha256"].as_str() => present.push(name),
-                    Some(_) => conflict.push(name),
-                    None => {}
+                let sha = item["sha256"].as_str().unwrap_or_default();
+                if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    invalid.push(name);
+                } else if s.files.get(&name).is_some_and(|h| h == sha) {
+                    present.push(name);
                 }
             }
-            Answer::new(200, json!({ "present": present, "conflict": conflict, "invalid": [] }))
+            Answer::new(200, json!({ "present": present, "conflict": [], "invalid": invalid }))
+        }
+        "assess" => {
+            let v: Value = serde_json::from_slice(body).unwrap_or_default();
+            let missing = v["missing"].as_u64().unwrap_or_default();
+            let needed = s.me["metering"]["on"] == true && missing > s.threshold;
+            let contact =
+                json!({ "email": "author@example.test", "subject": "Backfill code", "body": "Hello,\nplease." });
+            Answer::new(200, json!({ "threshold": s.threshold, "contact_needed": needed, "contact": contact }))
         }
         "redeem" => {
-            s.me["account"] = json!({ "paid": 2500, "packs": [] });
-            s.me["install"]["connected"] = json!(true);
-            Answer::new(200, json!({ "account": { "paid": 2500 } }))
+            let v: Value = serde_json::from_slice(body).unwrap_or_default();
+            let code = v["code"].as_str().unwrap_or_default().trim().to_ascii_uppercase();
+            let switch = v["switch"] == true;
+            match s.codes.get(&code).cloned() {
+                None => Answer::error(404, "invalid-code"),
+                Some(Code::Account { name, .. }) if s.account.as_ref().is_some_and(|a| *a != name) && !switch => {
+                    Answer::error(409, "other-account")
+                }
+                Some(Code::Account { name, paid }) => {
+                    s.account = Some(name);
+                    s.me["account"] = json!({ "paid": paid, "packs": [] });
+                    s.me["install"]["connected"] = json!(true);
+                    Answer::new(200, json!({ "account": { "paid": paid }, "backfills": s.me["backfills"] }))
+                }
+                Some(Code::Backfill(g)) => {
+                    s.me["backfills"].as_array_mut().unwrap().push(g.clone());
+                    let account = if s.me["account"].is_null() {
+                        Value::Null
+                    } else {
+                        json!({ "paid": s.me["account"]["paid"] })
+                    };
+                    Answer::new(200, json!({ "account": account, "backfill": g, "backfills": s.me["backfills"] }))
+                }
+            }
         }
         "buy" => Answer::new(200, json!({ "url": format!("{base}/buy?t=token") })),
         "revoke" => {

@@ -28,6 +28,30 @@ pub struct Left {
     pub free: u64,
     /// The account's paid uploads; 0 without an account.
     pub paid: u64,
+    /// Left in the backfill code covering this QSO (else the call's soonest-expiring one); 0
+    /// without one.
+    pub backfill: u64,
+}
+
+/// A backfill code that applies to this computer: uploads of older QSOs that count against it
+/// instead of the yearly free uploads or paid ones.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Grant {
+    /// Base calls it covers, lower case with `/` written as `-`.
+    pub calls: Vec<String>,
+    /// Covers QSOs before this (Unix seconds), by the time in the file name.
+    pub qso_before: i64,
+    pub remaining: u64,
+    /// Unix seconds.
+    pub expires_at: i64,
+}
+
+impl Grant {
+    /// Whether an upload of `call`'s QSO at `qso_time` counts against this code.
+    pub fn covers(&self, base_call: &str, qso_time: Option<i64>) -> bool {
+        self.calls.iter().any(|c| c == base_call) && qso_time.is_some_and(|t| t < self.qso_before)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,23 +95,83 @@ pub struct Me {
     pub install: Install,
     pub account: Option<Account>,
     /// Free uploads left this year per callsign this computer (or its account) has used. A call
-    /// not listed has the full yearly amount.
+    /// not listed has its full yearly amount (`free_caps`, else `free_per_year`).
     pub free: BTreeMap<String, u64>,
+    /// The free uploads per callsign per year; `None` from a server that does not say.
+    pub free_per_year: Option<u64>,
+    /// Calls with a yearly amount of their own.
+    pub free_caps: BTreeMap<String, u64>,
+    /// Backfill codes that apply to this computer.
+    pub backfills: Vec<Grant>,
     pub max_bytes: Option<u64>,
     pub metering: Metering,
     /// Unix seconds.
     pub server_time: i64,
 }
 
+impl Me {
+    /// The full yearly free amount for a base call.
+    pub fn free_cap(&self, call: &str) -> Option<u64> {
+        self.free_caps.get(call).copied().or(self.free_per_year)
+    }
+
+    /// Free uploads left this year for a base call.
+    pub fn free_left(&self, call: &str) -> Option<u64> {
+        self.free.get(call).copied().or_else(|| self.free_cap(call))
+    }
+}
+
 /// `POST /v1/recordings/check`: which of the files the site already has.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Checked {
-    /// Lower-case names of files the site has, with the same contents.
+    /// Lower-case names of files the site already has.
     pub present: Vec<String>,
-    /// Names the site has with different contents.
+    /// Names the site has with different contents (older servers only; now their upload is
+    /// refused instead).
     pub conflict: Vec<String>,
     pub invalid: Vec<String>,
+}
+
+/// `POST /v1/redeem`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Redeemed {
+    /// This computer's account afterwards (paid uploads only).
+    pub account: Option<Account>,
+    /// Set when the code was a backfill code.
+    pub backfill: Option<Grant>,
+    pub backfills: Vec<Grant>,
+}
+
+/// Who to write to for a backfill code, and the prepared message.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Contact {
+    pub email: String,
+    pub subject: String,
+    pub body: String,
+}
+
+impl Contact {
+    /// A `mailto:` link with the subject and body filled in.
+    pub fn mailto(&self) -> String {
+        format!(
+            "mailto:{}?subject={}&body={}",
+            encode_keep(&self.email, b"@"),
+            encode(&self.subject),
+            encode(&self.body.replace('\n', "\r\n"))
+        )
+    }
+}
+
+/// `POST /v1/backfill/assess`: the site's view of a backlog of older recordings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Assessed {
+    pub threshold: u64,
+    pub contact_needed: bool,
+    pub contact: Option<Contact>,
 }
 
 /// Why a call did not succeed, sorted by what to do about it.
@@ -105,6 +189,8 @@ pub enum Fail {
     Wait { secs: u64, code: String },
     /// The site has a different file under this name (409).
     Conflict,
+    /// A registration code of another account than this computer's (409): only on request.
+    OtherAccount,
     /// The file did not arrive as sent (hash or length mismatch): send it again.
     Mismatch(String),
     /// Refused for good, with the site's error code.
@@ -120,6 +206,7 @@ impl std::fmt::Display for Fail {
             Fail::NoCredits(_) => f.write_str("no uploads left"),
             Fail::Wait { secs, code } => write!(f, "{code}, retry in {secs} s"),
             Fail::Conflict => f.write_str("the site has a different file under this name"),
+            Fail::OtherAccount => f.write_str("this PC is connected to another account"),
             Fail::Mismatch(code) | Fail::Refused { code, .. } => f.write_str(code),
         }
     }
@@ -141,6 +228,7 @@ pub fn classify(status: u16, body: &str, retry_after: Option<&str>) -> Result<Va
         (401, _) => Fail::InvalidKey,
         (402, _) => Fail::NoCredits(serde_json::from_value(v["left"].clone()).ok()),
         (403, "account-disabled") => Fail::Disabled,
+        (409, "other-account") => Fail::OtherAccount,
         (409, _) => Fail::Conflict,
         (429, _) => Fail::Wait { secs: wait(60), code: if code.is_empty() { "rate-limited".into() } else { code } },
         (503, _) if !code.is_empty() || retry_after.is_some() => {
@@ -192,9 +280,15 @@ fn read<T: DeserializeOwned>(v: Value) -> Result<T, Fail> {
 
 /// Percent-encodes everything but unreserved characters, for a path segment.
 fn encode(s: &str) -> String {
+    encode_keep(s, b"")
+}
+
+/// `encode`, also keeping these characters.
+fn encode_keep(s: &str, keep: &[u8]) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            b if keep.contains(&b) => (b as char).to_string(),
             _ => format!("%{b:02X}"),
         })
         .collect()
@@ -300,10 +394,27 @@ impl Client {
         read(self.post("/v1/recordings/check", json!({ "items": items }))?)
     }
 
-    /// Connects this computer to the account of a registration code. Returns its paid uploads.
-    pub fn redeem(&self, code: &str) -> Result<u64, Fail> {
-        let v = self.post("/v1/redeem", json!({ "code": code }))?;
-        Ok(v["account"]["paid"].as_u64().unwrap_or_default())
+    /// Enters a registration code (this computer joins its account; `switch` to leave another
+    /// account for it) or a backfill code (added to this computer).
+    pub fn redeem(&self, code: &str, switch: bool) -> Result<Redeemed, Fail> {
+        let body = if switch { json!({ "code": code, "switch": true }) } else { json!({ "code": code }) };
+        read(self.post("/v1/redeem", body)?)
+    }
+
+    /// Tells the site about a backlog of older recordings. `None` from a server without this.
+    pub fn assess(
+        &self,
+        missing: u64,
+        calls: &BTreeMap<String, u64>,
+        oldest: Option<i64>,
+        newest: Option<i64>,
+    ) -> Result<Option<Assessed>, Fail> {
+        let body = json!({ "missing": missing, "calls": calls, "oldest": oldest, "newest": newest });
+        match self.post("/v1/backfill/assess", body) {
+            Ok(v) => read(v).map(Some),
+            Err(Fail::Offline(e)) if e.starts_with("HTTP 404") => Ok(None),
+            Err(f) => Err(f),
+        }
     }
 
     /// Revokes this computer's key.
@@ -369,9 +480,10 @@ mod tests {
             (413, "<html>too big</html>".into(), None, Err(Fail::Refused { status: 413, code: "HTTP 413".into() })),
             (404, err(404, "invalid-code"), None, Err(Fail::Refused { status: 404, code: "invalid-code".into() })),
             (409, err(409, "conflict"), None, Err(Fail::Conflict)),
+            (409, err(409, "other-account"), None, Err(Fail::OtherAccount)),
             (401, err(401, "invalid-key"), None, Err(Fail::InvalidKey)),
             (403, err(403, "account-disabled"), None, Err(Fail::Disabled)),
-            (402, left.into(), None, Err(Fail::NoCredits(Some(Left { call: "k3it".into(), free: 0, paid: 0 })))),
+            (402, left.into(), None, Err(Fail::NoCredits(Some(Left { call: "k3it".into(), ..Left::default() })))),
             (429, err(429, "rate-limited"), Some("7"), Err(Fail::Wait { secs: 7, code: "rate-limited".into() })),
             (429, String::new(), None, Err(Fail::Wait { secs: 60, code: "rate-limited".into() })),
             (
@@ -393,12 +505,37 @@ mod tests {
     }
 
     #[test]
+    fn older_and_newer_answers_both_read() {
+        let old = json!({ "install": {"connected": false}, "account": null, "free": {"k3it": 900},
+            "metering": {"on": true, "starts_at": 1}, "server_time": 2 });
+        let me: Me = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            (me.free_per_year, me.backfills.len(), me.free_left("k3it"), me.free_left("w1aw")),
+            (None, 0, Some(900), None)
+        );
+        let new = json!({ "free": {"k3it": 900}, "free_per_year": 1000, "free_caps": {"n1mm": 5000},
+            "backfills": [{"calls": ["k3it"], "qso_before": 100, "remaining": 7, "expires_at": 200}] });
+        let me: Me = serde_json::from_value(new).unwrap();
+        assert_eq!(
+            (me.free_left("k3it"), me.free_left("n1mm"), me.free_left("w1aw")),
+            (Some(900), Some(5000), Some(1000))
+        );
+        assert!(me.backfills[0].covers("k3it", Some(99)) && !me.backfills[0].covers("k3it", Some(100)));
+        assert!(!me.backfills[0].covers("k3it", None) && !me.backfills[0].covers("w1aw", Some(1)));
+        let l: Left = serde_json::from_str(r#"{"call":"k3it","free":3,"paid":0}"#).unwrap();
+        assert_eq!(l.backfill, 0, "missing fields mean none");
+    }
+
+    #[test]
     fn names_are_encoded_and_test_servers_kept_apart() {
         assert_eq!(
             encode("ut0um_de_k3it_x_cw_20260101_000000z_3.5mhz_2.mp3"),
             "ut0um_de_k3it_x_cw_20260101_000000z_3.5mhz_2.mp3"
         );
         assert_eq!(encode("a b/c+é"), "a%20b%2Fc%2B%C3%A9");
+        let c =
+            Contact { email: "a@b.test".into(), subject: "Code: K3IT, 2 QSOs".into(), body: "Hi,\nme & you".into() };
+        assert_eq!(c.mailto(), "mailto:a@b.test?subject=Code%3A%20K3IT%2C%202%20QSOs&body=Hi%2C%0D%0Ame%20%26%20you");
         assert_eq!(suffix(SERVER), "");
         assert_eq!(suffix("https://qsorder-upload.hamradiomap.com/"), "");
         assert_eq!(suffix("http://localhost:8787"), "-localhost_8787");

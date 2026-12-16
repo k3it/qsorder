@@ -73,7 +73,8 @@ struct Args {
     /// Cap the upload speed, in kbit/s (for shared links) [default: no cap].
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     upload_max_kbps: Option<u32>,
-    /// Connect this PC to an account with a registration code (used once, never saved).
+    /// Enter a registration code (connects this PC to an account) or a backfill code (used
+    /// once, never saved).
     #[arg(long, value_name = "CODE")]
     registration_code: Option<String>,
     /// Also upload the older QSO recordings in this folder that the site does not have yet.

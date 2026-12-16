@@ -147,9 +147,14 @@ pub fn start(
         let u = Arc::clone(u);
         let e = Arc::clone(&engine);
         thread::spawn(move || {
-            if let Err(err) = u.connect(&code) {
-                e.log(Level::Error, format!("registration code: {err}"), None);
-            }
+            let text = match u.connect(&code, false) {
+                Ok(_) => return,
+                Err(upload::CodeFail::OtherAccount) => {
+                    "this PC is connected to another account; enter the code in Share QSOs to switch".to_owned()
+                }
+                Err(upload::CodeFail::Text(t)) => t,
+            };
+            e.log(Level::Error, format!("code: {text}"), None);
         });
     }
     if let (Some(u), Some(dir)) = (&uploader, upload_args.backfill)

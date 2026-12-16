@@ -8,7 +8,7 @@ use crate::{
     engine::{Engine, lock},
     live,
     ring::Frame,
-    upload::Uploader,
+    upload::{CodeFail, Uploader},
     waterfall,
 };
 use serde::Serialize;
@@ -328,9 +328,18 @@ impl Gui {
             "connect" => {
                 let code = body["code"].as_str().unwrap_or_default();
                 if code.trim().is_empty() {
-                    return Err((400, "Enter the registration code.".into()));
+                    return Err((400, "Enter a code.".into()));
                 }
-                u.connect(code).map(|paid| json!({ "paid": paid })).map_err(|e| (400, e))
+                let switch = body["switch"].as_bool().unwrap_or(false);
+                match u.connect(code, switch) {
+                    Ok(r) => Ok(json!({
+                        "paid": r.account.map(|a| a.paid),
+                        "backfill": r.backfill,
+                    })),
+                    // The page asks before switching, then sends the code again with `switch`.
+                    Err(CodeFail::OtherAccount) => Err((409, "other-account".into())),
+                    Err(CodeFail::Text(e)) => Err((400, e)),
+                }
             }
             "disconnect" => u.disconnect().map(|()| json!({})).map_err(|e| (500, format!("{e:#}"))),
             "backfill" => {

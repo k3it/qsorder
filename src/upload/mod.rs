@@ -14,7 +14,7 @@ pub mod queue;
 
 use crate::engine::{Engine, Level, lock};
 use chrono::{DateTime, Datelike, TimeZone, Utc};
-use client::{Account, Client, Fail, Left, Me};
+use client::{Account, Client, Fail, Grant, Left, Me, Redeemed};
 use credentials::Credentials;
 use queue::{Job, Queue, State};
 use serde::Serialize;
@@ -162,6 +162,8 @@ pub struct Status {
     pub left: Option<Left>,
     pub free: BTreeMap<String, u64>,
     pub account: Option<Account>,
+    /// Backfill codes that apply to this computer.
+    pub backfills: Vec<Grant>,
     /// The status line: "All uploaded", "Offline, retrying in 5 min"…
     pub state: String,
     /// "Unlimited until 1 January 2027" or "1,742 left"; `None` when not known.
@@ -479,7 +481,10 @@ impl Uploader {
         }
         st.me_wanted = false;
         st.last_error = None;
-        if !me.metering.on {
+        // Older servers do not say the yearly amount; before metering their counts are full.
+        if me.free_per_year.is_some() {
+            st.full_free = me.free_per_year;
+        } else if !me.metering.on {
             st.full_free = me.free.values().copied().max().or(st.full_free);
         }
         // Ask again when metering starts, or else when the next year (UTC) begins, a few
@@ -626,7 +631,8 @@ impl Uploader {
                 st.backoff = None;
                 st.last_error = None;
                 if let Some(l) = left {
-                    if !metering_on_st(&st, Instant::now()) {
+                    let said = st.me.as_ref().is_some_and(|m| m.free_per_year.is_some());
+                    if !said && !metering_on_st(&st, Instant::now()) {
                         st.full_free = Some(l.free.max(st.full_free.unwrap_or(0)));
                     }
                     st.left = Some(l);
@@ -752,6 +758,7 @@ impl Uploader {
             left: st.left.clone(),
             free: me.map(|m| m.free.clone()).unwrap_or_default(),
             account: me.and_then(|m| m.account.clone()),
+            backfills: me.map(|m| m.backfills.clone()).unwrap_or_default(),
             state,
             limits,
             limits_detail,
@@ -766,14 +773,20 @@ impl Uploader {
         self.queue.state_of(path)
     }
 
-    /// Connects this computer to the account of a registration code. Returns its paid uploads.
-    pub fn connect(&self, code: &str) -> Result<u64, String> {
-        let paid = self.client().and_then(|c| c.redeem(code.trim())).map_err(|f| match f {
-            Fail::Refused { code, .. } if code == "invalid-code" => "That code is not valid.".to_owned(),
-            Fail::Wait { .. } => "Too many tries. Wait an hour and try again.".to_owned(),
-            Fail::Offline(e) => format!("The site could not be reached ({e})."),
-            Fail::InvalidKey => "This PC's key is no longer valid: disconnect this PC, then try again.".to_owned(),
-            f => f.to_string(),
+    /// Enters a registration code (this computer joins its account) or a backfill code (added to
+    /// this computer). A registration code of another account than this computer's is refused
+    /// with `CodeFail::OtherAccount` unless `switch` is set.
+    pub fn connect(&self, code: &str, switch: bool) -> Result<Redeemed, CodeFail> {
+        let r = self.client().and_then(|c| c.redeem(code.trim(), switch)).map_err(|f| match f {
+            Fail::OtherAccount => CodeFail::OtherAccount,
+            Fail::Refused { code, .. } if code == "invalid-code" => CodeFail::Text("That code is not valid.".into()),
+            Fail::Wait { .. } => CodeFail::Text("Too many tries. Wait an hour and try again.".into()),
+            Fail::Offline(e) => CodeFail::Text(format!("The site could not be reached ({e}).")),
+            Fail::Disabled => CodeFail::Text("The account of this code is disabled.".into()),
+            Fail::InvalidKey => {
+                CodeFail::Text("This PC's key is no longer valid: disconnect this PC, then try again.".into())
+            }
+            f => CodeFail::Text(f.to_string()),
         })?;
         let mut st = lock(&self.st);
         st.me_wanted = true;
@@ -781,9 +794,18 @@ impl Uploader {
             st.blocked = None;
         }
         drop(st);
-        self.log(Level::Info, "upload: this PC is now connected to an account".into());
+        let text = match &r.backfill {
+            Some(g) => format!(
+                "upload: backfill code added: {} QSOs before {}, {} left",
+                g.calls.iter().map(|c| display_call(c)).collect::<Vec<_>>().join(", "),
+                utc_date(g.qso_before),
+                thousands(g.remaining)
+            ),
+            None => "upload: this PC is now connected to an account".into(),
+        };
+        self.log(Level::Info, text);
         self.poke();
-        Ok(paid)
+        Ok(r)
     }
 
     /// Revokes this computer's key (if the site can be reached) and forgets it. The next upload
@@ -860,13 +882,22 @@ fn metering_on_st(st: &Inner, now: Instant) -> bool {
     st.me.as_ref().is_some_and(|me| metering_on(me, st.me_at, now))
 }
 
-/// Whether `/v1/me` shows uploads left for this station.
+/// Why a code was not taken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodeFail {
+    /// A registration code of another account: ask before switching.
+    OtherAccount,
+    Text(String),
+}
+
+/// Whether `/v1/me` shows uploads left for this station (backfill codes included: older
+/// recordings in the queue may be covered by one).
 fn has_room(me: &Me, left: Option<&Left>, metering: bool) -> bool {
-    if !metering || me.account.as_ref().is_some_and(|a| a.paid > 0) {
+    if !metering || me.account.as_ref().is_some_and(|a| a.paid > 0) || me.backfills.iter().any(|g| g.remaining > 0) {
         return true;
     }
     match left.map(|l| l.call.as_str()).filter(|c| !c.is_empty()) {
-        Some(call) => me.free.get(call).is_none_or(|n| *n > 0),
+        Some(call) => me.free_left(call).is_none_or(|n| n > 0),
         None => me.free.is_empty() || me.free.values().any(|n| *n > 0),
     }
 }
@@ -886,11 +917,12 @@ mod tests {
             max_bytes: Some(512_000),
             metering: Metering { on, starts_at: JAN_2027 },
             server_time: JAN_2027 - 86400,
+            ..Me::default()
         }
     }
 
     fn left(call: &str, free: u64, paid: u64) -> Left {
-        Left { call: call.into(), free, paid }
+        Left { call: call.into(), free, paid, backfill: 0 }
     }
 
     fn lines(me: Option<&Me>, l: Option<&Left>, metering_on: bool) -> (Option<String>, Option<String>) {
@@ -950,6 +982,10 @@ mod tests {
         assert!(has_room(&me(true, &[("k3it", 0)], Some(Account { paid: 100, packs: vec![] })), Some(&l), true));
         assert!(has_room(&me(true, &[("k3it", 1000)], None), Some(&l), true), "a new year");
         assert!(has_room(&me(true, &[], None), Some(&l), true), "not listed: the full amount");
+        let capped = Me { free_per_year: Some(1000), free_caps: [("k3it".into(), 0)].into(), ..me(true, &[], None) };
+        assert!(!has_room(&capped, Some(&l), true), "a yearly amount of its own");
+        let grant = Grant { calls: vec!["k3it".into()], qso_before: JAN_2027, remaining: 5, expires_at: 0 };
+        assert!(has_room(&Me { backfills: vec![grant], ..capped }, Some(&l), true), "a backfill code");
     }
 
     #[test]
