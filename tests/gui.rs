@@ -141,9 +141,11 @@ fn other_computers_cannot_act() {
             .unwrap();
         assert_eq!(r.status().as_u16(), 403, "{action}");
     }
-    // They may watch: the status carries the upload state, without the key.
+    // They may watch: the sharing light and the count, nothing about the account.
     let r = s.agent.get(format!("{}/api/status?key=remotekey123", s.url)).header("X-Forwarded-For", "192.0.2.7").call();
-    let body = r.unwrap().body_mut().read_to_string().unwrap();
-    assert!(body.contains("\"upload\":{"));
+    let body: Value = serde_json::from_str(&r.unwrap().body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(body["upload"], json!({ "enabled": false, "light": "off", "shared": 0 }));
+    assert_eq!(s.status()["upload"]["light"], "off", "this computer sees it all");
+    assert!(s.status()["upload"]["limits"].is_null());
     assert!(s.server.state().seen.is_empty(), "nothing reached the site");
 }

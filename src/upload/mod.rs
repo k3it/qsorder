@@ -111,10 +111,28 @@ struct Inner {
     announced: bool,
 }
 
+/// The sharing light in the GUI's top bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Light {
+    /// Uploads are off in the settings.
+    #[default]
+    Off,
+    /// On, and the site has not been asked anything yet (nothing to send).
+    On,
+    /// On, and the site answered last time.
+    Live,
+    /// Offline, or the site asked to wait: clips are kept and go out later.
+    Waiting,
+    /// Stopped until the user acts (no uploads left, reconnect, account disabled).
+    Stopped,
+}
+
 /// A snapshot for the GUI. Never holds the key.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Status {
     pub enabled: bool,
+    pub light: Light,
     pub has_key: bool,
     /// Connected to an account; `None` until the site has answered.
     pub connected: Option<bool>,
@@ -123,6 +141,8 @@ pub struct Status {
     pub conflict: usize,
     pub rejected: usize,
     pub done_today: usize,
+    /// QSO clips this computer has shared, ever.
+    pub shared: usize,
     pub blocked: Option<Blocked>,
     pub paused_secs: Option<u64>,
     pub paused_code: Option<String>,
@@ -663,6 +683,17 @@ impl Uploader {
         let on = st.me.as_ref().map(|_| metering_on_st(&st, now));
         let paused = st.paused.as_ref().filter(|(u, _)| *u > now);
         let retry = st.backoff.map(|(_, u)| u.saturating_duration_since(now));
+        let light = if !st.enabled {
+            Light::Off
+        } else if st.blocked.is_some() {
+            Light::Stopped
+        } else if paused.is_some() || retry.is_some() {
+            Light::Waiting
+        } else if st.me.is_some() {
+            Light::Live
+        } else {
+            Light::On
+        };
         let state = if !st.enabled {
             "Off".to_owned()
         } else if let Some(b) = st.blocked {
@@ -687,6 +718,7 @@ impl Uploader {
         };
         Status {
             enabled: st.enabled,
+            light,
             has_key: st.has_key,
             connected: me.map(|m| m.install.connected),
             queued: c.pending,
@@ -694,6 +726,7 @@ impl Uploader {
             conflict: c.conflict,
             rejected: c.rejected,
             done_today: c.done_today,
+            shared: c.done,
             blocked: st.blocked,
             paused_secs: paused.map(|(u, _)| (*u - now).as_secs()),
             paused_code: paused.map(|(_, c)| c.clone()),

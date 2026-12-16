@@ -6,7 +6,7 @@ use qsorder::{
     config::Config,
     engine::Engine,
     ring::Ring,
-    upload::{Blocked, Options, Status, Timing, Uploader, queue::State},
+    upload::{Blocked, Light, Options, Status, Timing, Uploader, queue::State},
 };
 use serde_json::json;
 use std::{
@@ -108,7 +108,8 @@ fn uploads_a_clip_and_reports_what_is_left() {
     until("the status", || status(&u).left.is_some());
     let st = status(&u);
     assert_eq!(st.left.as_ref().map(|l| (l.call.as_str(), l.free, l.paid)), Some(("k3it", 1000, 0)));
-    assert_eq!((st.queued, st.done_today, st.state.as_str()), (0, 1, "All uploaded"));
+    assert_eq!((st.queued, st.done_today, st.shared, st.state.as_str()), (0, 1, 1, "All uploaded"));
+    assert_eq!(st.light, Light::Live);
     assert_eq!(st.metering_on, Some(false));
     assert!(st.limits.unwrap().starts_with("Unlimited until "));
     assert!(!serde_json::to_string(&status(&u)).unwrap().contains("qsk_"), "the key never reaches the status");
@@ -144,6 +145,7 @@ fn out_of_uploads_blocks_until_the_site_shows_room() {
     u.enqueue(&clip, true);
     until("the block", || status(&u).blocked == Some(Blocked::NoCredits));
     assert_eq!(status(&u).state, "Out of uploads: Buy more");
+    assert_eq!(status(&u).light, Light::Stopped);
     assert_eq!(status(&u).limits.as_deref(), Some("0 left"));
     thread::sleep(Duration::from_millis(300));
     assert_eq!(s.server.seen("put").len(), 1, "nothing is sent while blocked");

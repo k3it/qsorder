@@ -180,7 +180,15 @@ impl Gui {
                     "restarting": self.restarting.load(Ordering::SeqCst),
                     "exiting": self.exiting.load(Ordering::SeqCst),
                     "events": self.engine.events_since(number("since")),
-                    "upload": self.uploader.as_ref().map(|u| u.status()),
+                    "upload": self.uploader.as_ref().map(|u| {
+                        let s = u.status();
+                        // Other computers see the sharing light and the count, not the account.
+                        if remote {
+                            json!({ "enabled": s.enabled, "light": s.light, "shared": s.shared })
+                        } else {
+                            json!(s)
+                        }
+                    }),
                     "upload_states": self.upload_states(),
                 })))
             }

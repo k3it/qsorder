@@ -59,7 +59,7 @@ button, input, select { font: inherit; color: inherit; }
 #lan { display: inline-flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
 #lan #url { overflow: hidden; text-overflow: ellipsis; min-width: 6ch; }
 #lan .btn { flex: none; }
-.warpcenter > :not(#conn, #lan, .grow) { flex: none; }
+.warpcenter > :not(#conn, #lan, #share, .grow) { flex: none; }
 #lan .btn { min-height: 22px; padding: 0 8px; font-weight: 600; }
 body:not(.remote) .remote-only { display: none !important; }
 #listen svg { width: 16px; height: 16px; }
@@ -69,7 +69,7 @@ body:not(.remote) .remote-only { display: none !important; }
 :root[data-theme="dark"] #url { color: #8bb8f5; }
 #tab svg, #cfg svg { width: 18px; height: 18px; }
 #tab, #cfg, #theme { padding-inline: 7px; }
-#cfg[aria-expanded="true"] { border-color: var(--lo-2) var(--hi) var(--hi) var(--lo-2); box-shadow: inset 1px 1px 0 var(--lo); background: var(--face-2); }
+#cfg[aria-expanded="true"], #share[aria-expanded="true"] { border-color: var(--lo-2) var(--hi) var(--hi) var(--lo-2); box-shadow: inset 1px 1px 0 var(--lo); background: var(--face-2); }
 #conn.bad { color: var(--danger); font-weight: 700; }
 #theme svg, #exit svg { width: 16px; height: 16px; }
 @media (max-width: 900px) { #lan { display: none; } }
@@ -86,13 +86,13 @@ body:not(.remote) .remote-only { display: none !important; }
 #console #clips { flex: 2 1 142px; height: auto; min-height: 60px; }
 #console #log { flex: 1 1 90px; height: auto; min-height: 48px; }
 
-/* Config: a window over the console, opened with the gear button. */
-#settings {
+/* Config and Share: windows over the console, opened from the top bar, one at a time. */
+#settings, #share-win {
   position: fixed; z-index: 4; top: 52px; right: 10px; width: min(380px, calc(100vw - 20px));
   max-height: calc(100vh - 62px); display: flex; flex-direction: column; box-shadow: 4px 4px 0 rgba(0,0,0,.35);
 }
-#settings:focus { outline: none; }
-#settings > form { flex: 1 1 auto; min-height: 0; overflow: auto; }
+#settings:focus, #share-win:focus { outline: none; }
+#settings > form, #share-win > .body { flex: 1 1 auto; min-height: 0; overflow: auto; }
 .win { background: var(--face); min-width: 0; }
 .title {
   display: flex; align-items: center; gap: 8px; min-height: 23px; padding: 2px 4px 2px 8px;
@@ -190,9 +190,20 @@ legend { padding: 0 5px; font-weight: 700; color: var(--accent); }
 #up .hint.warn { color: var(--warn); font-weight: 600; }
 #up .hint.error { color: var(--danger); }
 #up-on-row { font-weight: 600; }
+#up-shared { font-weight: 600; }
 #up-detail { font-size: 12px; }
 #up .row .input { min-height: 26px; }
-#upline { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The sharing light in the top bar: opens Share; on other computers, just the light. */
+#share { flex: 0 1 auto; min-width: 0; max-width: 48vw; padding-inline: 8px; }
+#share > span { overflow: hidden; text-overflow: ellipsis; }
+#share .dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--dim); border: 1px solid var(--lo-2); }
+#share[data-light="on"] .dot { background: var(--accent); }
+#share[data-light="live"] .dot { background: var(--ok); }
+#share[data-light="waiting"] .dot { background: var(--focus); }
+#share[data-light="stopped"] .dot { background: var(--danger); }
+#share-count { font-weight: 400; color: var(--dim); }
+.remote #share { border-color: transparent; box-shadow: none; background: none; cursor: default; }
+@media (max-width: 760px) { #share-count { display: none; } }
 .badge.up { background: none; border: 1px solid var(--lo); }
 .badge.up.done { border-color: var(--ok); color: var(--ok); }
 .badge.up.failed { border-color: var(--warn); color: var(--warn); }
@@ -225,6 +236,7 @@ systemDark.onchange = applyTheme;
   <span id="listen-state" class="dim remote-only" role="status"></span>
   <span class="grow"></span>
   <span id="clock" class="mono"></span>
+  <button id="share" class="btn" type="button" data-light="off" aria-expanded="false" aria-controls="share-win" hidden><span class="dot" aria-hidden="true"></span><span id="share-text">Sharing off</span><span id="share-count"></span></button>
   <button id="tab" class="btn local-only" title="Open in browser: qsorder moves to a browser tab, this window goes to the tray and recording carries on" aria-label="Open in browser" hidden><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v6H4V6h6"/></svg></button>
   <button id="cfg" class="btn local-only" title="Config" aria-label="Config" aria-expanded="false" aria-controls="settings"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 11-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 11-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 110-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 112.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 114 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 112.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 110 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg></button>
   <button id="theme" class="btn" title="Switch between light and dark" aria-label="Switch between light and dark">
@@ -251,7 +263,7 @@ systemDark.onchange = applyTheme;
         <button id="record" class="btn" title="Save the audio in the buffer now"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 11A8.6 8.6 0 005.6 6.2L3 9M3 3.5V9h5.5"/><path d="M3.5 13a8.6 8.6 0 0014.9 4.8L21 15M21 20.5V15h-5.5"/></svg>Snap buffer</button>
       </div>
       <div id="device" class="dim"></div>
-      <div class="row"><h3>Recordings</h3><span id="upline" class="dim grow" role="status"></span><span id="pending" class="dim" role="status"></span></div>
+      <div class="row"><h3 class="grow">Recordings</h3><span id="pending" class="dim" role="status"></span></div>
       <ul id="clips" class="list in"></ul>
       <div id="player" class="row in" hidden>
         <audio id="audio" preload="none"></audio>
@@ -271,24 +283,6 @@ systemDark.onchange = applyTheme;
     <div class="title"><h2 id="settings-title">Config</h2><button id="close" class="out" type="button" aria-label="Close Config" title="Close">×</button></div>
     <form class="body" id="form" novalidate>
       <div id="groups" class="body" style="padding:0"></div>
-      <fieldset id="up">
-        <legend>Upload</legend>
-        <label id="up-on-row" class="row"><input type="checkbox" id="up-on"> Upload QSOs to qsorder.hamradiomap.com</label>
-        <div id="up-limits" hidden><b id="up-main"></b> <span id="up-detail" class="dim"></span></div>
-        <div id="up-state" class="hint" role="status"></div>
-        <div id="up-lock" class="hint" hidden>Set on the command line for this run.</div>
-        <div id="up-more" class="body" style="padding:0;gap:6px">
-          <div class="row"><button type="button" id="up-buy" class="btn">Buy more uploads</button><button type="button" id="up-reconnect" class="btn" hidden title="Make a new key for this PC">Reconnect</button></div>
-          <div id="up-buy-note" class="hint"></div>
-          <div id="up-buy-link" class="hint" hidden></div>
-          <div id="up-connect-row" class="row"><input id="up-code" class="input grow" placeholder="Registration code" autocomplete="off" spellcheck="false" aria-label="Registration code"><button type="button" id="up-connect" class="btn">Connect</button></div>
-          <div id="up-connected" class="hint" hidden>This PC is connected to an account.</div>
-          <div class="row"><button type="button" id="up-disconnect" class="btn" hidden>Disconnect this PC</button></div>
-          <div class="row"><button type="button" id="up-backfill" class="btn">Upload older recordings…</button></div>
-          <div id="up-backfill-note" class="hint"></div>
-          <div id="up-msg" class="hint" role="status"></div>
-        </div>
-      </fieldset>
       <div id="msg" class="notice" role="status" hidden></div>
       <div id="restart" class="notice warn row" hidden><span class="grow">Some changes need a restart to take effect.</span><button type="button" class="btn">Restart now</button></div>
       <div class="row actions">
@@ -298,9 +292,45 @@ systemDark.onchange = applyTheme;
     </form>
 </section>
 
+<section class="win out local-only" id="share-win" role="dialog" aria-labelledby="share-title" tabindex="-1" hidden>
+    <div class="title"><h2 id="share-title">Share QSOs</h2><button id="share-close" class="out" type="button" aria-label="Close Share QSOs" title="Close">×</button></div>
+    <div class="body" id="up">
+      <label id="up-on-row" class="row"><input type="checkbox" id="up-on"> Share QSO clips on qsorder.hamradiomap.com</label>
+      <div class="hint">Anyone can find a shared clip by either callsign. Hotkey, Snap buffer and continuous recordings never leave this computer.</div>
+      <div id="up-state" class="hint" role="status"></div>
+      <div id="up-lock" class="hint" hidden>Set on the command line for this run.</div>
+      <div id="up-more" class="body" style="padding:0;gap:8px">
+        <fieldset>
+          <legend>This PC</legend>
+          <div id="up-shared"></div>
+          <div id="up-queue" class="hint"></div>
+        </fieldset>
+        <fieldset>
+          <legend>Uploads left</legend>
+          <div id="up-limits" hidden><b id="up-main"></b> <span id="up-detail" class="dim"></span></div>
+          <div class="row"><button type="button" id="up-buy" class="btn">Buy more uploads</button></div>
+          <div id="up-buy-note" class="hint"></div>
+          <div id="up-buy-link" class="hint" hidden></div>
+        </fieldset>
+        <fieldset>
+          <legend>Account</legend>
+          <div id="up-connect-row" class="row"><input id="up-code" class="input grow" placeholder="Registration code" autocomplete="off" spellcheck="false" aria-label="Registration code"><button type="button" id="up-connect" class="btn">Connect</button></div>
+          <div id="up-connected" class="hint" hidden>This PC is connected to an account.</div>
+          <div class="row"><button type="button" id="up-disconnect" class="btn" hidden>Disconnect this PC</button><button type="button" id="up-reconnect" class="btn" hidden title="Make a new key for this PC">Reconnect</button></div>
+        </fieldset>
+        <fieldset>
+          <legend>Older recordings</legend>
+          <div class="row"><button type="button" id="up-backfill" class="btn">Upload older recordings…</button></div>
+          <div id="up-backfill-note" class="hint"></div>
+        </fieldset>
+        <div id="up-msg" class="hint" role="status"></div>
+      </div>
+    </div>
+</section>
+
 <dialog id="consent" class="win out" aria-labelledby="consent-title">
   <form method="dialog">
-    <div class="title"><h2 id="consent-title">Upload QSOs</h2></div>
+    <div class="title"><h2 id="consent-title">Share QSOs</h2></div>
     <div class="body">
       <p>Each QSO clip will be public: anyone can find it by either callsign on qsorder.hamradiomap.com. Hotkey, Snap buffer and continuous recordings never leave this computer.</p>
       <div class="row"><button class="btn primary" value="on">Turn on</button><button class="btn" value="cancel">Cancel</button></div>
@@ -324,15 +354,25 @@ const remember = (id, event = 'change') => {
 
 /* ---------- windows, theme, clock ---------- */
 
-// Config opens over the console with the gear button, and closes with ×, Esc or the gear.
-function showSettings(open) {
-  $('settings').hidden = !open;
-  $('cfg').ariaExpanded = String(open);
-  if (open) $('settings').focus();
+// Config (the gear) and Share (the sharing light) open over the console, one at a time, and
+// close with ×, Esc or their button.
+const WINDOWS = { settings: ['cfg', 'close'], 'share-win': ['share', 'share-close'] };
+function showWindow(id, open) {
+  for (const [win, [button]] of Object.entries(WINDOWS)) {
+    $(win).hidden = !(open && win === id);
+    $(button).ariaExpanded = String(open && win === id);
+  }
+  if (open) $(id).focus();
 }
-$('cfg').onclick = () => showSettings($('settings').hidden);
-$('close').onclick = () => { showSettings(false); $('cfg').focus(); };
-addEventListener('keydown', e => { if (e.key === 'Escape' && !$('settings').hidden && !$('consent').open) $('close').click(); });
+for (const [win, [button, close]] of Object.entries(WINDOWS)) {
+  $(button).onclick = () => { if (!document.body.classList.contains('remote')) showWindow(win, $(win).hidden); };
+  $(close).onclick = () => { showWindow(win, false); $(button).focus(); };
+}
+addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || $('consent').open) return;
+  const open = Object.keys(WINDOWS).find(win => !$(win).hidden);
+  if (open) $(WINDOWS[open][1]).click();
+});
 
 // In the desktop app (which loads the page with ?app): open the full GUI in the default browser.
 // The app sends its window to the tray when it sees this.
@@ -944,11 +984,31 @@ function upMsg(text, bad) {
   $('up-msg').className = `hint${bad ? ' error' : ''}`;
 }
 
-/** The Upload section, the line above the recordings and the badges on the clips. */
+const LIGHT = { off: 'Sharing off', on: 'Sharing on', live: 'Sharing live', waiting: 'Sharing paused', stopped: 'Sharing stopped' };
+
+/** The sharing light in the top bar. Other computers get only the light and the count. */
+function showLight(u) {
+  const remote = document.body.classList.contains('remote'), on = !!u?.enabled;
+  const light = u ? u.light : 'stopped', b = $('share');
+  b.hidden = remote && !on && !u?.shared;
+  b.dataset.light = light;
+  let text = !u ? 'Sharing unavailable' : u.retry_secs != null ? 'Sharing offline' : LIGHT[light];
+  if (on && !remote) {
+    if (u.queued) text += ` · ${count(u.queued)} queued`;
+    const left = u.metering_on === false ? 'unlimited' : u.limits;
+    if (left && !u.blocked) text += ` · ${left}`;
+  }
+  $('share-text').textContent = text;
+  $('share-count').textContent = u?.shared ? `· ${count(u.shared)} QSOs shared` : '';
+  b.title = remote ? 'QSO clips shared on qsorder.hamradiomap.com from the recording computer'
+    : !u ? 'Uploads are not possible this run; see the log. Click for Share QSOs.'
+    : [on ? u.state : 'Sharing is off', u.limits_detail ?? u.limits, 'Click for Share QSOs.'].filter(Boolean).join('\n');
+}
+
+/** The light, the Share window and the badges on the clips. */
 function showUpload(u, states) {
   const on = !!u?.enabled;
-  $('upline').textContent = on ? `· Upload: ${u.state}${u.limits ? ` · ${u.limits}` : ''}` : '';
-  $('upline').className = `grow ${u?.blocked ? 'warn' : 'dim'}`;
+  showLight(u);
   $('up-limits').hidden = !u?.limits;
   $('up-main').textContent = u?.limits ?? '';
   $('up-detail').textContent = u?.limits_detail ? `· ${u.limits_detail}` : '';
@@ -958,6 +1018,13 @@ function showUpload(u, states) {
   if (u) {
     $('up-reconnect').hidden = u.blocked !== 'reconnect';
     $('up-connected').hidden = !u.connected;
+    $('up-shared').textContent = `${count(u.shared)} QSO${u.shared === 1 ? '' : 's'} shared from this PC`
+      + (u.done_today ? ` · ${count(u.done_today)} today` : '');
+    const failed = u.conflict + u.rejected;
+    $('up-queue').textContent = [
+      u.queued ? `${count(u.queued)} waiting to upload` + (u.queued_live ? `, ${count(u.queued_live)} of them new` : '') : on ? 'Nothing waiting' : '',
+      failed ? `${count(failed)} not uploaded, see the log` : '',
+    ].filter(Boolean).join(' · ');
     $('up-connect-row').hidden = !!u.connected;
     $('up-disconnect').hidden = !u.has_key;
     $('up-buy-note').textContent = (u.free_per_year ? `${count(u.free_per_year)} uploads per callsign per year are free`
@@ -995,7 +1062,6 @@ async function uploadAction(action, body = {}) {
 }
 
 $('up-on').addEventListener('change', async e => {
-  e.stopPropagation(); // not a setting for the autosave
   const box = $('up-on'), want = box.checked;
   upMsg();
   if (want && !config.upload_consent) {
