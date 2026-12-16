@@ -303,14 +303,15 @@ systemDark.onchange = applyTheme;
     <div class="title"><h2 id="share-title">Share QSOs</h2><button id="share-close" class="out" type="button" aria-label="Close Share QSOs" title="Close">×</button></div>
     <div class="body" id="up">
       <label id="up-on-row" class="row"><input type="checkbox" id="up-on"> Share QSO recordings on qsorder.hamradiomap.com</label>
-      <div class="hint">Makes individial QSO audio indexed and available at qsorder.hamradiomap.com. Hotkey, Snapped audio buffer and continuous recordings are not uploaded.</div>
-      <div id="up-state" class="hint" role="status"></div>
+      <div class="hint">Makes individual QSO audio indexed and available at qsorder.hamradiomap.com. Hotkey, Snapped audio buffer and continuous recordings are not uploaded.</div>
+      <div id="up-off" class="hint warn" hidden>Uploads are not possible this run; see the log.</div>
       <div id="up-lock" class="hint" hidden>Set on the command line for this run.</div>
       <div id="up-more" class="body" style="padding:0;gap:8px">
         <fieldset>
           <legend>This PC</legend>
           <div id="up-shared"></div>
           <div id="up-queue" class="hint"></div>
+          <div id="up-state" class="hint warn" role="status" hidden></div>
         </fieldset>
         <fieldset>
           <legend>Uploads left</legend>
@@ -1023,8 +1024,11 @@ function showUpload(u, states) {
   $('up-limits').hidden = !u?.limits;
   $('up-main').textContent = u?.limits ?? '';
   $('up-detail').textContent = u?.limits_detail ? `· ${u.limits_detail}` : '';
-  $('up-state').textContent = !u ? 'Uploads are not possible this run; see the log.' : on ? u.state : '';
-  $('up-state').className = `hint${u?.blocked ? ' warn' : ''}`;
+  $('up-off').hidden = !!u;
+  // Only a problem gets a line here: when all is well, the queue line says it.
+  const trouble = on && (u.blocked || u.paused_secs != null || u.retry_secs != null);
+  $('up-state').hidden = !trouble;
+  $('up-state').textContent = trouble ? u.state : '';
   $('up-more').hidden = !u;
   if (u) {
     $('up-reconnect').hidden = u.blocked !== 'reconnect';
@@ -1033,7 +1037,7 @@ function showUpload(u, states) {
       + (u.done_today ? ` · ${count(u.done_today)} today` : '');
     const failed = u.conflict + u.rejected;
     $('up-queue').textContent = [
-      u.queued ? `${count(u.queued)} waiting to upload` + (u.queued_live ? `, ${count(u.queued_live)} of them new` : '') : on ? 'Nothing waiting' : '',
+      u.queued ? `${count(u.queued)} waiting to upload` + (u.queued_live ? `, ${count(u.queued_live)} of them new` : '') : on ? 'Nothing waiting to upload' : '',
       failed ? `${count(failed)} not uploaded, see the log` : '',
     ].filter(Boolean).join(' · ');
     $('up-disconnect').hidden = !u.has_key;
@@ -1198,8 +1202,8 @@ function showOlder(u, on) {
   else if (o.error) text = `Could not finish looking: ${o.error}`;
   else if (o.done && o.missing) {
     const range = o.oldest && o.newest ? ` (QSOs from ${day(o.oldest)} to ${day(o.newest)})` : '';
-    text = `${count(o.missing)} previously recorded QSO ${plural(o.missing)} not on the qsorder.hamradiomap.com yet${range}.`;
-  } else if (o.queued != null) text = `${count(o.queued)} previously recorded QSO queued.`;
+    text = `${count(o.missing)} previously recorded QSO ${plural(o.missing)} not on qsorder.hamradiomap.com yet${range}.`;
+  } else if (o.queued != null) text = `${count(o.queued)} previously recorded QSO ${o.queued === 1 ? 'recording' : 'recordings'} queued.`;
   else if (o.done) text = 'All older QSO recordings are found at qsorder.hamradiomap.com.';
   $('up-older').textContent = text;
   const notes = [];

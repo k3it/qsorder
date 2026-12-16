@@ -749,7 +749,7 @@ impl Uploader {
             .to_owned()
         } else if let Some((u, code)) = paused {
             if code == "uploads-paused" {
-                "Uploads paused by the site, clips are kept and sent later".to_owned()
+                "Uploads paused by the site; recordings stay queued".to_owned()
             } else {
                 format!("The site is busy, retrying in {}", span(*u - now))
             }

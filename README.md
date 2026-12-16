@@ -130,12 +130,13 @@ run on the next free port for this run, or to exit. N1MM must then also send con
 ## Upload to qsorder.hamradiomap.com
 
 qsorder can upload each QSO clip to [qsorder.hamradiomap.com](https://qsorder.hamradiomap.com),
-where both stations of the contact can find and play it. Uploading is off until you tick
-**Share QSO clips on qsorder.hamradiomap.com** in the Share QSOs window (click the sharing light
-in the top bar), or start with `--upload`.
+where the station you worked can find and play it. Uploading is off until you tick
+**Share QSO recordings on qsorder.hamradiomap.com** in the Share QSOs window (click the sharing
+light in the top bar), or start with `--upload`.
 
 **What is shared, and what never is.** Each QSO clip is public as soon as it is uploaded: anyone
-can find it by either callsign. Hotkey and Snap buffer clips and continuous recordings never leave
+can find it by the DX callsign, the station you worked. A search for your own callsign does not
+list your recordings. Hotkey and Snap buffer clips and continuous recordings never leave
 your computer. Clips whose names have characters the site does not accept are skipped and logged:
 spaces, `+`, `&`, apostrophes and accented letters, which can come from an N1MM contest name.
 qsorder never moves or deletes your recordings.
@@ -188,8 +189,7 @@ queues a folder's missing clips without asking. Nothing is ever sent twice.
 in a window of its own, with a tray icon: Show, Snap buffer, Open recordings folder, Exit.
 Closing the window keeps recording. On first start it asks where to save recordings, and the same
 port check is a dialog. The installers are NSIS/MSI on Windows, .dmg on macOS, and .deb/AppImage
-on Linux. CI builds them on the `tauri` branch
-(`.github/workflows/tauri.yml`).
+on Linux. CI builds them for every pull request, and attaches them to each release.
 
 ```
 cargo install tauri-cli --version "^2" --locked

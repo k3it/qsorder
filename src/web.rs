@@ -429,11 +429,15 @@ fn replace_process(mut cmd: std::process::Command) -> std::io::Error {
 fn pick_folder(start: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
     // FolderBrowserDialog needs a single-threaded apartment, so run PowerShell with -STA. The
-    // start folder goes in through the environment: no quoting can break the script.
+    // start folder goes in through the environment: no quoting can break the script. Without an
+    // owner the dialog opens behind the browser, which has the focus; a hidden always-on-top
+    // owner brings it to the front.
     let script = "Add-Type -AssemblyName System.Windows.Forms | Out-Null; \
+         $o = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false }; \
          $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-         $d.Description = 'qsorder output folder'; $d.SelectedPath = $env:QSORDER_START; \
-         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }";
+         $d.Description = 'qsorder folder'; $d.SelectedPath = $env:QSORDER_START; \
+         if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }; \
+         $o.Dispose()";
     let out = std::process::Command::new("powershell")
         .args(["-STA", "-NoProfile", "-NonInteractive", "-Command", script])
         .env("QSORDER_START", start)
@@ -448,8 +452,9 @@ fn pick_folder(start: &str) -> Option<String> {
 fn pick_folder(start: &str) -> Option<String> {
     // `choose folder` returns an alias; `POSIX path of` turns it into a plain path. A bad
     // default location or a cancel both fall through the `try`, yielding empty output.
+    // `activate` brings the dialog in front of the browser.
     let script = format!(
-        "try\nset f to choose folder with prompt \"qsorder output folder\" default location (POSIX file \"{}\")\nreturn POSIX path of f\nend try",
+        "activate\ntry\nset f to choose folder with prompt \"qsorder folder\" default location (POSIX file \"{}\")\nreturn POSIX path of f\nend try",
         start.replace('\\', "\\\\").replace('"', "\\\""),
     );
     let out = std::process::Command::new("osascript").args(["-e", &script]).output().ok()?;
@@ -466,7 +471,7 @@ fn pick_folder(start: &str) -> Option<String> {
             vec![
                 "--file-selection".into(),
                 "--directory".into(),
-                "--title=qsorder output folder".into(),
+                "--title=qsorder folder".into(),
                 format!("--filename={}/", start.trim_end_matches('/')),
             ],
         ),
