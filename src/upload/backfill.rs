@@ -11,7 +11,7 @@ use super::{
     Uploader,
     client::{Assessed, Checked, Fail, Me},
     names,
-    queue::{New, Scanned, Site, State, sha256_file},
+    queue::{New, Scanned, Site, State, md5_file},
     thousands,
 };
 use crate::engine::{Level, lock};
@@ -63,7 +63,7 @@ impl std::fmt::Display for Summary {
 pub struct Found {
     pub path: PathBuf,
     pub basename: String,
-    pub sha256: String,
+    pub md5: String,
     pub size: u64,
     /// The station's call as in the name (`k3it-p`).
     pub call: String,
@@ -221,11 +221,12 @@ impl Uploader {
                 sum.skipped_other += 1;
                 continue;
             }
-            let cached = self.queue.scanned(path).filter(|s| s.size == size && s.modified == modified);
+            let cached =
+                self.queue.scanned(path).filter(|s| s.size == size && s.modified == modified && !s.md5.is_empty());
             let entry = match cached {
                 Some(c) => c,
-                None => match sha256_file(path) {
-                    Ok((sha256, _)) => Scanned { size, modified, sha256, site: None, checked_at: 0 },
+                None => match md5_file(path) {
+                    Ok((md5, _)) => Scanned { size, modified, md5, site: None, checked_at: 0 },
                     Err(_) => {
                         sum.skipped_other += 1;
                         continue;
@@ -234,8 +235,7 @@ impl Uploader {
             };
             let (call, qso_time) = names::qso_of(&basename).unwrap_or_default();
             let base = names::base_call(&call);
-            let found =
-                Found { path: path.clone(), basename, sha256: entry.sha256.clone(), size, call, base, qso_time };
+            let found = Found { path: path.clone(), basename, md5: entry.md5.clone(), size, call, base, qso_time };
             let fresh = match entry.site {
                 Some(Site::Present | Site::Invalid) => true,
                 Some(Site::Missing) => !recheck && now - entry.checked_at < RECHECK_MS,
@@ -246,8 +246,7 @@ impl Uploader {
         let asking = thousands(ask.len() as u64);
         for (n, batch) in ask.chunks_mut(BATCH).enumerate() {
             progress(format!("Asking the site about {} of {asking} files", thousands((n * BATCH) as u64)));
-            let items: Vec<(String, String)> =
-                batch.iter().map(|(f, _)| (f.basename.clone(), f.sha256.clone())).collect();
+            let items: Vec<(String, String)> = batch.iter().map(|(f, _)| (f.basename.clone(), f.md5.clone())).collect();
             let answer = self.check_paced(&items, progress)?;
             let now = now_ms();
             for (f, e) in batch.iter_mut() {
@@ -286,7 +285,7 @@ impl Uploader {
             let batch: Vec<New> = found
                 .by_ref()
                 .take(BATCH)
-                .map(|f| New { path: f.path, basename: f.basename, sha256: f.sha256, size: f.size, live: false })
+                .map(|f| New { path: f.path, basename: f.basename, md5: f.md5, size: f.size, live: false })
                 .collect();
             added += self.queue.add_all(batch, Utc::now())?.into_iter().filter(|a| *a).count();
             self.poke();
@@ -444,7 +443,7 @@ mod tests {
         Found {
             path: PathBuf::new(),
             basename: String::new(),
-            sha256: String::new(),
+            md5: String::new(),
             size: 0,
             call: base.into(),
             base: base.into(),

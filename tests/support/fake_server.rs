@@ -2,8 +2,8 @@
 //! needs per route; otherwise the server answers like the real one. Every request is recorded.
 //! Plain HTTP/1.1 over TCP, one request per connection, so it can hang up mid-request.
 
+use md5::{Digest, Md5};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::{BufRead, BufReader, Read, Write},
@@ -53,7 +53,7 @@ pub struct Seen {
     /// Lower-case names.
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
-    pub body_sha256: String,
+    pub body_md5: String,
     pub at: Instant,
     /// The status answered (0: the connection was dropped).
     pub status: u16,
@@ -72,7 +72,7 @@ pub struct State {
     /// Valid keys; clear it to revoke them all.
     pub keys: HashSet<String>,
     next_key: u32,
-    /// Files the site holds: name → sha256.
+    /// Files the site holds: name → md5.
     pub files: HashMap<String, String>,
     /// Codes the site knows: `Code::account` for a registration code, else a backfill grant.
     pub codes: HashMap<String, Code>,
@@ -118,7 +118,7 @@ pub fn me(on: bool, starts_at: i64, free: Value, account: Value) -> Value {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    Md5::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn route(method: &str, path: &str) -> &'static str {
@@ -249,14 +249,14 @@ fn record(
     body: Vec<u8>,
     status: u16,
 ) {
-    let body_sha256 = hex(&body);
+    let body_md5 = hex(&body);
     let seen = Seen {
         method: method.to_string(),
         route,
         path: path.into(),
         headers,
         body,
-        body_sha256,
+        body_md5,
         at: Instant::now(),
         status,
     };
@@ -288,17 +288,17 @@ fn default_answer(
         "me" => Answer::new(200, s.me.clone()),
         "put" => {
             let name = path["/v1/recordings/".len()..].to_ascii_lowercase();
-            let sha = hex(body);
+            let md5 = hex(body);
             let want_len: Option<usize> = headers.get("content-length").and_then(|l| l.parse().ok());
             if want_len != Some(body.len()) {
                 return Answer::error(400, "length-mismatch");
             }
-            if headers.get("x-content-sha256") != Some(&sha) {
+            if headers.get("x-content-md5") != Some(&md5) {
                 return Answer::error(400, "hash-mismatch");
             }
             let counted = if s.me["metering"]["on"] == true { "free" } else { "none" };
             match s.files.get(&name) {
-                Some(have) if *have == sha => Answer::new(
+                Some(have) if *have == md5 => Answer::new(
                     200,
                     json!({ "status": "already-indexed", "basename": name, "counted": "none", "left": s.left }),
                 ),
@@ -315,10 +315,10 @@ fn default_answer(
             let (mut present, mut invalid) = (vec![], vec![]);
             for item in v["items"].as_array().into_iter().flatten() {
                 let name = item["basename"].as_str().unwrap_or_default().to_ascii_lowercase();
-                let sha = item["sha256"].as_str().unwrap_or_default();
-                if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let md5 = item["md5"].as_str().unwrap_or_default();
+                if md5.len() != 32 || !md5.bytes().all(|b| b.is_ascii_hexdigit()) {
                     invalid.push(name);
-                } else if s.files.get(&name).is_some_and(|h| h == sha) {
+                } else if s.files.get(&name).is_some_and(|h| h == md5) {
                     present.push(name);
                 }
             }

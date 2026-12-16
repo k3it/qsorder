@@ -383,14 +383,14 @@ impl Client {
             .build()
             .header("Content-Type", "audio/mpeg")
             .header("Content-Length", &job.size.to_string())
-            .header("X-Content-SHA256", &job.sha256);
+            .header("X-Content-MD5", &job.md5);
         let v = finish(r.send(ureq::SendBody::from_reader(&mut body)))?;
         Ok(serde_json::from_value(v["left"].clone()).ok())
     }
 
-    /// Asks which of these `(basename, sha256)` the site already has (500 at most).
+    /// Asks which of these `(basename, md5)` the site already has (500 at most).
     pub fn check(&self, items: &[(String, String)]) -> Result<Checked, Fail> {
-        let items: Vec<Value> = items.iter().map(|(b, h)| json!({ "basename": b, "sha256": h })).collect();
+        let items: Vec<Value> = items.iter().map(|(b, h)| json!({ "basename": b, "md5": h })).collect();
         read(self.post("/v1/recordings/check", json!({ "items": items }))?)
     }
 

@@ -614,7 +614,7 @@ impl Uploader {
             }
         };
         let max = self.max_bytes();
-        match queue::sha256_file(&job.path) {
+        match queue::md5_file(&job.path) {
             Err(_) => {
                 set(&job, State::Rejected, Some("file missing".into()));
                 self.log(Level::Warn, format!("{name} not uploaded: the file is gone"));
@@ -625,7 +625,7 @@ impl Uploader {
                 self.log(Level::Warn, format!("{name} not uploaded: longer than about 2 minutes"));
                 return;
             }
-            Ok((sha, size)) if sha != job.sha256 || size != job.size => {
+            Ok((md5, size)) if (!job.md5.is_empty() && md5 != job.md5) || size != job.size => {
                 // Changed since it was queued: queue it again as it is now.
                 let err = match self.queue.enqueue(&job.path, job.live) {
                     Ok(_) => "the file changed, sent again as a new job".to_owned(),
@@ -634,6 +634,8 @@ impl Uploader {
                 set(&job, State::Rejected, Some(err));
                 return;
             }
+            // Queued before uploads used MD5: take the hash of the file as it is.
+            Ok((md5, _)) if job.md5.is_empty() => job.md5 = md5,
             Ok(_) => {}
         }
         let kbps = self.engine.cfg().upload_max_kbps;

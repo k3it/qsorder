@@ -54,9 +54,10 @@ opt-in uploader to qsorder.hamradiomap.com.
   Hotkey/Snap clips and continuous files never reach it. `upload::names::upload_check` is a second
   filter: the `<call>_de_<mycall>_…_<band>MHz.mp3` shape, not `HOTKEY`, not under `AUDIO_<year>/`,
   and only `[a-z0-9._-]` once lower-cased (the server's rule; other names cannot be uploaded).
-- The hook hashes the clip (SHA-256) and adds a job to the queue. Jobs: `pending`, `uploading`,
+- The hook hashes the clip (MD5, which the site matches on) and adds a job to the queue. Jobs: `pending`, `uploading`,
   `done`, `conflict`, `rejected`. A job left `uploading` by a crash is `pending` at the next start.
-  A file that changed since it was queued is queued again under its new hash. Pending jobs never
+  A file that changed since it was queued is queued again under its new hash. A job saved
+  without an MD5 (earlier test builds kept a SHA-256) takes the MD5 of the file when it is sent. Pending jobs never
   expire, and finished ones are kept: they stop a clip from going twice, and count the QSOs this
   computer has shared. `uploading` is only ever in memory; each other change is one commit, and
   backfill commits a batch at a time. Only one qsorder can open the queue; a restarting one waits
@@ -83,10 +84,11 @@ opt-in uploader to qsorder.hamradiomap.com.
 - Older recordings (`upload::backfill`): while uploads are on, a background scan walks the output
   folder and `upload_folders`, at start, when uploads are turned on and on Rescan. Clips that pass
   `upload_check` and are not queued are hashed, unless the `scans` table of the queue database
-  has the file at the same size and mtime; the site's answer is kept there too. Unknown files,
+  has the file at the same size, mtime and an MD5; the site's answer is kept there too. Unknown files,
   and on Rescan or after a day the missing ones, go to `POST /v1/recordings/check` in batches of
   500, at least 2.1 s apart (below the server's rate limit), waiting out 429s. `present`
-  only means the site has the name; the scan never marks a job `done` from it. Nothing is queued
+  means the site has a copy with the same name and MD5, whoever uploaded it; the scan still
+  never marks a job `done` from it. Nothing is queued
   until the user clicks Upload them; `--upload-backfill` scans one folder and queues at once.
 - After a scan, `POST /v1/backfill/assess` sends the missing count, per call, and the QSO date
   range; its `contact_needed`, `threshold` and `contact` (address, subject, body) decide the

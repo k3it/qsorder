@@ -103,7 +103,7 @@ fn uploads_a_clip_and_reports_what_is_left() {
     assert_eq!(p.headers["content-type"], "audio/mpeg");
     assert_eq!(p.headers["content-length"], size);
     assert!(!p.headers.contains_key("transfer-encoding"));
-    assert_eq!(p.headers["x-content-sha256"], p.body_sha256);
+    assert_eq!(p.headers["x-content-md5"], p.body_md5);
     assert_eq!(p.headers["x-qsorder-version"], env!("CARGO_PKG_VERSION"));
     assert!(p.headers["user-agent"].starts_with(&format!("qsorder/{} (", env!("CARGO_PKG_VERSION"))));
 
@@ -245,8 +245,8 @@ fn a_dropped_connection_sends_the_same_file_again() {
     let puts = s.server.seen("put");
     assert_eq!(puts.len(), 2);
     assert_eq!(puts[0].status, 0);
-    assert_eq!(puts[0].headers["x-content-sha256"], puts[1].headers["x-content-sha256"]);
-    assert_eq!(puts[1].headers["x-content-sha256"], puts[1].body_sha256);
+    assert_eq!(puts[0].headers["x-content-md5"], puts[1].headers["x-content-md5"]);
+    assert_eq!(puts[1].headers["x-content-md5"], puts[1].body_md5);
     u.stop();
 }
 
@@ -438,8 +438,8 @@ fn older_recordings_are_found_and_queued_only_on_request() {
     };
     let on_site = clip(&out, "ONSITE");
     let older = [clip(&out, "OLD1"), clip(&out, "OLD2"), clip(&extra, "OLD3"), clip(&extra, "OLD4")];
-    let sha = qsorder::upload::queue::sha256_file(&on_site).unwrap().0;
-    s.server.state().files.insert("onsite_de_k3it_cqww_cw_20251129_101010z_14mhz.mp3".into(), sha);
+    let md5 = qsorder::upload::queue::md5_file(&on_site).unwrap().0;
+    s.server.state().files.insert("onsite_de_k3it_cqww_cw_20251129_101010z_14mhz.mp3".into(), md5);
     let mut cfg = s.engine.cfg();
     cfg.dir = s.dir.join("rec");
     cfg.upload_folders = vec![extra.clone()];
@@ -483,5 +483,25 @@ fn older_recordings_are_found_and_queued_only_on_request() {
     u.start_scan(true).unwrap();
     until("the last scan", || !status(&u).older.scanning);
     assert_eq!(status(&u).older.missing, 0);
+    u.stop();
+}
+
+#[test]
+fn a_job_queued_before_md5_goes_out_with_the_md5_of_the_file() {
+    use qsorder::upload::{client, names, queue::Queue};
+    let s = Station::new("legacy");
+    let clip = s.clip("UT0UM");
+    {
+        // As a job from a build that kept a SHA-256 reads now: without an MD5.
+        let file = s.dir.join(format!("upload-queue{}.redb", client::suffix(&s.server.url)));
+        let q = Queue::open(&file, Duration::ZERO).unwrap();
+        let size = std::fs::metadata(&clip).unwrap().len();
+        q.add(clip.clone(), names::site_name(&clip).unwrap(), String::new(), size, true, chrono::Utc::now()).unwrap();
+    }
+    let u = s.uploader();
+    until("the upload", || done(&u, &clip));
+    let puts = s.server.seen("put");
+    assert_eq!(puts.len(), 1, "sent once, not queued again as a changed file");
+    assert_eq!(puts[0].headers["x-content-md5"], puts[0].body_md5);
     u.stop();
 }

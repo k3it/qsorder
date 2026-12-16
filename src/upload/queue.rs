@@ -8,9 +8,9 @@
 use crate::engine::lock;
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, Utc};
+use md5::{Digest, Md5};
 use redb::{CompactionMode, Database, DatabaseError, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     io::Read,
@@ -56,8 +56,9 @@ pub struct Job {
     pub path: PathBuf,
     /// The name the site knows it by (lower case).
     pub basename: String,
-    /// Lower-case hex.
-    pub sha256: String,
+    /// MD5 of the file, lower-case hex; empty in a job saved before uploads used MD5.
+    #[serde(default)]
+    pub md5: String,
     pub size: u64,
     /// A clip just recorded; `false` for older recordings (backfill), which go after live ones.
     pub live: bool,
@@ -78,7 +79,9 @@ pub struct Scanned {
     pub size: u64,
     /// Modification time, Unix ms.
     pub modified: i64,
-    pub sha256: String,
+    /// Empty in a scan saved before uploads used MD5: such a file is read and asked about again.
+    #[serde(default)]
+    pub md5: String,
     pub site: Option<Site>,
     /// When the site was asked, Unix ms.
     pub checked_at: i64,
@@ -100,7 +103,7 @@ pub enum Site {
 pub struct New {
     pub path: PathBuf,
     pub basename: String,
-    pub sha256: String,
+    pub md5: String,
     pub size: u64,
     pub live: bool,
 }
@@ -163,10 +166,10 @@ pub struct Queue {
     mem: Mutex<Mem>,
 }
 
-/// SHA-256 (lower-case hex) and length of a file.
-pub fn sha256_file(path: &Path) -> std::io::Result<(String, u64)> {
+/// MD5 (lower-case hex) and length of a file.
+pub fn md5_file(path: &Path) -> std::io::Result<(String, u64)> {
     let mut f = std::fs::File::open(path)?;
-    let (mut hash, mut buf, mut len) = (Sha256::new(), vec![0u8; 64 * 1024], 0u64);
+    let (mut hash, mut buf, mut len) = (Md5::new(), vec![0u8; 64 * 1024], 0u64);
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
@@ -247,8 +250,8 @@ impl Queue {
     pub fn enqueue(&self, path: &Path, live: bool) -> Result<bool> {
         let path = std::path::absolute(path)?;
         let basename = super::names::site_name(&path).context("the file has no usable name")?;
-        let (sha256, size) = sha256_file(&path).with_context(|| format!("reading {}", path.display()))?;
-        self.add(path, basename, sha256, size, live, Utc::now())
+        let (md5, size) = md5_file(&path).with_context(|| format!("reading {}", path.display()))?;
+        self.add(path, basename, md5, size, live, Utc::now())
     }
 
     /// `enqueue` with the hash already known.
@@ -256,12 +259,12 @@ impl Queue {
         &self,
         path: PathBuf,
         basename: String,
-        sha256: String,
+        md5: String,
         size: u64,
         live: bool,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        Ok(self.add_all(vec![New { path, basename, sha256, size, live }], now)?[0])
+        Ok(self.add_all(vec![New { path, basename, md5, size, live }], now)?[0])
     }
 
     /// Adds clips in one write to disk; for each, whether it was added.
@@ -279,7 +282,7 @@ impl Queue {
                     Some(id) => jobs.get(id)?.and_then(|b| decode(id, b.value())),
                     None => None,
                 };
-                if newest.as_ref().is_some_and(|j| j.sha256 == n.sha256) {
+                if newest.as_ref().is_some_and(|j| j.md5 == n.md5) {
                     added.push(false);
                     continue;
                 }
@@ -298,7 +301,7 @@ impl Queue {
                     id: last_id,
                     path: n.path,
                     basename: n.basename,
-                    sha256: n.sha256,
+                    md5: n.md5,
                     size: n.size,
                     live: n.live,
                     state: State::Pending,
@@ -445,8 +448,8 @@ mod tests {
     }
 
     fn new(p: &Path, live: bool) -> New {
-        let (sha256, size) = sha256_file(p).unwrap();
-        New { path: p.to_owned(), basename: super::super::names::site_name(p).unwrap(), sha256, size, live }
+        let (md5, size) = md5_file(p).unwrap();
+        New { path: p.to_owned(), basename: super::super::names::site_name(p).unwrap(), md5, size, live }
     }
 
     #[test]
@@ -458,8 +461,8 @@ mod tests {
         assert!(!q.enqueue(&a, true).unwrap(), "same file, same contents");
         let job = q.next(Utc::now()).unwrap();
         assert_eq!(job.basename, "ut0um_de_k3it_test_cw_20261215_101010z_14mhz.mp3");
-        // sha256("one")
-        assert_eq!(job.sha256, "7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed");
+        // md5("one")
+        assert_eq!(job.md5, "f97c5d29941bfb1b2fdab0874906ab82");
         assert_eq!((job.size, job.state, job.live), (3, State::Pending, true));
         q.set(&job, State::Done, None).unwrap();
         assert!(!q.enqueue(&a, true).unwrap(), "already uploaded");
@@ -482,7 +485,7 @@ mod tests {
         let now = Utc::now();
         let add = |call: &str, live: bool, secs: i64| {
             let n = new(&t.clip(call, call), live);
-            q.add(n.path, n.basename, n.sha256, n.size, n.live, now + TimeDelta::seconds(secs)).unwrap();
+            q.add(n.path, n.basename, n.md5, n.size, n.live, now + TimeDelta::seconds(secs)).unwrap();
         };
         add("OLD1", false, 0);
         add("OLD2", false, 1);
@@ -522,11 +525,15 @@ mod tests {
         let q = t.queue();
         let a = t.clip("UT0UM", "one");
         assert_eq!(q.scanned(&a), None);
-        let s = Scanned { size: 3, modified: 5, sha256: "ab".into(), site: Some(Site::Missing), checked_at: 7 };
+        let s = Scanned { size: 3, modified: 5, md5: "ab".into(), site: Some(Site::Missing), checked_at: 7 };
         q.save_scanned(&[(a.clone(), s.clone())]).unwrap();
         let file = q.file().to_owned();
         drop(q);
         assert_eq!(Queue::open(&file, Duration::ZERO).unwrap().scanned(&a), Some(s));
+
+        // Saved before uploads used MD5: no hash, so the scan reads the file and asks again.
+        let old = r#"{"size":3,"modified":5,"sha256":"ab","site":"present","checked_at":7}"#;
+        assert_eq!(serde_json::from_str::<Scanned>(old).unwrap().md5, "");
     }
 
     #[test]
