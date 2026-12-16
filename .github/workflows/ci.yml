@@ -73,6 +73,22 @@ jobs:
       - name: Build installers
         working-directory: src-tauri
         run: cargo tauri build
+      # Not signed and not attached to releases: it is uploaded to Partner Center, which signs it.
+      - name: Microsoft Store package (MSIX)
+        if: runner.os == 'Windows'
+        working-directory: src-tauri
+        env:
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
+          MSIX_DISPLAY_NAME: ${{ vars.MSIX_DISPLAY_NAME }}
+        run: ./msix/pack.ps1
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: qsorder-store-msix
+          path: src-tauri/target/release/msix/*.msix
+          if-no-files-found: error
       - name: Sizes
         shell: bash
         run: |

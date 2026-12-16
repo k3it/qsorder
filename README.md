@@ -200,6 +200,17 @@ cargo tauri build    # installers in src-tauri/target/release/bundle/
 
 On Linux it needs `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev`.
 
+### Microsoft Store package
+
+`src-tauri/msix/pack.ps1` packs the Windows app as an MSIX for the Microsoft Store, after
+`cargo tauri build` (it needs the Windows SDK for `makeappx`). CI builds it as the
+`qsorder-store-msix` artifact. It is not signed, because the Store signs it, so it is not attached
+to releases. Its identity comes from Partner Center (Product management > Product identity),
+through the repository variables `MSIX_IDENTITY_NAME`, `MSIX_PUBLISHER`,
+`MSIX_PUBLISHER_DISPLAY_NAME` and `MSIX_DISPLAY_NAME`; without them it is a test package. To try a
+package before uploading it, turn on Developer Mode and run
+`Add-AppxPackage -Register src-tauri\target\release\msix\layout\AppxManifest.xml`.
+
 <!-- TODO: add web GUI screenshot once the new interface is finalized -->
 
 ## Set up N1MM+ to broadcast contacts
