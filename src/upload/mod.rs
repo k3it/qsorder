@@ -1,8 +1,9 @@
 //! Uploading QSO clips to qsorder.hamradiomap.com, where anyone can find them by either callsign.
 //!
-//! Each QSO clip goes into a durable queue first (`queue`), and one background thread sends the
-//! queue to the site, one file at a time. Offline, jobs wait (across restarts too) and go out
-//! when the network returns. Limits are whatever the site reports; nothing about them is fixed
+//! Each QSO clip goes into a durable queue first (`queue`). One background thread watches the
+//! settings and the site, and hands jobs to upload streams: one stream per logical CPU, or one
+//! when the upload speed is capped. New clips go before older recordings. Offline, jobs wait
+//! (across restarts too) and go out when the network returns. Limits are whatever the site reports; nothing about them is fixed
 //! here.
 
 pub mod backfill;
@@ -22,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -64,11 +65,13 @@ pub struct Options {
     pub timing: Timing,
     /// How long to wait for the queue while another qsorder (one restarting) still has it.
     pub queue_wait: Duration,
+    /// Most uploads at once when the speed is not capped; `None`: one per logical CPU.
+    pub streams: Option<usize>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { server: client::SERVER.into(), timing: Timing::default(), queue_wait: Duration::ZERO }
+        Options { server: client::SERVER.into(), timing: Timing::default(), queue_wait: Duration::ZERO, streams: None }
     }
 }
 
@@ -158,6 +161,10 @@ pub struct Uploader {
     wake: Condvar,
     stop: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// Upload streams: at most this many at once, with no speed cap.
+    streams: usize,
+    in_flight: AtomicUsize,
+    workers: Mutex<Vec<JoinHandle<()>>>,
     backfilling: AtomicBool,
 }
 
@@ -281,6 +288,9 @@ impl Uploader {
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
             thread: Mutex::new(None),
+            streams: opts.streams.unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get())).max(1),
+            in_flight: AtomicUsize::new(0),
+            workers: Mutex::new(vec![]),
             backfilling: AtomicBool::new(false),
         });
         let u = Arc::clone(&me);
@@ -288,12 +298,15 @@ impl Uploader {
         Ok(me)
     }
 
-    /// Ends the thread after its current step (an upload in flight finishes first).
+    /// Ends the thread after its current step; uploads in flight finish first.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         self.poke();
         if let Some(t) = lock(&self.thread).take() {
             t.join().ok();
+        }
+        for w in std::mem::take(&mut *lock(&self.workers)) {
+            w.join().ok();
         }
     }
 
@@ -356,7 +369,7 @@ impl Uploader {
     }
 
     /// One look at the settings, the site and the queue. Returns how long to rest.
-    fn step(&self) -> Duration {
+    fn step(self: &Arc<Self>) -> Duration {
         let idle = self.timing.idle;
         let on = self.engine.cfg().upload;
         let now = Instant::now();
@@ -378,9 +391,9 @@ impl Uploader {
                 return until - now;
             }
         }
-        let job = self.queue.next(Utc::now());
+        let waiting = self.queue.next(Utc::now()).is_some();
         // The key is made when there is something to send, not before.
-        if job.is_none() && !self.has_key() {
+        if !waiting && !self.has_key() {
             return idle;
         }
         let client = match self.client() {
@@ -402,13 +415,21 @@ impl Uploader {
         if lock(&self.st).blocked.is_some() {
             return idle;
         }
-        match job {
-            Some(job) => {
-                self.send(&client, job);
-                Duration::ZERO
-            }
-            None => idle,
+        // Each stream sends one job and wakes this thread when it is done.
+        let streams = if self.engine.cfg().upload_max_kbps.is_some() { 1 } else { self.streams };
+        let mut workers = lock(&self.workers);
+        workers.retain(|w| !w.is_finished());
+        while self.in_flight.load(Ordering::SeqCst) < streams {
+            let Some(job) = self.queue.claim(Utc::now()) else { break };
+            self.in_flight.fetch_add(1, Ordering::SeqCst);
+            let (me, client) = (Arc::clone(self), client.clone());
+            workers.push(thread::spawn(move || {
+                me.send(&client, job);
+                me.in_flight.fetch_sub(1, Ordering::SeqCst);
+                me.poke();
+            }));
         }
+        idle
     }
 
     /// Whether to ask `/v1/me` now.
@@ -476,6 +497,11 @@ impl Uploader {
         let now = Instant::now();
         let mut st = lock(&self.st);
         match f {
+            // Other streams failing too, in the same outage.
+            Fail::Offline(e) if st.backoff.is_some_and(|(_, until)| until > now) => {
+                log::debug!("upload: still offline ({e})");
+                st.last_error = Some(e);
+            }
             Fail::Offline(e) => {
                 let step = st.backoff.map_or(0, |(s, _)| (s + 1).min(self.timing.backoff.len() - 1));
                 let base = self.timing.backoff[step];
@@ -528,7 +554,7 @@ impl Uploader {
         }
     }
 
-    /// Sends one job and records the outcome.
+    /// Sends one claimed job and records the outcome.
     fn send(&self, client: &Client, mut job: Job) {
         let name = job.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let set = |job: &Job, state, err: Option<String>| {
@@ -550,14 +576,15 @@ impl Uploader {
             }
             Ok((sha, size)) if sha != job.sha256 || size != job.size => {
                 // Changed since it was queued: queue it again as it is now.
-                if let Err(e) = self.queue.enqueue(&job.path, job.live) {
-                    set(&job, State::Rejected, Some(format!("{e:#}")));
-                }
+                let err = match self.queue.enqueue(&job.path, job.live) {
+                    Ok(_) => "the file changed, sent again as a new job".to_owned(),
+                    Err(e) => format!("{e:#}"),
+                };
+                set(&job, State::Rejected, Some(err));
                 return;
             }
             Ok(_) => {}
         }
-        set(&job, State::Uploading, None);
         let kbps = self.engine.cfg().upload_max_kbps;
         match client.put(&job, kbps) {
             Ok(left) => {
@@ -593,10 +620,23 @@ impl Uploader {
                 set(&job, State::Conflict, Some("conflict".into()));
             }
             Err(f) => {
-                set(&job, State::Pending, Some(f.to_string()));
+                // The wait first, then the job back, with the wait as its retry time: no other
+                // stream may send it again in between.
+                let err = f.to_string();
                 self.failed(f);
+                job.next_attempt_at = self.resume_at().map(|t| {
+                    let ms = t.saturating_duration_since(Instant::now()).as_millis() as i64;
+                    Utc::now().timestamp_millis() + ms
+                });
+                set(&job, State::Pending, Some(err));
             }
         }
+    }
+
+    /// When a backoff or a pause by the site ends.
+    fn resume_at(&self) -> Option<Instant> {
+        let st = lock(&self.st);
+        st.backoff.map(|(_, u)| u).into_iter().chain(st.paused.as_ref().map(|(u, _)| *u)).max()
     }
 
     fn limits_of(&self, st: &Inner, now: Instant) -> (Option<String>, Option<String>) {

@@ -36,6 +36,10 @@ impl Station {
     }
 
     fn uploader(&self) -> Arc<Uploader> {
+        self.uploader_with(Some(4))
+    }
+
+    fn uploader_with(&self, streams: Option<usize>) -> Arc<Uploader> {
         let timing = Timing {
             backoff: vec![Duration::from_millis(50), Duration::from_millis(100)],
             idle: Duration::from_millis(20),
@@ -44,7 +48,7 @@ impl Station {
             purchase_for: Duration::from_secs(1),
             switch_jitter: Duration::from_millis(50),
         };
-        let opts = Options { server: self.server.url.clone(), timing, queue_wait: Duration::ZERO };
+        let opts = Options { server: self.server.url.clone(), timing, streams, ..Options::default() };
         Uploader::spawn(Arc::clone(&self.engine), &self.dir.join("config.json"), opts).unwrap()
     }
 
@@ -265,7 +269,7 @@ fn host(url: &str) -> String {
 fn a_restart_mid_queue_sends_every_clip_once() {
     let s = Station::new("restart");
     s.server.state().put_delay = Duration::from_millis(100);
-    let u = s.uploader();
+    let u = s.uploader_with(Some(1));
     let clips: Vec<PathBuf> = ["A1", "B2", "C3", "D4", "E5", "F6"].iter().map(|c| s.clip(c)).collect();
     for c in &clips {
         u.enqueue(c, true);
@@ -359,7 +363,7 @@ fn backfill_queues_only_what_the_site_lacks() {
 #[test]
 fn backfill_needs_uploads_on_and_keeps_live_clips_first() {
     let s = Station::new("backfill-order");
-    let u = s.uploader();
+    let u = s.uploader_with(Some(1));
     let mut cfg = s.engine.cfg();
     cfg.upload = false;
     s.engine.set_cfg(cfg.clone());
@@ -375,5 +379,31 @@ fn backfill_needs_uploads_on_and_keeps_live_clips_first() {
     until("everything", || old.iter().chain([&live]).all(|p| done(&u, p)));
     let order: Vec<String> = s.server.seen("put").iter().map(|p| p.path[15..19].to_owned()).collect();
     assert!(order.iter().position(|n| n == "live").unwrap() <= 1, "the live clip overtakes the backlog: {order:?}");
+    u.stop();
+}
+
+#[test]
+fn the_backlog_goes_out_on_several_streams_unless_capped() {
+    let s = Station::new("streams");
+    let delay = Duration::from_millis(300);
+    s.server.state().put_delay = delay;
+    let u = s.uploader_with(Some(4));
+    let clips: Vec<PathBuf> = ["A1", "B2", "C3", "D4", "E5", "F6", "G7", "H8"].iter().map(|c| s.clip(c)).collect();
+    u.backfill(&s.dir.join("TEST_2026")).unwrap();
+    until("the backlog", || clips.iter().all(|c| done(&u, c)));
+    let at: Vec<Instant> = s.server.seen("put").iter().map(|p| p.at).collect();
+    assert_eq!(at.len(), 8, "each clip once");
+    assert!(at[3] - at[0] < delay / 2, "four at a time: {:?}", at[3] - at[0]);
+    assert!(at[4] - at[0] >= delay - Duration::from_millis(20), "never more than four");
+
+    // With a speed cap, one at a time.
+    let mut cfg = s.engine.cfg();
+    cfg.upload_max_kbps = Some(100_000);
+    s.engine.set_cfg(cfg);
+    let more: Vec<PathBuf> = ["J1", "K2", "L3"].iter().map(|c| s.clip(c)).collect();
+    u.backfill(&s.dir.join("TEST_2026")).unwrap();
+    until("the rest", || more.iter().all(|c| done(&u, c)));
+    let at: Vec<Instant> = s.server.seen("put").iter().skip(8).map(|p| p.at).collect();
+    assert!(at.windows(2).all(|w| w[1] - w[0] >= delay - Duration::from_millis(20)), "one at a time");
     u.stop();
 }

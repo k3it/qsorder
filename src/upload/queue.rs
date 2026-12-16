@@ -303,6 +303,16 @@ impl Queue {
         first.cloned()
     }
 
+    /// Takes the next job to send, marking it uploading, so no other stream takes it too.
+    pub fn claim(&self, now: DateTime<Utc>) -> Option<Job> {
+        let job = self.next(now)?;
+        let mut mem = lock(&self.mem);
+        let open = mem.open.get_mut(&job.id).filter(|j| j.state == State::Pending)?;
+        open.state = State::Uploading;
+        open.updated_at = ms(now);
+        Some(open.clone())
+    }
+
     /// Saves an unfinished `job` (its attempts and retry time as given) in `state`.
     pub fn set(&self, job: &Job, state: State, err: Option<String>) -> Result<()> {
         let mut mem = lock(&self.mem);
