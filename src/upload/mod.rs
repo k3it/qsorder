@@ -281,7 +281,7 @@ pub fn limits(s: &Seen) -> (Option<String>, Option<String>) {
     let paid_part =
         (paid > 0 || me.account.is_some()).then(|| format!("{} paid{}", thousands(paid), expires.unwrap_or_default()));
     if !s.metering_on {
-        let main = format!("Unlimited until {}", utc_date(me.metering.starts_at));
+        let main = format!("Unlimited QSO search index uploads until {}", utc_date(me.metering.starts_at));
         return (Some(main), paid_part.filter(|_| paid > 0));
     }
     let free = s.left.map(|l| l.free).or_else(|| me.free.values().min().copied()).or(s.full_free);
