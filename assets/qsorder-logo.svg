@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- qsorder: the tape recorder mark (two reels, tape, head), redrawn as a vector icon. -->
+  <defs>
+    <g id="reel" stroke="none">
+      <circle r="1" fill="#7a92cc"/>
+      <path d="M0 0L0 -1A1 1 0 0 1 0.866 0.5Z" fill="#a24ea6"/>
+      <path d="M0 0L-0.866 0.5A1 1 0 0 1 0 -1Z" fill="#1aa3e6"/>
+    </g>
+    <g id="reel2" stroke="none">
+      <circle r="1" fill="#a24ea6"/>
+      <path d="M0 0L0 -1A1 1 0 0 1 0.866 0.5Z" fill="#7a92cc"/>
+      <path d="M0 0L-0.866 0.5A1 1 0 0 1 0 -1Z" fill="#1aa3e6"/>
+    </g>
+  </defs>
+  <g stroke="#111" stroke-linecap="round" stroke-linejoin="round">
+    <!-- tape: from the left reel round the guides and head to the right reel -->
+    <path d="M28 126C26 166 52 190 84 200L114 214H142L172 200C204 190 234 162 232 112" fill="none" stroke-width="7"/>
+    <circle cx="84" cy="200" r="8" fill="#fff" stroke-width="5"/>
+    <circle cx="172" cy="200" r="8" fill="#fff" stroke-width="5"/>
+    <rect x="110" y="206" width="36" height="22" rx="5" fill="#fff" stroke-width="6"/>
+    <!-- reels -->
+    <g transform="translate(72 116) scale(45) rotate(-20)">
+      <use href="#reel"/>
+      <path d="M0 0V-1M0 0L0.866 0.5M0 0L-0.866 0.5" stroke-width="0.09"/>
+      <circle r="1" fill="none" stroke-width="0.12"/>
+      <circle r="0.2" fill="#fff" stroke-width="0.09"/>
+    </g>
+    <g transform="translate(178 100) scale(55) rotate(10)">
+      <use href="#reel2"/>
+      <path d="M0 0V-1M0 0L0.866 0.5M0 0L-0.866 0.5" stroke-width="0.08"/>
+      <circle r="1" fill="none" stroke-width="0.1"/>
+      <circle r="0.17" fill="#fff" stroke-width="0.08"/>
+    </g>
+    <!-- antenna tower and its signal -->
+    <path d="M93 66L104 8L115 66M96 50H112M99 34H109M101 22H107M94 64L110 36M114 64L98 36" fill="none" stroke-width="3.5"/>
+    <path d="M117 18L130 10L127 22L143 12" fill="none" stroke-width="3.5"/>
+  </g>
+</svg>

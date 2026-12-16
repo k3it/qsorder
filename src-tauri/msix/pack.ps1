@@ -29,11 +29,11 @@ $exe = Join-Path $app 'target\release\qsorder.exe'
 if (-not (Test-Path $exe)) { throw "$exe not found: run cargo tauri build first" }
 
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
-New-Item -ItemType Directory -Force (Join-Path $layout 'Assets') | Out-Null
+New-Item -ItemType Directory -Force $layout | Out-Null
 Copy-Item $exe $layout
-foreach ($logo in 'StoreLogo', 'Square44x44Logo', 'Square150x150Logo') {
-  Copy-Item (Join-Path $app "icons\$logo.png") (Join-Path $layout 'Assets')
-}
+# Logos in every size Windows asks for (rendered from assets/qsorder-logo.svg); resources.pri,
+# made below, lets it pick the right one for the screen.
+Copy-Item -Recurse (Join-Path $PSScriptRoot 'Assets') $layout
 
 $escape = { param($s) [Security.SecurityElement]::Escape($s) }
 $manifest = (Get-Content -Raw (Join-Path $PSScriptRoot 'AppxManifest.xml')).
@@ -44,10 +44,21 @@ $manifest = (Get-Content -Raw (Join-Path $PSScriptRoot 'AppxManifest.xml')).
   Replace('{{VERSION}}', $version)
 [IO.File]::WriteAllText((Join-Path $layout 'AppxManifest.xml'), $manifest) # UTF-8, no BOM
 
-# makeappx comes with the Windows SDK; take the newest one installed.
-$makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" -ErrorAction SilentlyContinue |
-  Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
-if (-not $makeappx) { throw 'makeappx.exe not found: install the Windows SDK' }
+# makeappx and makepri come with the Windows SDK; take the newest ones installed.
+function Find-SdkTool($name) {
+  $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\$name" -ErrorAction SilentlyContinue |
+    Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+  if (-not $tool) { throw "$name not found: install the Windows SDK" }
+  $tool
+}
+$makeappx = Find-SdkTool 'makeappx.exe'
+$makepri = Find-SdkTool 'makepri.exe'
+
+$priconfig = Join-Path $out 'priconfig.xml'
+& $makepri.FullName createconfig /cf $priconfig /dq en-US /o
+if ($LASTEXITCODE) { throw "makepri createconfig failed ($LASTEXITCODE)" }
+& $makepri.FullName new /pr $layout /cf $priconfig /mn (Join-Path $layout 'AppxManifest.xml') /of (Join-Path $layout 'resources.pri') /o
+if ($LASTEXITCODE) { throw "makepri new failed ($LASTEXITCODE)" }
 
 $package = Join-Path $out "qsorder_${version}_x64.msix"
 & $makeappx.FullName pack /o /d $layout /p $package
