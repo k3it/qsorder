@@ -47,6 +47,7 @@ impl Station {
             purchase_every: Duration::from_millis(50),
             purchase_for: Duration::from_secs(1),
             switch_jitter: Duration::from_millis(50),
+            live_for: Duration::from_secs(1),
         };
         let opts = Options { server: self.server.url.clone(), timing, streams, ..Options::default() };
         Uploader::spawn(Arc::clone(&self.engine), &self.dir.join("config.json"), opts).unwrap()
@@ -110,6 +111,10 @@ fn uploads_a_clip_and_reports_what_is_left() {
     assert_eq!(st.left.as_ref().map(|l| (l.call.as_str(), l.free, l.paid)), Some(("k3it", 1000, 0)));
     assert_eq!((st.queued, st.done_today, st.shared, st.state.as_str()), (0, 1, 1, "All uploaded"));
     assert_eq!(st.light, Light::Live);
+    until("the light dims when nothing goes to the site", || status(&u).light == Light::Quiet);
+    let asked = s.server.seen("me").len();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(s.server.seen("me").len(), asked, "the site is not asked to keep the light on");
     assert_eq!(st.metering_on, Some(false));
     assert!(st.limits.unwrap().starts_with("Unlimited until "));
     assert!(!serde_json::to_string(&status(&u)).unwrap().contains("qsk_"), "the key never reaches the status");

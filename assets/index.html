@@ -199,6 +199,8 @@ legend { padding: 0 5px; font-weight: 700; color: var(--accent); }
 #share .dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--dim); border: 1px solid var(--lo-2); }
 #share[data-light="on"] .dot { background: var(--accent); }
 #share[data-light="live"] .dot { background: var(--ok); }
+#share[data-light="quiet"] .dot { background: #0d4019; }
+:root[data-theme="dark"] #share[data-light="quiet"] .dot { background: #1a5530; }
 #share[data-light="waiting"] .dot { background: var(--focus); }
 #share[data-light="stopped"] .dot { background: var(--danger); }
 #share-count { font-weight: 400; color: var(--dim); }
@@ -984,7 +986,7 @@ function upMsg(text, bad) {
   $('up-msg').className = `hint${bad ? ' error' : ''}`;
 }
 
-const LIGHT = { off: 'Sharing off', on: 'Sharing on', live: 'Sharing live', waiting: 'Sharing paused', stopped: 'Sharing stopped' };
+const LIGHT = { off: 'Sharing off', on: 'Sharing on', live: 'Sharing live', quiet: 'Sharing on', waiting: 'Sharing paused', stopped: 'Sharing stopped' };
 
 /** The sharing light in the top bar. Other computers get only the light and the count. */
 function showLight(u) {

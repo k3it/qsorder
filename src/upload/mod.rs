@@ -43,6 +43,9 @@ pub struct Timing {
     pub purchase_for: Duration,
     /// Spreads the stations' calls at the start of metering and of each year.
     pub switch_jitter: Duration,
+    /// The light shows "live" for this long after the site last answered, then dims to "quiet".
+    /// The site is not asked just to keep the light on.
+    pub live_for: Duration,
 }
 
 impl Default for Timing {
@@ -55,6 +58,7 @@ impl Default for Timing {
             purchase_every: min(2),
             purchase_for: min(30),
             switch_jitter: min(10),
+            live_for: min(30),
         }
     }
 }
@@ -96,6 +100,8 @@ struct Inner {
     /// When the last `/v1/me` answer came.
     me_at: Option<Instant>,
     me_wanted: bool,
+    /// When the site last answered anything.
+    heard: Option<Instant>,
     left: Option<Left>,
     left_at: Option<Instant>,
     /// The yearly free amount, once seen (before metering, the site reports it for any call).
@@ -120,8 +126,10 @@ pub enum Light {
     Off,
     /// On, and the site has not been asked anything yet (nothing to send).
     On,
-    /// On, and the site answered last time.
+    /// On, and the site answered within the last half hour or so.
     Live,
+    /// On and fine when last heard, but nothing has gone to the site for a while.
+    Quiet,
     /// Offline, or the site asked to wait: clips are kept and go out later.
     Waiting,
     /// Stopped until the user acts (no uploads left, reconnect, account disabled).
@@ -501,6 +509,7 @@ impl Uploader {
         let first = !std::mem::replace(&mut st.announced, true);
         st.me = Some(me);
         st.me_at = Some(now);
+        st.heard = Some(now);
         if first {
             let me = st.me.as_ref().expect("just set");
             let account = if me.install.connected { "connected to an account" } else { "not connected to an account" };
@@ -606,7 +615,11 @@ impl Uploader {
             Ok(_) => {}
         }
         let kbps = self.engine.cfg().upload_max_kbps;
-        match client.put(&job, kbps) {
+        let answer = client.put(&job, kbps);
+        if !matches!(answer, Err(Fail::Offline(_))) {
+            lock(&self.st).heard = Some(Instant::now());
+        }
+        match answer {
             Ok(left) => {
                 set(&job, State::Done, None);
                 let mut st = lock(&self.st);
@@ -689,8 +702,10 @@ impl Uploader {
             Light::Stopped
         } else if paused.is_some() || retry.is_some() {
             Light::Waiting
-        } else if st.me.is_some() {
+        } else if st.heard.is_some_and(|t| now.duration_since(t) < self.timing.live_for) {
             Light::Live
+        } else if st.me.is_some() {
+            Light::Quiet
         } else {
             Light::On
         };

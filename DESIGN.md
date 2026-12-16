@@ -77,7 +77,8 @@ opt-in uploader to qsorder.hamradiomap.com.
 - `credentials.json` (mode 0600 on Unix) holds the key. The key is never part of `Config` or
   `/api/status`, which remote viewers can read. A test server (`--upload-server`) gets its own key
   file and queue (`credentials-<host>.json`, `upload-queue-<host>.redb`).
-- The GUI's sharing light (`Status::light`: off, on, live, waiting, stopped) and the shared count
+- The GUI's sharing light (`Status::light`: off, on, live, quiet, waiting, stopped; live dims to
+  quiet 30 min after the site last answered, and the site is never asked just for the light) and the shared count
   are all remote viewers get of the upload status.
 - Backfill walks a folder, hashes what passes `upload_check`, asks `POST /v1/recordings/check` in
   batches of 500, and queues only what the server lacks, as backlog.

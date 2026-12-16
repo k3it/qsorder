@@ -88,7 +88,8 @@ properly. Set `--gui-port 0` to turn the GUI off.
   unfinished clips first.
 - **Share QSOs** (the sharing light in the top bar): [uploading](#upload-to-qsorderhamradiomapcom)
   on and off, uploads left, the account and older recordings. The light shows whether sharing is
-  off, live, waiting for the network or stopped, with how many QSOs this PC has shared.
+  off, live (bright green; dark green after half an hour with nothing sent), waiting for the network
+  or stopped, with how many QSOs this PC has shared.
 
 Settings are saved in `%APPDATA%\qsorder\config.json` on Windows, `~/.config/qsorder/config.json` on
 Linux and `~/Library/Application Support/qsorder/config.json` on macOS.
