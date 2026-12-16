@@ -168,8 +168,22 @@ pub fn agent() -> ureq::Agent {
         .timeout_global(Some(TIMEOUT))
         .http_status_as_error(false)
         .user_agent(format!("qsorder/{version} ({})", std::env::consts::OS))
+        .tls_config(tls())
         .build()
         .into()
+}
+
+/// The system's TLS and certificate store on Windows and macOS.
+#[cfg(any(windows, target_os = "macos"))]
+fn tls() -> ureq::tls::TlsConfig {
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build()
+}
+
+/// rustls with Mozilla's root certificates everywhere else.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn tls() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::default()
 }
 
 fn read<T: DeserializeOwned>(v: Value) -> Result<T, Fail> {
