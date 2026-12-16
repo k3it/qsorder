@@ -31,7 +31,7 @@ if (-not (Test-Path $exe)) { throw "$exe not found: run cargo tauri build first"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force $layout | Out-Null
 Copy-Item $exe $layout
-# Logos in every size Windows asks for (rendered from assets/qsorder-logo.svg); resources.pri,
+# Logos in every size Windows asks for (assets/render-icons.sh makes them); resources.pri,
 # made below, lets it pick the right one for the screen.
 Copy-Item -Recurse (Join-Path $PSScriptRoot 'Assets') $layout
 
