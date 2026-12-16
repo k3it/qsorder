@@ -48,6 +48,7 @@ impl Station {
             purchase_for: Duration::from_secs(1),
             switch_jitter: Duration::from_millis(50),
             live_for: Duration::from_secs(1),
+            check_every: Duration::ZERO,
         };
         let opts = Options { server: self.server.url.clone(), timing, streams, ..Options::default() };
         Uploader::spawn(Arc::clone(&self.engine), &self.dir.join("config.json"), opts).unwrap()
@@ -347,7 +348,7 @@ fn backfill_queues_only_what_the_site_lacks() {
     std::fs::write(s.dir.join("TEST_2026").join("notes.txt"), b"not audio").unwrap();
 
     let sum = u.backfill(&s.dir.join("TEST_2026")).unwrap();
-    assert_eq!((sum.queued, sum.present, sum.skipped_name, sum.conflict), (2, 1, 1, 0), "{sum}");
+    assert_eq!((sum.queued, sum.present, sum.skipped_name), (2, 1, 1), "{sum}");
     until("the old recordings", || old.iter().all(|p| done(&u, p)));
     let names: Vec<String> = s.server.seen("put").iter().map(|p| p.path.clone()).collect();
     assert!(
@@ -412,5 +413,75 @@ fn the_backlog_goes_out_on_several_streams_unless_capped() {
     until("the rest", || more.iter().all(|c| done(&u, c)));
     let at: Vec<Instant> = s.server.seen("put").iter().skip(8).map(|p| p.at).collect();
     assert!(at.windows(2).all(|w| w[1] - w[0] >= delay - Duration::from_millis(20)), "one at a time");
+    u.stop();
+}
+
+#[test]
+fn older_recordings_are_found_and_queued_only_on_request() {
+    let s = Station::new("older");
+    let start = unix_now() - 10;
+    {
+        let mut st = s.server.state();
+        st.me = me(true, start, json!({ "k3it": 1 }), serde_json::Value::Null);
+        st.me["free_caps"] = json!({ "k3it": 1 });
+        st.threshold = 2;
+    }
+    // Three in the output folder, one of them on the site already, and two in an added folder.
+    let out = s.dir.join("rec").join("CQWW_2025");
+    let extra = s.dir.join("old");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::create_dir_all(&extra).unwrap();
+    let clip = |dir: &PathBuf, call: &str| {
+        let p = dir.join(format!("{call}_de_K3IT_CQWW_CW_20251129_101010Z_14MHz.mp3"));
+        std::fs::write(&p, format!("ID3 {call}")).unwrap();
+        p
+    };
+    let on_site = clip(&out, "ONSITE");
+    let older = [clip(&out, "OLD1"), clip(&out, "OLD2"), clip(&extra, "OLD3"), clip(&extra, "OLD4")];
+    let sha = qsorder::upload::queue::sha256_file(&on_site).unwrap().0;
+    s.server.state().files.insert("onsite_de_k3it_cqww_cw_20251129_101010z_14mhz.mp3".into(), sha);
+    let mut cfg = s.engine.cfg();
+    cfg.dir = s.dir.join("rec");
+    cfg.upload_folders = vec![extra.clone()];
+    s.engine.set_cfg(cfg);
+    // The site is busy at first: the scan waits as asked.
+    s.server.script("check", [Answer::error(429, "rate-limited").header("Retry-After", "1")]);
+
+    let u = s.uploader();
+    until("the first scan", || status(&u).older.done);
+    let o = status(&u).older;
+    assert_eq!((o.missing, o.covered, o.over), (4, 0, Some(3)), "one free upload left for 4: {o:?}");
+    assert_eq!(o.calls["K3IT"], 4);
+    assert!(o.contact_needed && o.threshold == Some(2));
+    assert_eq!((status(&u).free_call.as_deref(), status(&u).free_cap), (Some("K3IT"), Some(1)), "an amount of its own");
+    let checks = s.server.seen("check");
+    assert_eq!(checks.len(), 2);
+    assert!(checks[1].at - checks[0].at >= Duration::from_millis(950), "waited for Retry-After");
+    let assess: serde_json::Value = serde_json::from_slice(&s.server.seen("assess")[0].body).unwrap();
+    assert_eq!((assess["missing"].as_u64(), &assess["calls"]), (Some(4), &json!({ "k3it": 4 })));
+    assert_eq!(assess["oldest"], 1764411010);
+    assert!(
+        u.contact_link().unwrap().starts_with("mailto:author@example.test?subject=Backfill%20code&body=Hello%2C%0D%0A")
+    );
+    assert!(s.server.seen("put").is_empty(), "nothing is queued until the user says so");
+
+    // A backfill code for these QSOs covers them.
+    u.connect("QSO-BACK-FILL-0001", false).unwrap();
+    until("the code", || status(&u).older.covered > 0);
+    let o = status(&u).older;
+    assert_eq!((o.covered, o.over), (4, Some(0)), "{o:?}");
+
+    // Looking again reads nothing new from the site.
+    u.start_scan(false).unwrap();
+    until("the second scan", || !status(&u).older.scanning);
+    assert_eq!(s.server.seen("check").len(), 2, "answers are remembered");
+    assert_eq!(status(&u).older.missing, 4);
+
+    assert_eq!(u.queue_older().unwrap(), 4);
+    until("the uploads", || older.iter().all(|p| done(&u, p)));
+    assert!(!done(&u, &on_site));
+    u.start_scan(true).unwrap();
+    until("the last scan", || !status(&u).older.scanning);
+    assert_eq!(status(&u).older.missing, 0);
     u.stop();
 }

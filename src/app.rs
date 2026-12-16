@@ -255,7 +255,11 @@ pub fn open(target: &str) {
     use std::process::Command;
     let cmd = if cfg!(windows) {
         // `explorer` for folders: `start` would treat a path with spaces as a window title.
-        if target.starts_with("http") {
+        // A `mailto:` link holds `&` and `%`, which `cmd` would read as its own: the URL
+        // handler takes the link as it is.
+        if target.starts_with("mailto:") {
+            Command::new("rundll32").args(["url.dll,FileProtocolHandler", target]).spawn()
+        } else if target.starts_with("http") {
             Command::new("cmd").args(["/C", "start", "", target]).spawn()
         } else {
             Command::new("explorer").arg(target).spawn()

@@ -73,7 +73,7 @@ pub struct State {
     pub keys: HashSet<String>,
     next_key: u32,
     /// Files the site holds: name → sha256.
-    files: HashMap<String, String>,
+    pub files: HashMap<String, String>,
     /// Codes the site knows: `Code::account` for a registration code, else a backfill grant.
     pub codes: HashMap<String, Code>,
     /// The account this PC is on, by the codes' account names.

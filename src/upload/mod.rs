@@ -46,6 +46,9 @@ pub struct Timing {
     /// The light shows "live" for this long after the site last answered, then dims to "quiet".
     /// The site is not asked just to keep the light on.
     pub live_for: Duration,
+    /// Least time between two questions to the site about older recordings (it takes about 30
+    /// a minute).
+    pub check_every: Duration,
 }
 
 impl Default for Timing {
@@ -59,6 +62,7 @@ impl Default for Timing {
             purchase_for: min(30),
             switch_jitter: min(10),
             live_for: min(30),
+            check_every: Duration::from_millis(2100),
         }
     }
 }
@@ -174,8 +178,13 @@ pub struct Status {
     pub unlimited_until: Option<String>,
     /// The free uploads per callsign per year, once the site has shown it.
     pub free_per_year: Option<u64>,
-    /// Older recordings are being checked.
+    /// This station's call, when the site gives it a yearly free amount of its own.
+    pub free_call: Option<String>,
+    pub free_cap: Option<u64>,
+    /// Older recordings are being looked for.
     pub backfilling: bool,
+    /// Older recordings not on the site yet.
+    pub older: backfill::OlderView,
 }
 
 pub struct Uploader {
@@ -196,6 +205,9 @@ pub struct Uploader {
     in_flight: AtomicUsize,
     workers: Mutex<Vec<JoinHandle<()>>>,
     backfilling: AtomicBool,
+    older: Mutex<backfill::Older>,
+    /// When the site was last asked about older recordings.
+    last_check: Mutex<Option<Instant>>,
 }
 
 /// A random number in `[0, 1)`.
@@ -322,9 +334,14 @@ impl Uploader {
             in_flight: AtomicUsize::new(0),
             workers: Mutex::new(vec![]),
             backfilling: AtomicBool::new(false),
+            older: Mutex::default(),
+            last_check: Mutex::new(None),
         });
         let u = Arc::clone(&me);
         *lock(&me.thread) = Some(thread::spawn(move || u.run()));
+        if me.engine.cfg().upload {
+            me.start_scan(false).ok();
+        }
         Ok(me)
     }
 
@@ -702,6 +719,12 @@ impl Uploader {
         let on = st.me.as_ref().map(|_| metering_on_st(&st, now));
         let paused = st.paused.as_ref().filter(|(u, _)| *u > now);
         let retry = st.backoff.map(|(_, u)| u.saturating_duration_since(now));
+        // The station's call: the last upload's, or the only one the site lists.
+        let call = st.left.as_ref().map(|l| l.call.clone()).filter(|c| !c.is_empty()).or_else(|| {
+            let mut calls = me.into_iter().flat_map(|m| m.free.keys());
+            calls.next().filter(|_| calls.next().is_none()).cloned()
+        });
+        let own_cap = me.zip(call).and_then(|(m, c)| m.free_caps.get(&c).map(|n| (c.clone(), *n)));
         let light = if !st.enabled {
             Light::Off
         } else if st.blocked.is_some() {
@@ -764,7 +787,10 @@ impl Uploader {
             limits_detail,
             unlimited_until: me.filter(|_| on == Some(false)).map(|m| utc_date(m.metering.starts_at)),
             free_per_year: st.full_free,
+            free_call: own_cap.as_ref().map(|(c, _)| display_call(c)),
+            free_cap: own_cap.map(|(_, n)| n),
             backfilling: self.backfilling.load(Ordering::SeqCst),
+            older: self.older_view(me, on == Some(true), st.full_free),
         }
     }
 

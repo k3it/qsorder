@@ -51,6 +51,8 @@ pub struct Config {
     pub upload_max_kbps: Option<u32>,
     /// When the operator agreed that uploaded clips are public (RFC 3339), or "command line".
     pub upload_consent: Option<String>,
+    /// More folders to look for older QSO recordings in, besides the output folder.
+    pub upload_folders: Vec<PathBuf>,
 }
 
 /// A new secret for the remote access link: 22 random letters and digits (about 128 bits).
@@ -99,6 +101,7 @@ impl Default for Config {
             upload: false,
             upload_max_kbps: None,
             upload_consent: None,
+            upload_folders: vec![],
         }
     }
 }

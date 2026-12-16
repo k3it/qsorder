@@ -154,7 +154,7 @@ fn codes_switch_accounts_only_when_asked_and_add_backfill() {
 #[test]
 fn other_computers_cannot_act() {
     let s = setup("remote");
-    for action in ["enable", "disable", "connect", "disconnect", "buy", "backfill"] {
+    for action in ["enable", "disable", "connect", "disconnect", "buy", "rescan", "queue-older", "contact"] {
         let r = s
             .agent
             .post(format!("{}/api/upload/{action}?key=remotekey123", s.url))

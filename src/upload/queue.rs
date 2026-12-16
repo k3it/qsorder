@@ -23,6 +23,8 @@ use std::{
 const JOBS: TableDefinition<u64, &[u8]> = TableDefinition::new("jobs");
 /// Clip path → its newest job.
 const PATHS: TableDefinition<&[u8], u64> = TableDefinition::new("paths");
+/// Older recordings looked at: path → `Scanned` as JSON.
+const SCANS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("scans");
 /// The database's page cache; the file itself may grow larger.
 const CACHE_BYTES: usize = 4 << 20;
 
@@ -67,6 +69,31 @@ pub struct Job {
     /// Unix ms.
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// What a scan of older recordings learned about a file, so the next scan needs neither to read
+/// it again nor to ask the site again (while the file stays the same size and age).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scanned {
+    pub size: u64,
+    /// Modification time, Unix ms.
+    pub modified: i64,
+    pub sha256: String,
+    pub site: Option<Site>,
+    /// When the site was asked, Unix ms.
+    pub checked_at: i64,
+}
+
+/// The site's answer about a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Site {
+    /// On the site already.
+    Present,
+    /// Not on the site.
+    Missing,
+    /// Not a name the site takes.
+    Invalid,
 }
 
 /// A clip to add, hashed already.
@@ -192,6 +219,7 @@ impl Queue {
         let tx = db.begin_write()?;
         tx.open_table(JOBS)?;
         tx.open_table(PATHS)?;
+        tx.open_table(SCANS)?;
         tx.commit()?;
         let mut mem = Mem::default();
         let tx = db.begin_read()?;
@@ -344,6 +372,32 @@ impl Queue {
         }
     }
 
+    /// What the last scan learned about a file.
+    pub fn scanned(&self, path: &Path) -> Option<Scanned> {
+        let read = || -> Result<Option<Scanned>> {
+            let tx = self.db.begin_read()?;
+            let table = tx.open_table(SCANS)?;
+            let row = table.get(path_key(path))?;
+            Ok(row.and_then(|b| serde_json::from_slice(b.value()).ok()))
+        };
+        read().unwrap_or_else(|e| {
+            log::warn!("upload queue: {e:#}");
+            None
+        })
+    }
+
+    /// Saves what a scan learned, in one write.
+    pub fn save_scanned(&self, items: &[(PathBuf, Scanned)]) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        {
+            let mut t = tx.open_table(SCANS)?;
+            for (path, s) in items {
+                t.insert(path_key(path), serde_json::to_vec(s)?.as_slice())?;
+            }
+        }
+        tx.commit().context("saving the upload queue")
+    }
+
     /// The state of the newest job for this clip.
     pub fn state_of(&self, path: &Path) -> Option<State> {
         let path = std::path::absolute(path).ok()?;
@@ -460,6 +514,19 @@ mod tests {
         let items = ["G4XYZ", "OK1ABC", "UT0UM"].map(|c| new(&t.clip(c, if c == "UT0UM" { "one" } else { c }), false));
         assert_eq!(q.add_all(items.into(), Utc::now()).unwrap(), [true, true, false]);
         assert_eq!(q.counts().pending, 3);
+    }
+
+    #[test]
+    fn scans_are_remembered() {
+        let t = Tmp::new("scans");
+        let q = t.queue();
+        let a = t.clip("UT0UM", "one");
+        assert_eq!(q.scanned(&a), None);
+        let s = Scanned { size: 3, modified: 5, sha256: "ab".into(), site: Some(Site::Missing), checked_at: 7 };
+        q.save_scanned(&[(a.clone(), s.clone())]).unwrap();
+        let file = q.file().to_owned();
+        drop(q);
+        assert_eq!(Queue::open(&file, Duration::ZERO).unwrap().scanned(&a), Some(s));
     }
 
     #[test]

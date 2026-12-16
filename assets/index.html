@@ -187,11 +187,15 @@ legend { padding: 0 5px; font-weight: 700; color: var(--accent); }
 /* upload */
 #up { gap: 5px; }
 #up .hint { font-size: 12px; line-height: 1.3; color: var(--dim); overflow-wrap: anywhere; }
-#up .hint.warn { color: var(--warn); font-weight: 600; }
+#up .hint.warn, #up li.warn { color: var(--warn); font-weight: 600; }
 #up .hint.error { color: var(--danger); }
 #up-on-row { font-weight: 600; }
 #up-shared { font-weight: 600; }
-#up-codes { margin: 0; padding-left: 16px; }
+#up-codes, #up-older-notes { margin: 0; padding-left: 16px; }
+#up-folders { margin: 0; padding: 0; list-style: none; display: grid; gap: 2px; }
+#up-folders li { display: flex; align-items: center; gap: 6px; }
+#up-folders li span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#up-folders .btn { min-height: 20px; padding: 0 6px; }
 #up-detail { font-size: 12px; }
 #up .row .input { min-height: 26px; }
 /* The sharing light in the top bar: opens Share; on other computers, just the light. */
@@ -323,8 +327,11 @@ systemDark.onchange = applyTheme;
         </fieldset>
         <fieldset>
           <legend>Older recordings</legend>
-          <div class="row"><button type="button" id="up-backfill" class="btn">Upload older recordings…</button></div>
-          <div id="up-backfill-note" class="hint"></div>
+          <ul id="up-folders" class="hint"></ul>
+          <div class="row"><button type="button" id="up-add-folder" class="btn">Add folder…</button><button type="button" id="up-rescan" class="btn" title="Look through the folders again, and ask the site again about every recording it lacked">Rescan</button></div>
+          <div id="up-older" class="hint" role="status"></div>
+          <ul id="up-older-notes" class="hint"></ul>
+          <div class="row"><button type="button" id="up-queue-older" class="btn primary" hidden>Upload them</button><button type="button" id="up-contact" class="btn" hidden>Contact the author</button></div>
         </fieldset>
         <div id="up-msg" class="hint" role="status"></div>
       </div>
@@ -905,6 +912,7 @@ function showConfig(next, keepEdits = false) {
   $('restart').hidden = !info.restart;
   const upLocked = info.locked.includes('upload');
   $('up-on').checked = !!config.upload;
+  showFolders();
   $('up-on').disabled = upLocked;
   $('up-lock').hidden = !upLocked;
 }
@@ -1029,14 +1037,11 @@ function showUpload(u, states) {
       failed ? `${count(failed)} not uploaded, see the log` : '',
     ].filter(Boolean).join(' · ');
     $('up-disconnect').hidden = !u.has_key;
-    $('up-buy-note').textContent = (u.free_per_year ? `${count(u.free_per_year)} uploads per callsign per year are free`
+    $('up-buy-note').textContent = (u.free_cap != null ? `${u.free_call} gets ${count(u.free_cap)} free uploads a year`
+      : u.free_per_year ? `${count(u.free_per_year)} uploads per callsign per year are free`
       : 'Each callsign gets free uploads every year') + '; buy more for heavy contest seasons.'
       + (u.unlimited_until ? ` Uploads bought now count from ${u.unlimited_until}.` : '');
-    $('up-backfill').disabled = !on || u.backfilling;
-    $('up-backfill-note').textContent = u.backfilling ? 'Checking older recordings, see the log…'
-      : !on ? 'Turn uploads on first.'
-      : u.unlimited_until ? `Unlimited until ${u.unlimited_until}.`
-      : u.metering_on ? "Older recordings count against this year's free uploads." : '';
+    showOlder(u, on);
   }
   for (const c of clips) {
     const [text, kind] = UP_BADGE[states[c.id]] ?? [];
@@ -1155,16 +1160,92 @@ async function newKey(question) {
     upMsg(err.message, true);
   }
 }
-$('up-backfill').onclick = async () => {
-  $('up-backfill').disabled = true;
+/* Older recordings: the folders looked through, what the last look found, and what it means. */
+
+function showFolders() {
+  const items = [el('li', {}, el('span', {}, `${config.dir} (output folder)`))];
+  for (const dir of config.upload_folders ?? []) {
+    const remove = el('button', { type: 'button', className: 'btn', textContent: 'Remove', title: `Stop looking in ${dir}` });
+    remove.onclick = () => setFolders(config.upload_folders.filter(d => d !== dir));
+    items.push(el('li', {}, el('span', {}, dir), remove));
+  }
+  $('up-folders').replaceChildren(...items);
+}
+
+async function setFolders(dirs) {
   upMsg();
   try {
-    const r = await post('/api/browse');
-    if (r.status === 204) return; // cancelled, or no folder picker here
-    if (!r.ok) throw new Error(await r.text());
-    const { dir } = await r.json();
-    await uploadAction('backfill', { dir });
-    upMsg(`Checking ${dir} for recordings the site does not have yet.`);
+    await save({ upload_folders: dirs });
+    await uploadAction('rescan');
+  } catch (err) {
+    upMsg(err.message, true);
+  }
+}
+
+$('up-add-folder').onclick = async () => {
+  const r = await post('/api/browse');
+  if (r.status === 204) return; // cancelled, or no folder picker here
+  if (!r.ok) return upMsg(await r.text(), true);
+  const { dir } = await r.json();
+  if (dir !== config.dir && !(config.upload_folders ?? []).includes(dir)) setFolders([...(config.upload_folders ?? []), dir]);
+};
+
+function showOlder(u, on) {
+  const o = u.older ?? {}, plural = n => n === 1 ? 'recording is' : 'recordings are';
+  let text = '';
+  if (!on) text = 'Turn sharing on to look for older QSO recordings.';
+  else if (o.scanning) text = `Looking for older QSO recordings: ${o.progress ?? ''}…`;
+  else if (o.error) text = `Could not finish looking: ${o.error}`;
+  else if (o.done && o.missing) {
+    const range = o.oldest && o.newest ? ` (QSOs from ${day(o.oldest)} to ${day(o.newest)})` : '';
+    text = `${count(o.missing)} older QSO ${plural(o.missing)} not on the site yet${range}.`;
+  } else if (o.queued != null) text = `${count(o.queued)} older QSO recordings queued; they go after new clips.`;
+  else if (o.done) text = 'All older QSO recordings are on the site.';
+  $('up-older').textContent = text;
+  const notes = [];
+  if (on && o.done && o.missing && !o.scanning) {
+    if (u.unlimited_until) notes.push(`Uploads are unlimited until ${u.unlimited_until}. Any still waiting then will count.`);
+    if (o.covered) notes.push(`Backfill codes cover ${count(o.covered)} of them.`);
+    if (o.over) notes.push([`${count(o.over)} of them are more than this PC can upload now: buy more uploads, or ask for a backfill code.`, 'warn']);
+    if (o.contact_needed) notes.push(`For more than ${count(o.threshold)} older QSOs, ask the author for a backfill code.`);
+  }
+  const key = notes.flat().join('\n');
+  if ($('up-older-notes').dataset.text !== key) {
+    $('up-older-notes').dataset.text = key;
+    $('up-older-notes').replaceChildren(...notes.map(n => Array.isArray(n) ? el('li', { className: n[1] }, n[0]) : el('li', {}, n)));
+  }
+  $('up-queue-older').hidden = !(on && o.done && o.missing && !o.scanning);
+  $('up-contact').hidden = !(on && o.contact_needed && o.missing && !o.scanning);
+  $('up-rescan').disabled = !on || !!o.scanning;
+  $('up-queue-older').dataset.over = o.over ?? 0;
+}
+
+$('up-rescan').onclick = async () => {
+  upMsg();
+  try { await uploadAction('rescan'); } catch (err) { upMsg(err.message, true); }
+};
+
+$('up-queue-older').onclick = async () => {
+  const over = Number($('up-queue-older').dataset.over);
+  if (over && !confirm(`${count(over)} of these are more than this PC can upload now. They wait in the queue until more uploads are available. Queue them all?`)) return;
+  $('up-queue-older').disabled = true;
+  upMsg();
+  try {
+    const { queued } = await uploadAction('queue-older');
+    upMsg(`${count(queued)} older QSO recordings queued.`);
+  } catch (err) {
+    upMsg(err.message, true);
+  } finally {
+    $('up-queue-older').disabled = false;
+  }
+};
+
+$('up-contact').onclick = async () => {
+  upMsg();
+  try {
+    const { url } = await uploadAction('contact');
+    $('up-msg').replaceChildren('Your email program opened with a message ready to send (if it did not, ',
+      el('a', { href: url }, 'open it here'), ').');
   } catch (err) {
     upMsg(err.message, true);
   }

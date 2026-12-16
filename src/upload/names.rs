@@ -79,9 +79,69 @@ pub fn upload_check(path: &Path) -> Result<(), Skip> {
     Ok(())
 }
 
+/// The station's call and the QSO time (Unix seconds, UTC) of a clip, from its site name. The
+/// call is as written in the name (`k3it-p`); the time needs seconds in the name, else `None`.
+pub fn qso_of(site_name: &str) -> Option<(String, Option<i64>)> {
+    let stem = site_name.strip_suffix(".mp3").or_else(|| site_name.strip_suffix(".wav"))?;
+    let stem = match stem.rsplit_once('_') {
+        Some((head, n)) if head.ends_with("mhz") && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => stem,
+    };
+    let parts: Vec<&str> = stem.strip_suffix("mhz")?.split('_').collect();
+    let n = parts.len();
+    if n < 8 || parts[1] != "de" {
+        return None;
+    }
+    let digits: String = format!("{}{}", parts[n - 3], parts[n - 2]).chars().filter(char::is_ascii_digit).collect();
+    let time = (digits.len() >= 14)
+        .then(|| chrono::NaiveDateTime::parse_from_str(&digits[..14], "%Y%m%d%H%M%S").ok())
+        .flatten()
+        .map(|t| t.and_utc().timestamp());
+    Some((parts[2].to_owned(), time))
+}
+
+/// The call free uploads and backfill codes count against: `k3it-p`, `w1-k3it` → `k3it`. Drops
+/// portable suffixes and single digits, then keeps the longest part (the later one on a tie).
+pub fn base_call(call: &str) -> String {
+    const SUFFIXES: [&str; 8] = ["p", "m", "mm", "am", "qrp", "a", "lh", "r"];
+    let keep = |p: &&str| !p.is_empty() && !SUFFIXES.contains(p) && !(p.len() == 1 && p.as_bytes()[0].is_ascii_digit());
+    let parts: Vec<&str> = call.split('-').filter(keep).collect();
+    match parts.iter().copied().reduce(|best, p| if p.len() >= best.len() { p } else { best }) {
+        Some(b) => b.to_owned(),
+        None => call.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calls_and_times_from_names() {
+        let t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+        assert_eq!(
+            qso_of("ut0um_de_k3it_okomdx_dx_cw_20160415_024745z_14mhz.mp3"),
+            Some(("k3it".into(), Some(t("2016-04-15T02:47:45Z"))))
+        );
+        assert_eq!(
+            qso_of("w1aw-p_de_k3it-qrp_arrl-dx_ssb_20260301_120000z_28mhz_12.mp3"),
+            Some(("k3it-qrp".into(), Some(t("2026-03-01T12:00:00Z"))))
+        );
+        assert_eq!(qso_of("ut0um_de_k3it_dx_cw_20260101_0000z_7mhz.mp3"), Some(("k3it".into(), None)), "no seconds");
+        assert_eq!(qso_of("notes.mp3"), None);
+        for (call, base) in [
+            ("k3it", "k3it"),
+            ("k3it-p", "k3it"),
+            ("w1-k3it", "k3it"),
+            ("k3it-qrp", "k3it"),
+            ("dl-k3it-mm", "k3it"),
+            ("ea8-dl1abc", "dl1abc"),
+            ("k3it-2", "k3it"),
+            ("p", "p"),
+        ] {
+            assert_eq!(base_call(call), base, "{call}");
+        }
+    }
 
     #[test]
     fn decides_what_may_be_uploaded() {

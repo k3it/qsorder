@@ -318,6 +318,7 @@ impl Gui {
                 let patch = json!({ "upload": true, "upload_consent": chrono::Utc::now().to_rfc3339() });
                 self.apply(patch.as_object().expect("an object")).map_err(bad)?;
                 u.poke();
+                u.start_scan(false).ok(); // unless one is running
                 Ok(json!(u.status()))
             }
             "disable" => {
@@ -342,12 +343,12 @@ impl Gui {
                 }
             }
             "disconnect" => u.disconnect().map(|()| json!({})).map_err(|e| (500, format!("{e:#}"))),
-            "backfill" => {
-                let dir = body["dir"].as_str().unwrap_or_default();
-                if dir.trim().is_empty() {
-                    return Err((400, "Choose a folder.".into()));
-                }
-                u.start_backfill(dir.into()).map(|()| json!({})).map_err(|e| (400, e))
+            "rescan" => u.start_scan(true).map(|()| json!({})).map_err(|e| (400, e)),
+            "queue-older" => u.queue_older().map(|n| json!({ "queued": n })).map_err(|e| (400, e)),
+            "contact" => {
+                let link = u.contact_link().ok_or((404, "Look for older recordings first.".to_owned()))?;
+                crate::app::open(&link);
+                Ok(json!({ "url": link }))
             }
             "buy" => {
                 let qsos = body["qsos"].as_u64().map(|n| n as u32);
