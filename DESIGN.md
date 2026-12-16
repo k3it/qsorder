@@ -80,8 +80,25 @@ opt-in uploader to qsorder.hamradiomap.com.
 - The GUI's sharing light (`Status::light`: off, on, live, quiet, waiting, stopped; live dims to
   quiet 30 min after the site last answered, and the site is never asked just for the light) and the shared count
   are all remote viewers get of the upload status.
-- Backfill walks a folder, hashes what passes `upload_check`, asks `POST /v1/recordings/check` in
-  batches of 500, and queues only what the server lacks, as backlog.
+- Older recordings (`upload::backfill`): while uploads are on, a background scan walks the output
+  folder and `upload_folders`, at start, when uploads are turned on and on Rescan. Clips that pass
+  `upload_check` and are not queued are hashed, unless the `scans` table of the queue database
+  has the file at the same size and mtime; the site's answer is kept there too. Unknown files,
+  and on Rescan or after a day the missing ones, go to `POST /v1/recordings/check` in batches of
+  500, at least 2.1 s apart (below the server's rate limit), waiting out 429s. `present`
+  only means the site has the name; the scan never marks a job `done` from it. Nothing is queued
+  until the user clicks Upload them; `--upload-backfill` scans one folder and queues at once.
+- After a scan, `POST /v1/backfill/assess` sends the missing count, per call, and the QSO date
+  range; its `contact_needed`, `threshold` and `contact` (address, subject, body) decide the
+  Contact the author button, so no threshold or wording is in the client. The client's own
+  warning: missing clips are matched to backfill grants (base call in `calls`, QSO time from the
+  name before `qso_before`, up to `remaining`), the rest to each base call's free uploads left
+  (`free`, else `free_caps`, else `free_per_year`) and then the account's paid ones. Base call and
+  QSO time follow the server's rules (`names::base_call`, `names::qso_of`).
+- Codes: `POST /v1/redeem` takes registration and backfill codes alike. A registration code of
+  another account answers 409 `other-account` (told apart from `conflict` by its `error` code);
+  the page asks, then repeats it with `"switch": true`. Every field added since the first server
+  version is optional, so older servers still work.
 - Tests run against a scripted fake server (`tests/support/fake_server.rs`), never a real one.
 
 ## Behaviour carried over from 2.13

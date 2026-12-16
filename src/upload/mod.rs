@@ -46,8 +46,8 @@ pub struct Timing {
     /// The light shows "live" for this long after the site last answered, then dims to "quiet".
     /// The site is not asked just to keep the light on.
     pub live_for: Duration,
-    /// Least time between two questions to the site about older recordings (it takes about 30
-    /// a minute).
+    /// Least time between two questions to the site about older recordings, to stay below its
+    /// rate limit.
     pub check_every: Duration,
 }
 

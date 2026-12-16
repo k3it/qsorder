@@ -55,8 +55,8 @@ override them for that run.
 | `-D, --debug` | off | write a debug log to `qsorder-debug-log.txt`, next to the settings file |
 | `--upload` | off | upload each QSO clip to qsorder.hamradiomap.com (see [Upload](#upload-to-qsorderhamradiomapcom)) |
 | `--upload-max-kbps` | no cap | cap the upload speed, for shared links |
-| `--registration-code` | — | connect this PC to an account, once (never saved) |
-| `--upload-backfill` | — | also upload the older QSO recordings in this folder that the site does not have |
+| `--registration-code` | — | enter a registration or backfill code, once (never saved) |
+| `--upload-backfill` | — | queue the older QSO recordings in this folder that the site does not have, without asking |
 
 How it works: audio goes into a rolling buffer. For each `<contactinfo>` packet the clip
 `[timestamp - pre, timestamp + delay]` is cut and written as MP3 once the delay has passed. The
@@ -147,28 +147,40 @@ opens the site's buy page in your browser. Uploads bought there show up in qsord
 later, and the soonest expiry date is shown next to them.
 
 **Registration codes.** Buying from a PC connects that PC to your account. The site also gives
-you a registration code. Enter it under **Account** in Share QSOs, or start once with
+you a registration code. Enter it under **Account and codes** in Share QSOs, or start once with
 `--registration-code QSO-XXXX-XXXX-XXXX`, to connect another PC (a second operating position, a
-new computer) to the same account. **Disconnect this PC** removes the connection; the PC then
-uploads with free uploads only, under a new key.
+new computer) to the same account. A PC is on one account at a time: a code of another account
+asks before switching. **Disconnect this PC** removes the connection; the PC then uploads with
+free uploads only, under a new key.
+
+**Backfill codes.** For a large archive of older recordings, the author can give you a backfill
+code. Enter it in the same field. It covers older QSOs of the calls it names, logged before the
+code was issued, up to a number of uploads, and does not change the PC's account. Share QSOs
+lists the account and each code with what is left. Codes entered on a PC must be entered again
+after **Disconnect this PC**.
 
 **Offline.** Every QSO clip goes into a queue on disk first, and is sent from there, newest first.
-Several clips go at once (one per CPU core) unless the speed is capped. Without a network, clips wait in the queue, across restarts too, and go out by
-themselves once the network is back; recording never waits for uploads. `--upload-max-kbps` caps
+Several clips go at once (one per CPU core) unless the speed is capped. Without a network,
+clips wait in the queue, across restarts too, and go out by themselves once the network is back;
+recording never waits for uploads. `--upload-max-kbps` caps
 the speed, for a satellite link shared with others, for example.
 
-**Older recordings.** **Upload older recordings…** (or `--upload-backfill <folder>`) looks through
-a folder, asks the site which of its QSO clips it already has, and queues the rest behind new
-clips. Running it again sends nothing twice.
+**Older recordings.** While sharing is on, qsorder looks through the output folder, and any
+folders you add under **Older recordings** in Share QSOs, for QSO clips the site does not have
+yet: at start, when sharing is turned on, and on **Rescan**. It shows how many it found and
+whether your uploads and backfill codes cover them, and queues nothing until you click **Upload
+them**; they then go after new clips. For a very large archive it suggests asking for a backfill
+code, and **Contact the author** opens an email ready to send. `--upload-backfill <folder>`
+queues a folder's missing clips without asking. Nothing is ever sent twice.
 
 **Files.** Two things live next to the settings file:
 
 - `credentials.json` holds this PC's upload key. It is never shown in the GUI, also not to remote
   viewers. Keep it private: whoever has it can upload as this PC. If it is deleted, the PC
   starts over with a new key and no account.
-- `upload-queue.redb` lists the clips waiting and those sent. Deleting it loses the waiting ones
-  and the count of QSOs shared; nothing already on the site is sent twice after a new
-  **Upload older recordings…**.
+- `upload-queue.redb` lists the clips waiting and those sent, and what qsorder learned about
+  older recordings (so they are read only once). Deleting it loses the waiting clips and the
+  count of QSOs shared; the next look for older recordings finds again what is not on the site.
 
 ## Desktop app (experimental)
 
