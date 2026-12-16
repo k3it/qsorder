@@ -117,7 +117,7 @@ fn uploads_a_clip_and_reports_what_is_left() {
     thread::sleep(Duration::from_millis(300));
     assert_eq!(s.server.seen("me").len(), asked, "the site is not asked to keep the light on");
     assert_eq!(st.metering_on, Some(false));
-    assert!(st.limits.unwrap().starts_with("Unlimited until "));
+    assert!(st.limits.unwrap().starts_with("Unlimited QSO search index uploads until "));
     assert!(!serde_json::to_string(&status(&u)).unwrap().contains("qsk_"), "the key never reaches the status");
     let log: Vec<String> = s.engine.events_since(0).into_iter().map(|e| e.text).collect();
     assert!(log.iter().any(|t| t == "uploaded UT0UM_de_K3IT_TEST_CW_20261215_101010Z_14MHz.mp3 (0 queued)"), "{log:?}");

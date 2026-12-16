@@ -170,7 +170,7 @@ pub struct Status {
     pub backfills: Vec<Grant>,
     /// The status line: "All uploaded", "Offline, retrying in 5 min"…
     pub state: String,
-    /// "Unlimited until 1 January 2027" or "1,742 left"; `None` when not known.
+    /// "Unlimited QSO search index uploads until 1 January 2027" or "1,742 left"; `None` when not known.
     pub limits: Option<String>,
     /// "K3IT: 742 free this year · 1,000 paid · expires 5 March 2027".
     pub limits_detail: Option<String>,
@@ -964,7 +964,10 @@ mod tests {
         let off = me(false, &[("k3it", 1000)], None);
         let l1000 = left("k3it", 1000, 0);
         // Before metering, the full amount is never shown as a countdown.
-        assert_eq!(lines(Some(&off), Some(&l1000), false), (Some("Unlimited until 1 January 2027".into()), None));
+        assert_eq!(
+            lines(Some(&off), Some(&l1000), false),
+            (Some("Unlimited QSO search index uploads until 1 January 2027".into()), None)
+        );
         let off_paid = me(false, &[], Some(acct.clone()));
         assert_eq!(
             lines(Some(&off_paid), None, false).1.as_deref(),
