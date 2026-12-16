@@ -85,8 +85,10 @@ properly. Set `--gui-port 0` to turn the GUI off.
   a player for this session's recordings, and the log. Clips that look silent are flagged.
 - **Config** (the gear in the top bar): every setting. Most apply as soon as they are saved; the
   hotkey, GUI port, remote access and debug log need a restart, which the GUI offers. It waits for
-  unfinished clips first. The **Upload** section at the bottom turns
-  [uploading](#upload-to-qsorderhamradiomapcom) on and off.
+  unfinished clips first.
+- **Share QSOs** (the sharing light in the top bar): [uploading](#upload-to-qsorderhamradiomapcom)
+  on and off, uploads left, the account and older recordings. The light shows whether sharing is
+  off, live, waiting for the network or stopped, with how many QSOs this PC has shared.
 
 Settings are saved in `%APPDATA%\qsorder\config.json` on Windows, `~/.config/qsorder/config.json` on
 Linux and `~/Library/Application Support/qsorder/config.json` on macOS.
@@ -128,7 +130,8 @@ run on the next free port for this run, or to exit. N1MM must then also send con
 
 qsorder can upload each QSO clip to [qsorder.hamradiomap.com](https://qsorder.hamradiomap.com),
 where both stations of the contact can find and play it. Uploading is off until you tick
-**Upload QSOs to qsorder.hamradiomap.com** in the Upload section of Config, or start with `--upload`.
+**Share QSO clips on qsorder.hamradiomap.com** in the Share QSOs window (click the sharing light
+in the top bar), or start with `--upload`.
 
 **What is shared, and what never is.** Each QSO clip is public as soon as it is uploaded: anyone
 can find it by either callsign. Hotkey and Snap buffer clips and continuous recordings never leave
@@ -137,19 +140,19 @@ spaces, `+`, `&`, apostrophes and accented letters, which can come from an N1MM 
 qsorder never moves or deletes your recordings.
 
 **Free and paid uploads.** Every callsign gets a number of free uploads each year. They count
-against the home call, so K3IT/P and W1/K3IT use K3IT's. The Upload section shows how many are
+against the home call, so K3IT/P and W1/K3IT use K3IT's. Share QSOs shows how many are
 left, or the date until which uploads are unlimited. For busy contest seasons, **Buy more uploads**
 opens the site's buy page in your browser. Uploads bought there show up in qsorder a few minutes
 later, and the soonest expiry date is shown next to them.
 
 **Registration codes.** Buying from a PC connects that PC to your account. The site also gives
-you a registration code. Enter it under **Connect** in the Upload section, or start once with
+you a registration code. Enter it under **Account** in Share QSOs, or start once with
 `--registration-code QSO-XXXX-XXXX-XXXX`, to connect another PC (a second operating position, a
 new computer) to the same account. **Disconnect this PC** removes the connection; the PC then
 uploads with free uploads only, under a new key.
 
-**Offline.** Every QSO clip goes into a queue on disk first, and is sent from there one at a time,
-newest first. Without a network, clips wait in the queue, across restarts too, and go out by
+**Offline.** Every QSO clip goes into a queue on disk first, and is sent from there, newest first.
+Several clips go at once (one per CPU core) unless the speed is capped. Without a network, clips wait in the queue, across restarts too, and go out by
 themselves once the network is back; recording never waits for uploads. `--upload-max-kbps` caps
 the speed, for a satellite link shared with others, for example.
 
@@ -162,8 +165,9 @@ clips. Running it again sends nothing twice.
 - `credentials.json` holds this PC's upload key. It is never shown in the GUI, also not to remote
   viewers. Keep it private: whoever has it can upload as this PC. If it is deleted, the PC
   starts over with a new key and no account.
-- `upload-queue/` holds one small file per clip waiting or sent (sent ones are forgotten after 90
-  days). It can be deleted when uploading is off and nothing is waiting.
+- `upload-queue.redb` lists the clips waiting and those sent. Deleting it loses the waiting ones
+  and the count of QSOs shared; nothing already on the site is sent twice after a new
+  **Upload older recordings…**.
 
 ## Desktop app (experimental)
 

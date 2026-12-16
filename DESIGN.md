@@ -16,9 +16,9 @@ opt-in uploader to qsorder.hamradiomap.com.
 | Hotkey | `global-hotkey` (default feature); Windows thread with its own message loop, Linux X11; not macOS | macOS needs the main-thread run loop |
 | CLI | `clap` derive, same short flags as 2.x where meaning is unchanged | migration is easy for users |
 | Release | static C runtime on Windows; universal (arm64 + x86_64) macOS binary | runs without the VC++ redistributable, and on Intel Macs |
-| HTTP client | `ureq` 3 with rustls and the bundled webpki roots | blocking, fits the std-thread design; no OpenSSL or system TLS library on any platform |
-| Upload queue | one JSON file per clip in `upload-queue/` next to the settings, written through a temp file and a rename | survives crashes and restarts; recording folders (often synced to cloud storage) get no extra files; a change of output folder does not lose jobs; tens of thousands of files a year need no database |
-| Uploader | one background thread, one file at a time | simple to reason about; never competes with itself for a slow link |
+| HTTP client | `ureq` 3; on Windows and macOS through the system TLS (SChannel, Secure Transport) and certificate store, elsewhere rustls (aws-lc) with Mozilla's roots | blocking, fits the std-thread design; on Windows and macOS TLS fixes come with OS updates; no OpenSSL on Linux |
+| Upload queue | `redb` (pure Rust, embedded) in `upload-queue.redb` next to the settings: jobs by id, and clip path → newest job; only unfinished jobs and the counts in memory | one file instead of one per clip; crash-safe commits; a first run can find tens of thousands of older recordings; recording folders (often synced to cloud storage) get no extra files; a change of output folder does not lose jobs |
+| Uploader | one thread decides when to send and hands jobs to upload streams: one per logical CPU, or one with a speed cap | a large backlog goes out in hours, not days; a capped link is never shared between streams |
 | Upload limits | shown as the server reports them (`GET /v1/me` and each upload's answer) | limits and dates can change without a new release |
 
 ## Audio timing (anchored on the N1MM timestamp)
@@ -56,11 +56,16 @@ opt-in uploader to qsorder.hamradiomap.com.
   and only `[a-z0-9._-]` once lower-cased (the server's rule; other names cannot be uploaded).
 - The hook hashes the clip (SHA-256) and adds a job to the queue. Jobs: `pending`, `uploading`,
   `done`, `conflict`, `rejected`. A job left `uploading` by a crash is `pending` at the next start.
-  A file that changed since it was queued is queued again under its new hash. Finished jobs are
-  pruned after 90 days; pending ones never expire.
+  A file that changed since it was queued is queued again under its new hash. Pending jobs never
+  expire, and finished ones are kept: they stop a clip from going twice, and count the QSOs this
+  computer has shared. `uploading` is only ever in memory; each other change is one commit, and
+  backfill commits a batch at a time. Only one qsorder can open the queue; a restarting one waits
+  up to 5 s for the old one to let go.
 - The uploader thread is idle while `upload` is off (re-checked every few seconds, so no restart
   is needed). It creates the install key at the first clip, not before. Order: live clips newest
-  first, then backlog oldest first.
+  first, then backlog oldest first. A stream claims its job (marked `uploading` under the queue's
+  lock), so no two streams send the same clip. A failed job gets the backoff's end as its retry
+  time, and failures in the same outage step the backoff once.
 - Each answer is mapped by its `error` code only: success → `done`; refusals and 409 → final;
   hash/length mismatch → retried twice; 401, 403 `account-disabled` and 402 block the queue until
   `/v1/me` shows the problem is gone; 429/503 wait for `Retry-After`; network errors, timeouts and
@@ -71,7 +76,9 @@ opt-in uploader to qsorder.hamradiomap.com.
   server's clock (`server_time`), plus up to 10 random minutes so stations do not call at once.
 - `credentials.json` (mode 0600 on Unix) holds the key. The key is never part of `Config` or
   `/api/status`, which remote viewers can read. A test server (`--upload-server`) gets its own key
-  file and queue (`credentials-<host>.json`, `upload-queue-<host>/`).
+  file and queue (`credentials-<host>.json`, `upload-queue-<host>.redb`).
+- The GUI's sharing light (`Status::light`: off, on, live, waiting, stopped) and the shared count
+  are all remote viewers get of the upload status.
 - Backfill walks a folder, hashes what passes `upload_check`, asks `POST /v1/recordings/check` in
   batches of 500, and queues only what the server lacks, as backlog.
 - Tests run against a scripted fake server (`tests/support/fake_server.rs`), never a real one.
