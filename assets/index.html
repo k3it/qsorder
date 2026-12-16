@@ -238,7 +238,7 @@ systemDark.onchange = applyTheme;
   </h1>
   <span id="remote" hidden></span>
   <span id="conn" class="dim" role="status"></span>
-  <span id="lan" class="dim" hidden>· Remote access (read only): <a id="url" class="mono" target="_blank" rel="noopener" title="The address without its key. Copy link gives the full secret link to pass on."></a><button id="copy" class="btn" type="button" title="Copy the secret link: anyone who has it can watch and listen">Copy link</button></span>
+  <span id="lan" class="dim" hidden>· Remote GUI (read only): <a id="url" class="mono" target="_blank" rel="noopener" title="The address without its key. Copy link gives the full secret link to pass on."></a><button id="copy" class="btn" type="button" title="Copy the secret link: anyone who has it can watch and listen">Copy link</button></span>
   <button id="listen" class="btn remote-only" type="button" title="Listen to the station's audio as it happens"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12"/></svg><span>Listen live</span></button>
   <span id="listen-state" class="dim remote-only" role="status"></span>
   <span class="grow"></span>
@@ -302,8 +302,8 @@ systemDark.onchange = applyTheme;
 <section class="win out local-only" id="share-win" role="dialog" aria-labelledby="share-title" tabindex="-1" hidden>
     <div class="title"><h2 id="share-title">Share QSOs</h2><button id="share-close" class="out" type="button" aria-label="Close Share QSOs" title="Close">×</button></div>
     <div class="body" id="up">
-      <label id="up-on-row" class="row"><input type="checkbox" id="up-on"> Share QSO clips on qsorder.hamradiomap.com</label>
-      <div class="hint">Anyone can find a shared clip by either callsign. Hotkey, Snap buffer and continuous recordings never leave this computer.</div>
+      <label id="up-on-row" class="row"><input type="checkbox" id="up-on"> Share QSO recordings on qsorder.hamradiomap.com</label>
+      <div class="hint">Makes individial QSO audio indexed and available at qsorder.hamradiomap.com. Hotkey, Snapped audio buffer and continuous recordings are not uploaded.</div>
       <div id="up-state" class="hint" role="status"></div>
       <div id="up-lock" class="hint" hidden>Set on the command line for this run.</div>
       <div id="up-more" class="body" style="padding:0;gap:8px">
@@ -342,7 +342,7 @@ systemDark.onchange = applyTheme;
   <form method="dialog">
     <div class="title"><h2 id="consent-title">Share QSOs</h2></div>
     <div class="body">
-      <p>Each QSO clip will be public: anyone can find it by either callsign on qsorder.hamradiomap.com. Hotkey, Snap buffer and continuous recordings never leave this computer.</p>
+      <p>QSO audio will be public: searchable by the DX callsign on qsorder.hamradiomap.com. Hotkey, Snap buffer and continuous recordings never leave this computer.</p>
       <div class="row"><button class="btn primary" value="on">Turn on</button><button class="btn" value="cancel">Cancel</button></div>
     </div>
   </form>
@@ -765,8 +765,8 @@ async function pollStatus() {
         $('url').textContent = "on (this computer's address is unknown)";
       }
       localUrl = s.local_url;
-      $('conn').textContent = s.exiting ? 'Quitting as soon as waiting clips are saved…'
-        : s.restarting ? 'Restarting as soon as waiting clips are saved…'
+      $('conn').textContent = s.exiting ? 'Quitting as soon as queued QSOs are saved…'
+        : s.restarting ? 'Restarting as soon as queued QSOs are saved…'
         : `v${s.version} · UDP port ${config.port}`;
     } catch {
       $('conn').className = 'bad';
@@ -785,20 +785,20 @@ $('record').onclick = async () => {
 
 const num = (name, label, unit, hint, max) => ({ name, label, unit, hint, max, type: 'number' });
 const GROUPS = {
-  'Recording': [
-    num('pre', 'Before the QSO', 'seconds', '', 600),
-    num('post', 'After the QSO', 'seconds', 'Clips are saved after this delay.', 600),
+  'Record': [
+    num('pre', 'Before the QSO log entry', 'seconds', '', 600),
+    num('post', 'After the QSO log entry', 'seconds', 'Audio is saved after this delay.', 600),
     { name: 'continuous', label: 'Continuous', type: 'checkbox', hint: 'Also record hourly files.' },
   ],
   'Audio': [
     { name: 'device', label: 'Input', type: 'select' },
-    { name: 'so2r', label: 'SO2R', type: 'checkbox', hint: 'Radio 1 left, radio 2 right.' },
+    { name: 'so2r', label: 'SO2R', type: 'checkbox', hint: 'Radio 1 left ch, radio 2 right ch.' },
     { name: 'rate', label: 'MP3 sample rate', type: 'select', hint: '' },
   ],
   'Logger': [
     num('port', 'UDP port', '', 'Where N1MM broadcasts contacts.', 65535),
-    { ...num('station', 'Only station', '', 'Station number; empty for all.'), optional: true },
-    { ...num('radio', 'Only radio', '', 'Radio number; empty for all.'), optional: true },
+    { ...num('station', 'Limit to station', '', 'Station number; empty for all.'), optional: true },
+    { ...num('radio', 'Limit to radio', '', 'Radio number; empty for all.'), optional: true },
   ],
   'Files': [{ name: 'dir', label: 'Output folder', type: 'text', browse: true }],
   'Application': [
@@ -995,7 +995,7 @@ function upMsg(text, bad) {
   $('up-msg').className = `hint${bad ? ' error' : ''}`;
 }
 
-const LIGHT = { off: 'Sharing off', on: 'Sharing on', live: 'Sharing live', quiet: 'Sharing on', waiting: 'Sharing paused', stopped: 'Sharing stopped' };
+const LIGHT = { off: 'Uploads off', on: 'Uploads on', live: 'Uploads live', quiet: 'Uploads on', waiting: 'Uploads paused', stopped: 'Uploads stopped' };
 
 /** The sharing light in the top bar. Other computers get only the light and the count. */
 function showLight(u) {
@@ -1010,10 +1010,10 @@ function showLight(u) {
     if (left && !u.blocked) text += ` · ${left}`;
   }
   $('share-text').textContent = text;
-  $('share-count').textContent = u?.shared ? `· ${count(u.shared)} QSOs shared` : '';
-  b.title = remote ? 'QSO clips shared on qsorder.hamradiomap.com from the recording computer'
-    : !u ? 'Uploads are not possible this run; see the log. Click for Share QSOs.'
-    : [on ? u.state : 'Sharing is off', u.limits_detail ?? u.limits, 'Click for Share QSOs.'].filter(Boolean).join('\n');
+  $('share-count').textContent = u?.shared ? `· ${count(u.shared)} QSOs indexed` : '';
+  b.title = remote ? 'QSO audio uploaded to qsorder.hamradiomap.com from the recording computer'
+    : !u ? 'Uploads are not possible this run; see the log. Click to share QSO audio.'
+    : [on ? u.state : 'Audio upload is off', u.limits_detail ?? u.limits, 'Click to Share QSO audio.'].filter(Boolean).join('\n');
 }
 
 /** The light, the Share window and the badges on the clips. */
@@ -1029,7 +1029,7 @@ function showUpload(u, states) {
   if (u) {
     $('up-reconnect').hidden = u.blocked !== 'reconnect';
     showCodes(u);
-    $('up-shared').textContent = `${count(u.shared)} QSO${u.shared === 1 ? '' : 's'} shared from this PC`
+    $('up-shared').textContent = `${count(u.shared)} QSO${u.shared === 1 ? '' : 's'} indexed from this PC`
       + (u.done_today ? ` · ${count(u.done_today)} today` : '');
     const failed = u.conflict + u.rejected;
     $('up-queue').textContent = [
@@ -1039,7 +1039,7 @@ function showUpload(u, states) {
     $('up-disconnect').hidden = !u.has_key;
     $('up-buy-note').textContent = (u.free_cap != null ? `${u.free_call} gets ${count(u.free_cap)} free uploads a year`
       : u.free_per_year ? `${count(u.free_per_year)} uploads per callsign per year are free`
-      : 'Each callsign gets free uploads every year') + '; buy more for heavy contest seasons.'
+      : 'Each callsign gets free uploads every year') + '; buy additional upload tokens for active contesting.'
       + (u.unlimited_until ? ` Uploads bought now count from ${u.unlimited_until}.` : '');
     showOlder(u, on);
   }
@@ -1193,21 +1193,21 @@ $('up-add-folder').onclick = async () => {
 function showOlder(u, on) {
   const o = u.older ?? {}, plural = n => n === 1 ? 'recording is' : 'recordings are';
   let text = '';
-  if (!on) text = 'Turn sharing on to look for older QSO recordings.';
-  else if (o.scanning) text = `Looking for older QSO recordings: ${o.progress ?? ''}…`;
+  if (!on) text = 'Turn uploads on to look for older QSO recordings.';
+  else if (o.scanning) text = `Looking for previous QSO recordings: ${o.progress ?? ''}…`;
   else if (o.error) text = `Could not finish looking: ${o.error}`;
   else if (o.done && o.missing) {
     const range = o.oldest && o.newest ? ` (QSOs from ${day(o.oldest)} to ${day(o.newest)})` : '';
-    text = `${count(o.missing)} older QSO ${plural(o.missing)} not on the site yet${range}.`;
-  } else if (o.queued != null) text = `${count(o.queued)} older QSO recordings queued; they go after new clips.`;
-  else if (o.done) text = 'All older QSO recordings are on the site.';
+    text = `${count(o.missing)} previously recorded QSO ${plural(o.missing)} not on the qsorder.hamradiomap.com yet${range}.`;
+  } else if (o.queued != null) text = `${count(o.queued)} previously recorded QSO queued.`;
+  else if (o.done) text = 'All older QSO recordings are found at qsorder.hamradiomap.com.';
   $('up-older').textContent = text;
   const notes = [];
   if (on && o.done && o.missing && !o.scanning) {
-    if (u.unlimited_until) notes.push(`Uploads are unlimited until ${u.unlimited_until}. Any still waiting then will count.`);
+    if (u.unlimited_until) notes.push(`Uploads are unlimited until ${u.unlimited_until}.`);
     if (o.covered) notes.push(`Backfill codes cover ${count(o.covered)} of them.`);
     if (o.over) notes.push([`${count(o.over)} of them are more than this PC can upload now: buy more uploads, or ask for a backfill code.`, 'warn']);
-    if (o.contact_needed) notes.push(`For more than ${count(o.threshold)} older QSOs, ask the author for a backfill code.`);
+    if (o.contact_needed) notes.push(`For more than ${count(o.threshold)} previous QSOs, ask the author for a backfill code.`);
   }
   const key = notes.flat().join('\n');
   if ($('up-older-notes').dataset.text !== key) {
@@ -1250,7 +1250,7 @@ $('up-contact').onclick = async () => {
     upMsg(err.message, true);
   }
 };
-$('up-disconnect').onclick = () => newKey('Disconnect this PC from its account? Clips still upload, as a PC without an account. Connecting again needs a registration code, and backfill codes entered on this PC must be entered again.');
+$('up-disconnect').onclick = () => newKey('Disconnect this PC from its account? QSOs still upload, as a PC without an account. Connecting again needs a registration code, and backfill codes entered on this PC must be entered again.');
 $('up-reconnect').onclick = () => newKey("This PC's upload key is no longer valid. Make a new one? If this PC was connected to an account, connect it again with a registration code.");
 
 pollStatus();
