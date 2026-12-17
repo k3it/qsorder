@@ -31,8 +31,12 @@ const INDEX: &str = include_str!("../assets/index.html");
 const ICON: &[u8] = include_bytes!("../qsorder.ico");
 const MARK: &[u8] = include_bytes!("../qsorder-mark.png");
 
-/// Set in the environment of a process started by the GUI's Restart button.
+/// Set in the environment of a process started by the GUI's Restart button: to
+/// [`RESTARTED_FROM_BROWSER`] when the button was pressed in a browser, otherwise to "1".
 pub const RESTARTED: &str = "QSORDER_RESTARTED";
+/// The value of [`RESTARTED`] after a restart from a browser: the desktop app then starts in the
+/// tray, and the browser tab reconnects by itself.
+pub const RESTARTED_FROM_BROWSER: &str = "browser";
 
 /// Requests handled at once. More are turned away with 503, so a flood of requests cannot
 /// start unlimited threads in the recorder's process.
@@ -261,7 +265,8 @@ impl Gui {
             (true, "/api/restart") => {
                 if !self.restarting.swap(true, Ordering::SeqCst) {
                     let me = Arc::clone(self);
-                    thread::spawn(move || me.restart());
+                    let browser = param("from") == Some("browser");
+                    thread::spawn(move || me.restart(browser));
                 }
                 req.respond(Response::empty(204))
             }
@@ -389,12 +394,14 @@ impl Gui {
 
     /// Replaces this process with a fresh one, once waiting clips are written and the hourly
     /// file has ended.
-    fn restart(&self) {
+    /// `browser`: the Restart button was pressed in a browser, not in the desktop app's window.
+    fn restart(&self, browser: bool) {
         self.engine.shutdown(false);
         let err = match std::env::current_exe() {
             Ok(exe) => {
                 let mut cmd = std::process::Command::new(exe);
-                cmd.args(std::env::args_os().skip(1)).env(RESTARTED, "1");
+                let how = if browser { RESTARTED_FROM_BROWSER } else { "1" };
+                cmd.args(std::env::args_os().skip(1)).env(RESTARTED, how);
                 replace_process(cmd)
             }
             Err(e) => e,
@@ -429,11 +436,25 @@ fn replace_process(mut cmd: std::process::Command) -> std::io::Error {
 fn pick_folder(start: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
     // FolderBrowserDialog needs a single-threaded apartment, so run PowerShell with -STA. The
-    // start folder goes in through the environment: no quoting can break the script. Without an
-    // owner the dialog opens behind the browser, which has the focus; a hidden always-on-top
-    // owner brings it to the front.
+    // start folder goes in through the environment: no quoting can break the script.
+    // The browser has the focus, and Windows keeps a background process (this one) from taking
+    // it, so the dialog would open behind. Its owner is a shown, always-on-top, invisible 1x1
+    // window (an owned dialog stays above it), which takes the foreground with the Alt-key
+    // unlock (a synthetic Alt press lets SetForegroundWindow through).
     let script = "Add-Type -AssemblyName System.Windows.Forms | Out-Null; \
-         $o = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false }; \
+         Add-Type -Namespace Qsorder -Name Win -MemberDefinition '\
+           [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr h); \
+           [DllImport(\"user32.dll\")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr x);'; \
+         $a = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea; \
+         $o = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false; \
+           FormBorderStyle = 'None'; Opacity = 0; StartPosition = 'Manual'; \
+           Size = New-Object System.Drawing.Size(1, 1); \
+           Location = New-Object System.Drawing.Point(($a.X + $a.Width / 2), ($a.Y + $a.Height / 3)) }; \
+         $o.Show(); \
+         [Qsorder.Win]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); \
+         [Qsorder.Win]::SetForegroundWindow($o.Handle) | Out-Null; \
+         [Qsorder.Win]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero); \
+         $o.Activate(); \
          $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
          $d.Description = 'qsorder folder'; $d.SelectedPath = $env:QSORDER_START; \
          if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }; \

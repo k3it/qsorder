@@ -388,7 +388,8 @@ addEventListener('keydown', e => {
 // In the desktop app (which loads the page with ?app): open the full GUI in the default browser.
 // The app sends its window to the tray when it sees this.
 let localUrl = null;
-$('tab').hidden = !new URLSearchParams(location.search).has('app');
+const inApp = new URLSearchParams(location.search).has('app');
+$('tab').hidden = !inApp;
 $('tab').onclick = () => localUrl && window.open(localUrl, '_blank');
 
 let secretLink = null;
@@ -973,7 +974,8 @@ $('restart').querySelector('button').onclick = async e => {
   e.target.disabled = true;
   try {
     const port = config.gui_port, moved = info.gui_moved;
-    await post('/api/restart');
+    // From a browser, the restarted desktop app stays in the tray and this page reconnects.
+    await post(inApp ? '/api/restart' : '/api/restart?from=browser');
     // On the same port the status polling notices the new process by itself.
     while (moved) {
       await sleep(500);

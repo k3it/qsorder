@@ -10,7 +10,7 @@ use qsorder::{
     app,
     config::{self, Store},
     engine::Engine,
-    web::RESTARTED,
+    web::{RESTARTED, RESTARTED_FROM_BROWSER},
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use serde_json::{Map, Value};
@@ -32,7 +32,10 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    let restarted = std::env::var_os(RESTARTED).is_some();
+    let restarted = std::env::var_os(RESTARTED);
+    // Restarted from a browser: that tab reconnects, so the window stays in the tray.
+    let in_tray = restarted.as_deref().is_some_and(|v| v == RESTARTED_FROM_BROWSER);
+    let restarted = restarted.is_some();
     let file = config::default_file();
     let first_run = !file.exists();
     let (mut store, warning) = Store::load(file, Map::new());
@@ -80,6 +83,7 @@ fn run() -> Result<()> {
                 .inner_size(w, h)
                 .min_inner_size(640.0, 480.0)
                 .center()
+                .visible(!in_tray)
                 .build()?;
             tray(a.handle(), e)?;
             Ok(())
