@@ -9,7 +9,6 @@ trap 'rm -rf "$tmp"' EXIT
 
 full() { resvg -w "$1" -h "$1" assets/qsorder-icon.svg "$2"; }
 small() { resvg -w "$1" -h "$1" assets/qsorder-icon-small.svg "$2"; }
-bare() { resvg -w "$1" -h "$1" assets/qsorder-icon-unplated.svg "$2"; }
 pick() { if [ "$1" -lt 128 ]; then small "$@"; else full "$@"; fi; }
 ico() {
   local out=$1 files=()
@@ -30,15 +29,15 @@ ico qsorder.ico 16 24 32 48 64 128 256
 full 192 qsorder-mark.png
 
 # Microsoft Store package: every scale Windows asks for. Square44x44 is the taskbar and Start
-# menu icon, so always the small version. StoreLogo (the installer and the package list) has no
-# plate: the manifest's cream BackgroundColor fills the box Windows draws it in.
+# menu icon, so always the small version. StoreLogo is one large file with no scale variants:
+# the installer then scales it to fill its box (with variants it draws the logo at 50 px).
 a=src-tauri/msix/Assets
 rm -rf "$a" && mkdir -p "$a"
 for s in 100 200 400; do
-  bare $((50 * s / 100)) "$a/StoreLogo.scale-$s.png"
   small $((44 * s / 100)) "$a/Square44x44Logo.scale-$s.png"
   full $((150 * s / 100)) "$a/Square150x150Logo.scale-$s.png"
 done
+small 256 "$a/StoreLogo.png"
 for n in 16 24 32 48 256; do
   small "$n" "$a/Square44x44Logo.targetsize-$n.png"
   cp "$a/Square44x44Logo.targetsize-$n.png" "$a/Square44x44Logo.targetsize-${n}_altform-unplated.png"
