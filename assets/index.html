@@ -352,6 +352,9 @@ systemDark.onchange = applyTheme;
 <script>
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Gives up on a request that hangs. After a restart on Windows the browser's open connection
+// can stay open with nobody answering; the next try opens a new one, so the page reconnects.
+const get = url => fetch(url, { signal: AbortSignal.timeout(5000) });
 const post = (url, body = '') => fetch(url, { method: 'POST', headers: { 'X-Qsorder': '1' }, body });
 const el = (tag, props = {}, ...kids) => {
   const e = Object.assign(document.createElement(tag), props);
@@ -516,7 +519,7 @@ async function pollWaterfall() {
     if (document.hidden) { await sleep(200); continue; }
     try {
       const ch = $('ch').value;
-      const buf = await (await fetch(`/api/waterfall?from=${wf.next}&ch=${ch}`)).arrayBuffer();
+      const buf = await (await get(`/api/waterfall?from=${wf.next}&ch=${ch}`)).arrayBuffer();
       if (ch === $('ch').value) addColumns(new DataView(buf), new Uint8Array(buf, 12));
       await sleep(40);
     } catch {
@@ -727,7 +730,7 @@ function reset() {
 async function pollStatus() {
   for (;;) {
     try {
-      const s = await (await fetch(`/api/status?since=${lastEvent}`)).json();
+      const s = await (await get(`/api/status?since=${lastEvent}`)).json();
       if (s.boot !== boot) { // first contact, or the app was restarted
         reset();
         boot = s.boot;
@@ -917,8 +920,8 @@ function showConfig(next, keepEdits = false) {
   $('up-on').disabled = upLocked;
   $('up-lock').hidden = !upLocked;
 }
-const loadConfig = async () => showConfig(await (await fetch('/api/config')).json());
-const loadInputs = async () => { inputs = await (await fetch('/api/inputs')).json(); };
+const loadConfig = async () => showConfig(await (await get('/api/config')).json());
+const loadInputs = async () => { inputs = await (await get('/api/inputs')).json(); };
 
 async function save(patch, keepEdits) {
   try {
