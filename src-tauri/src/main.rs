@@ -10,11 +10,14 @@ use qsorder::{
     app,
     config::{self, Store},
     engine::Engine,
-    web::{RESTARTED, RESTARTED_FROM_BROWSER},
+    web::{RESTARTED, RESTARTED_IN_TRAY, WINDOW_HIDDEN},
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use serde_json::{Map, Value};
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, atomic::Ordering},
+};
 use tauri::{
     AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -33,8 +36,10 @@ fn main() {
 
 fn run() -> Result<()> {
     let restarted = std::env::var_os(RESTARTED);
-    // Restarted from a browser: that tab reconnects, so the window stays in the tray.
-    let in_tray = restarted.as_deref().is_some_and(|v| v == RESTARTED_FROM_BROWSER);
+    // Restarted while the window was in the tray (the GUI in a browser, which reconnects by
+    // itself): the window stays there.
+    let in_tray = restarted.as_deref().is_some_and(|v| v == RESTARTED_IN_TRAY);
+    WINDOW_HIDDEN.store(in_tray, Ordering::SeqCst);
     let restarted = restarted.is_some();
     let file = config::default_file();
     let first_run = !file.exists();
@@ -64,10 +69,8 @@ fn run() -> Result<()> {
                 // that is this GUI with full control, the window steps aside to the tray.
                 .on_new_window(move |to, _| {
                     app::open(to.as_str());
-                    if to.origin() == here
-                        && let Some(w) = handle.get_webview_window("main")
-                    {
-                        w.hide().ok();
+                    if to.origin() == here {
+                        hide_window(&handle);
                     }
                     NewWindowResponse::Deny
                 })
@@ -92,7 +95,7 @@ fn run() -> Result<()> {
         .on_window_event(|w, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                w.hide().ok();
+                hide_window(w.app_handle());
             }
         })
         .build(tauri::generate_context!())?
@@ -157,9 +160,18 @@ fn window_size(a: &tauri::App) -> (f64, f64) {
 
 fn show_window(a: &AppHandle) {
     if let Some(w) = a.get_webview_window("main") {
+        WINDOW_HIDDEN.store(false, Ordering::SeqCst);
         w.show().ok();
         w.unminimize().ok();
         w.set_focus().ok();
+    }
+}
+
+/// Sends the window to the tray; a restart then keeps it there.
+fn hide_window(a: &AppHandle) {
+    if let Some(w) = a.get_webview_window("main") {
+        WINDOW_HIDDEN.store(true, Ordering::SeqCst);
+        w.hide().ok();
     }
 }
 

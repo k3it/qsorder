@@ -32,11 +32,13 @@ const ICON: &[u8] = include_bytes!("../qsorder.ico");
 const MARK: &[u8] = include_bytes!("../qsorder-mark.png");
 
 /// Set in the environment of a process started by the GUI's Restart button: to
-/// [`RESTARTED_FROM_BROWSER`] when the button was pressed in a browser, otherwise to "1".
+/// [`RESTARTED_IN_TRAY`] when the desktop app's window was hidden, otherwise to "1".
 pub const RESTARTED: &str = "QSORDER_RESTARTED";
-/// The value of [`RESTARTED`] after a restart from a browser: the desktop app then starts in the
-/// tray, and the browser tab reconnects by itself.
-pub const RESTARTED_FROM_BROWSER: &str = "browser";
+/// The value of [`RESTARTED`] when the desktop app's window was hidden (the GUI in a browser):
+/// the new process starts in the tray too, and the browser tab reconnects by itself.
+pub const RESTARTED_IN_TRAY: &str = "tray";
+/// Whether the desktop app's window is hidden; the app keeps it current.
+pub static WINDOW_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 /// Requests handled at once. More are turned away with 503, so a flood of requests cannot
 /// start unlimited threads in the recorder's process.
@@ -265,8 +267,7 @@ impl Gui {
             (true, "/api/restart") => {
                 if !self.restarting.swap(true, Ordering::SeqCst) {
                     let me = Arc::clone(self);
-                    let browser = param("from") == Some("browser");
-                    thread::spawn(move || me.restart(browser));
+                    thread::spawn(move || me.restart());
                 }
                 req.respond(Response::empty(204))
             }
@@ -394,13 +395,12 @@ impl Gui {
 
     /// Replaces this process with a fresh one, once waiting clips are written and the hourly
     /// file has ended.
-    /// `browser`: the Restart button was pressed in a browser, not in the desktop app's window.
-    fn restart(&self, browser: bool) {
+    fn restart(&self) {
         self.engine.shutdown(false);
         let err = match std::env::current_exe() {
             Ok(exe) => {
                 let mut cmd = std::process::Command::new(exe);
-                let how = if browser { RESTARTED_FROM_BROWSER } else { "1" };
+                let how = if WINDOW_HIDDEN.load(Ordering::SeqCst) { RESTARTED_IN_TRAY } else { "1" };
                 cmd.args(std::env::args_os().skip(1)).env(RESTARTED, how);
                 replace_process(cmd)
             }
