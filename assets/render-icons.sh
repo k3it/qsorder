@@ -30,14 +30,16 @@ full 192 qsorder-mark.png
 
 # Microsoft Store package: every scale Windows asks for. Square44x44 is the taskbar and Start
 # menu icon, so always the small version. StoreLogo is one large file with no scale variants:
-# the installer then scales it to fill its box (with variants it draws the logo at 50 px).
+# the installer then scales it to fill its box (with variants it draws the logo at 50 px). It has
+# square corners, so none of the installer's grey box shows round them.
 a=src-tauri/msix/Assets
 rm -rf "$a" && mkdir -p "$a"
 for s in 100 200 400; do
   small $((44 * s / 100)) "$a/Square44x44Logo.scale-$s.png"
   full $((150 * s / 100)) "$a/Square150x150Logo.scale-$s.png"
 done
-small 256 "$a/StoreLogo.png"
+sed 's/ rx="184"//' assets/qsorder-icon-small.svg > "$tmp/square.svg"
+resvg -w 256 -h 256 "$tmp/square.svg" "$a/StoreLogo.png"
 for n in 16 24 32 48 256; do
   small "$n" "$a/Square44x44Logo.targetsize-$n.png"
   cp "$a/Square44x44Logo.targetsize-$n.png" "$a/Square44x44Logo.targetsize-${n}_altform-unplated.png"
