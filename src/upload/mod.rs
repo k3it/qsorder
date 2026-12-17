@@ -451,9 +451,13 @@ impl Uploader {
             }
         };
         if self.me_due(now) {
+            // Cleared before asking, not on the answer: a code connected meanwhile asks again,
+            // since this answer may predate it.
+            lock(&self.st).me_wanted = false;
             match client.me() {
                 Ok(me) => self.got_me(me),
                 Err(f) => {
+                    lock(&self.st).me_wanted = true;
                     self.failed(f);
                     return Duration::ZERO;
                 }
@@ -496,7 +500,6 @@ impl Uploader {
         if st.backoff.take().is_some() {
             self.log(Level::Info, "upload: back online".into());
         }
-        st.me_wanted = false;
         st.last_error = None;
         // Older servers do not say the yearly amount; before metering their counts are full.
         if me.free_per_year.is_some() {
