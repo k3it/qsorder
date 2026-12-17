@@ -24,7 +24,7 @@
       <uap:VisualElements
         DisplayName="{{DISPLAY_NAME}}"
         Description="Contest QSO audio recorder for N1MM Logger+"
-        BackgroundColor="transparent"
+        BackgroundColor="#F0ECDB"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png" />
     </Application>
