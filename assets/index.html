@@ -706,7 +706,6 @@ $('prev').onclick = () => step(-1);
 $('next').onclick = () => step(1);
 audio.onplay = () => { stopLive(); showPlayer(); };
 audio.onpause = showPlayer;
-audio.onended = () => step(1);
 audio.onerror = () => { if (current) $('now').replaceChildren(el('span', { className: 'error' }, `Can't play ${callOf(current)}: the file is missing or not readable.`)); };
 audio.ondurationchange = () => {
   if (Number.isFinite(audio.duration)) $('seek').max = audio.duration;
