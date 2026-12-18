@@ -1,6 +1,6 @@
 [package]
 name = "qsorder"
-version = "4.0.2"
+version = "4.2.0"
 edition = "2024"
 description = "Contest QSO audio recorder for N1MM Logger+"
 license = "GPL-3.0-or-later"
@@ -16,12 +16,22 @@ env_logger = "0.11.13"
 getrandom = "0.4.4"
 global-hotkey = { version = "0.11.0", optional = true }
 log = "0.4.35"
+md-5 = "0.11.0"
 mp3lame-encoder = "0.2.2" # LAME 3.100 (0.3 bundles an unreleased LAME 4.0 snapshot)
 opusic-c = "1.6.1"
+redb = "5.0.1"
 roxmltree = "0.21.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tiny_http = "0.12.0"
+
+# HTTPS for uploads. Windows and macOS use the system's TLS and certificate store,
+# so security fixes come with OS updates; elsewhere rustls (aws-lc) with Mozilla's roots.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default"] }
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }

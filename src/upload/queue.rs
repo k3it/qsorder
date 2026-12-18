@@ -1,0 +1,580 @@
+//! The upload queue: a small database (`upload-queue.redb` next to the settings) with a row for
+//! each clip waiting or sent, so jobs survive restarts and days offline. Audio files are never
+//! moved or deleted. Pending jobs never expire, and sent ones are kept: they are how a clip
+//! already sent is never sent twice, and how many QSOs this computer has shared.
+//!
+//! Only unfinished jobs and the counts are held in memory; finished jobs stay on disk.
+
+use crate::engine::lock;
+use anyhow::{Context, Result};
+use chrono::{DateTime, NaiveDate, Utc};
+use md5::{Digest, Md5};
+use redb::{CompactionMode, Database, DatabaseError, ReadableDatabase, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+/// Job id → the job as JSON.
+const JOBS: TableDefinition<u64, &[u8]> = TableDefinition::new("jobs");
+/// Clip path → its newest job.
+const PATHS: TableDefinition<&[u8], u64> = TableDefinition::new("paths");
+/// Older recordings looked at: path → `Scanned` as JSON.
+const SCANS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("scans");
+/// The database's page cache; the file itself may grow larger.
+const CACHE_BYTES: usize = 4 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Pending,
+    /// Being sent now. Only ever in memory: after a restart the job is pending again.
+    Uploading,
+    Done,
+    /// The site has a different file under this name. Never retried.
+    Conflict,
+    /// Refused for good (by the site, or because the file is gone).
+    Rejected,
+}
+
+impl State {
+    fn finished(self) -> bool {
+        matches!(self, State::Done | State::Conflict | State::Rejected)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Job {
+    /// The row's key: later jobs have larger ids.
+    #[serde(skip)]
+    pub id: u64,
+    /// Absolute path of the clip.
+    pub path: PathBuf,
+    /// The name the site knows it by (lower case).
+    pub basename: String,
+    /// MD5 of the file, lower-case hex; empty in a job saved before uploads used MD5.
+    #[serde(default)]
+    pub md5: String,
+    pub size: u64,
+    /// A clip just recorded; `false` for older recordings (backfill), which go after live ones.
+    pub live: bool,
+    pub state: State,
+    pub attempts: u32,
+    /// Unix ms; not before this.
+    pub next_attempt_at: Option<i64>,
+    pub last_error: Option<String>,
+    /// Unix ms.
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// What a scan of older recordings learned about a file, so the next scan needs neither to read
+/// it again nor to ask the site again (while the file stays the same size and age).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scanned {
+    pub size: u64,
+    /// Modification time, Unix ms.
+    pub modified: i64,
+    /// Empty in a scan saved before uploads used MD5: such a file is read and asked about again.
+    #[serde(default)]
+    pub md5: String,
+    pub site: Option<Site>,
+    /// When the site was asked, Unix ms.
+    pub checked_at: i64,
+}
+
+/// The site's answer about a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Site {
+    /// On the site already.
+    Present,
+    /// Not on the site.
+    Missing,
+    /// Not a name the site takes.
+    Invalid,
+}
+
+/// A clip to add, hashed already.
+pub struct New {
+    pub path: PathBuf,
+    pub basename: String,
+    pub md5: String,
+    pub size: u64,
+    pub live: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Counts {
+    pub pending: usize,
+    pub live_pending: usize,
+    pub conflict: usize,
+    pub rejected: usize,
+    pub done_today: usize,
+    /// Every clip this queue has sent.
+    pub done: usize,
+}
+
+#[derive(Default)]
+struct Mem {
+    /// Pending and uploading jobs.
+    open: HashMap<u64, Job>,
+    last_id: u64,
+    /// The newest job's `created_at`: each new job gets a later one, so jobs never tie.
+    last_ms: i64,
+    conflict: usize,
+    rejected: usize,
+    done: usize,
+    /// Jobs finished on this UTC day.
+    done_on: Option<(NaiveDate, usize)>,
+}
+
+impl Mem {
+    /// Takes in a new or changed job. Finished jobs never change again.
+    fn put(&mut self, job: Job) {
+        self.last_id = self.last_id.max(job.id);
+        self.last_ms = self.last_ms.max(job.created_at);
+        if !job.state.finished() {
+            self.open.insert(job.id, job);
+            return;
+        }
+        self.open.remove(&job.id);
+        match job.state {
+            State::Conflict => self.conflict += 1,
+            State::Rejected => self.rejected += 1,
+            _ => {
+                self.done += 1;
+                if let Some(day) = DateTime::from_timestamp_millis(job.updated_at).map(|t| t.date_naive()) {
+                    match &mut self.done_on {
+                        Some((d, n)) if *d == day => *n += 1,
+                        Some((d, _)) if *d > day => {}
+                        on => *on = Some((day, 1)),
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub struct Queue {
+    db: Database,
+    file: PathBuf,
+    mem: Mutex<Mem>,
+}
+
+/// MD5 (lower-case hex) and length of a file.
+pub fn md5_file(path: &Path) -> std::io::Result<(String, u64)> {
+    let mut f = std::fs::File::open(path)?;
+    let (mut hash, mut buf, mut len) = (Md5::new(), vec![0u8; 64 * 1024], 0u64);
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        len += n as u64;
+    }
+    Ok((hash.finalize().iter().map(|b| format!("{b:02x}")).collect(), len))
+}
+
+fn ms(t: DateTime<Utc>) -> i64 {
+    t.timestamp_millis()
+}
+
+fn path_key(path: &Path) -> &[u8] {
+    path.as_os_str().as_encoded_bytes()
+}
+
+fn decode(id: u64, bytes: &[u8]) -> Option<Job> {
+    let mut job: Job = serde_json::from_slice(bytes).ok()?;
+    job.id = id;
+    Some(job)
+}
+
+impl Queue {
+    /// Opens the queue, made if missing. Only one program can have it open at a time: while
+    /// another has it, tries again for up to `wait` (a restarting qsorder is still closing).
+    pub fn open(file: &Path, wait: Duration) -> Result<Queue> {
+        let what = || format!("upload queue {}", file.display());
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).with_context(what)?;
+        }
+        let until = Instant::now() + wait;
+        let mut db = loop {
+            match Database::builder().set_cache_size(CACHE_BYTES).create(file) {
+                Err(DatabaseError::DatabaseAlreadyOpen) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(200))
+                }
+                Err(DatabaseError::DatabaseAlreadyOpen) => {
+                    anyhow::bail!("{} is in use by another qsorder", file.display())
+                }
+                r => break r.with_context(what)?,
+            }
+        };
+        // Gives back the space finished writes left behind: quick, and rarely much.
+        if let Err(e) = db.compact(CompactionMode::Balanced) {
+            log::warn!("upload queue: not compacted: {e}");
+        }
+        let tx = db.begin_write()?;
+        tx.open_table(JOBS)?;
+        tx.open_table(PATHS)?;
+        tx.open_table(SCANS)?;
+        tx.commit()?;
+        let mut mem = Mem::default();
+        let tx = db.begin_read()?;
+        for row in tx.open_table(JOBS)?.iter()? {
+            let (id, bytes) = row?;
+            let Some(mut job) = decode(id.value(), bytes.value()) else {
+                log::warn!("upload queue: skipped unreadable job {}", id.value());
+                mem.last_id = mem.last_id.max(id.value());
+                continue;
+            };
+            if job.state == State::Uploading {
+                job.state = State::Pending;
+            }
+            mem.put(job);
+        }
+        Ok(Queue { db, file: file.to_owned(), mem: Mutex::new(mem) })
+    }
+
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+
+    /// Adds a clip, hashing it now. Returns false if this file, unchanged, is already queued (in
+    /// any state). A changed file is a new job, and an older pending job for it is dropped.
+    pub fn enqueue(&self, path: &Path, live: bool) -> Result<bool> {
+        let path = std::path::absolute(path)?;
+        let basename = super::names::site_name(&path).context("the file has no usable name")?;
+        let (md5, size) = md5_file(&path).with_context(|| format!("reading {}", path.display()))?;
+        self.add(path, basename, md5, size, live, Utc::now())
+    }
+
+    /// `enqueue` with the hash already known.
+    pub fn add(
+        &self,
+        path: PathBuf,
+        basename: String,
+        md5: String,
+        size: u64,
+        live: bool,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        Ok(self.add_all(vec![New { path, basename, md5, size, live }], now)?[0])
+    }
+
+    /// Adds clips in one write to disk; for each, whether it was added.
+    pub fn add_all(&self, items: Vec<New>, now: DateTime<Utc>) -> Result<Vec<bool>> {
+        let mut mem = lock(&self.mem);
+        let (mut last_id, mut last_ms) = (mem.last_id, mem.last_ms);
+        let (mut added, mut changed) = (vec![], vec![]);
+        let tx = self.db.begin_write()?;
+        {
+            let mut jobs = tx.open_table(JOBS)?;
+            let mut paths = tx.open_table(PATHS)?;
+            for n in items {
+                let newest_id = paths.get(path_key(&n.path))?.map(|g| g.value());
+                let newest = match newest_id {
+                    Some(id) => jobs.get(id)?.and_then(|b| decode(id, b.value())),
+                    None => None,
+                };
+                if newest.as_ref().is_some_and(|j| j.md5 == n.md5) {
+                    added.push(false);
+                    continue;
+                }
+                // Not one being sent right now: that one finishes as it is.
+                if let Some(mut old) = newest.filter(|j| mem.open.get(&j.id).is_some_and(|o| o.state == State::Pending))
+                {
+                    old.state = State::Rejected;
+                    old.last_error = Some("the file changed, sent again as a new job".into());
+                    old.updated_at = ms(now);
+                    jobs.insert(old.id, serde_json::to_vec(&old)?.as_slice())?;
+                    changed.push(old);
+                }
+                last_id += 1;
+                last_ms = ms(now).max(last_ms + 1);
+                let job = Job {
+                    id: last_id,
+                    path: n.path,
+                    basename: n.basename,
+                    md5: n.md5,
+                    size: n.size,
+                    live: n.live,
+                    state: State::Pending,
+                    attempts: 0,
+                    next_attempt_at: None,
+                    last_error: None,
+                    created_at: last_ms,
+                    updated_at: last_ms,
+                };
+                jobs.insert(job.id, serde_json::to_vec(&job)?.as_slice())?;
+                paths.insert(path_key(&job.path), job.id)?;
+                changed.push(job);
+                added.push(true);
+            }
+        }
+        tx.commit().context("saving the upload queue")?;
+        for job in changed {
+            mem.put(job);
+        }
+        Ok(added)
+    }
+
+    /// The next job to send: live clips newest first, then older recordings oldest first.
+    pub fn next(&self, now: DateTime<Utc>) -> Option<Job> {
+        let mem = lock(&self.mem);
+        let due = |j: &&Job| j.state == State::Pending && j.next_attempt_at.is_none_or(|t| t <= ms(now));
+        let order = |a: &&Job, b: &&Job| (a.created_at, a.id).cmp(&(b.created_at, b.id));
+        let live = mem.open.values().filter(due).filter(|j| j.live).max_by(order);
+        let first = live.or_else(|| mem.open.values().filter(due).min_by(order));
+        first.cloned()
+    }
+
+    /// Takes the next job to send, marking it uploading, so no other stream takes it too.
+    pub fn claim(&self, now: DateTime<Utc>) -> Option<Job> {
+        let job = self.next(now)?;
+        let mut mem = lock(&self.mem);
+        let open = mem.open.get_mut(&job.id).filter(|j| j.state == State::Pending)?;
+        open.state = State::Uploading;
+        open.updated_at = ms(now);
+        Some(open.clone())
+    }
+
+    /// Saves an unfinished `job` (its attempts and retry time as given) in `state`.
+    pub fn set(&self, job: &Job, state: State, err: Option<String>) -> Result<()> {
+        let mut mem = lock(&self.mem);
+        anyhow::ensure!(mem.open.contains_key(&job.id), "upload job {} is finished already", job.id);
+        let mut job = job.clone();
+        job.state = state;
+        job.last_error = err;
+        job.updated_at = ms(Utc::now());
+        if state != State::Uploading {
+            let tx = self.db.begin_write()?;
+            tx.open_table(JOBS)?.insert(job.id, serde_json::to_vec(&job)?.as_slice())?;
+            tx.commit().context("saving the upload queue")?;
+        }
+        mem.put(job);
+        Ok(())
+    }
+
+    pub fn counts(&self) -> Counts {
+        let today = Utc::now().date_naive();
+        let mem = lock(&self.mem);
+        let live_pending = mem.open.values().filter(|j| j.live).count();
+        Counts {
+            pending: mem.open.len(),
+            live_pending,
+            conflict: mem.conflict,
+            rejected: mem.rejected,
+            done_today: mem.done_on.filter(|(d, _)| *d == today).map_or(0, |(_, n)| n),
+            done: mem.done,
+        }
+    }
+
+    /// What the last scan learned about a file.
+    pub fn scanned(&self, path: &Path) -> Option<Scanned> {
+        let read = || -> Result<Option<Scanned>> {
+            let tx = self.db.begin_read()?;
+            let table = tx.open_table(SCANS)?;
+            let row = table.get(path_key(path))?;
+            Ok(row.and_then(|b| serde_json::from_slice(b.value()).ok()))
+        };
+        read().unwrap_or_else(|e| {
+            log::warn!("upload queue: {e:#}");
+            None
+        })
+    }
+
+    /// Saves what a scan learned, in one write.
+    pub fn save_scanned(&self, items: &[(PathBuf, Scanned)]) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        {
+            let mut t = tx.open_table(SCANS)?;
+            for (path, s) in items {
+                t.insert(path_key(path), serde_json::to_vec(s)?.as_slice())?;
+            }
+        }
+        tx.commit().context("saving the upload queue")
+    }
+
+    /// The state of the newest job for this clip.
+    pub fn state_of(&self, path: &Path) -> Option<State> {
+        let path = std::path::absolute(path).ok()?;
+        let read = || -> Result<Option<State>> {
+            let tx = self.db.begin_read()?;
+            let Some(id) = tx.open_table(PATHS)?.get(path_key(&path))?.map(|g| g.value()) else { return Ok(None) };
+            if let Some(j) = lock(&self.mem).open.get(&id) {
+                return Ok(Some(j.state));
+            }
+            Ok(tx.open_table(JOBS)?.get(id)?.and_then(|b| decode(id, b.value())).map(|j| j.state))
+        };
+        read().unwrap_or_else(|e| {
+            log::warn!("upload queue: {e:#}");
+            None
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeDelta;
+
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new(name: &str) -> Tmp {
+            let d = std::env::temp_dir().join(format!("qsorder-queue-{name}-{}", std::process::id()));
+            std::fs::remove_dir_all(&d).ok();
+            std::fs::create_dir_all(d.join("clips")).unwrap();
+            Tmp(d)
+        }
+        fn clip(&self, call: &str, body: &str) -> PathBuf {
+            let p = self.0.join("clips").join(format!("{call}_de_K3IT_TEST_CW_20261215_101010Z_14MHz.mp3"));
+            std::fs::write(&p, body).unwrap();
+            p
+        }
+        fn queue(&self) -> Queue {
+            Queue::open(&self.0.join("upload-queue.redb"), Duration::ZERO).unwrap()
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    fn new(p: &Path, live: bool) -> New {
+        let (md5, size) = md5_file(p).unwrap();
+        New { path: p.to_owned(), basename: super::super::names::site_name(p).unwrap(), md5, size, live }
+    }
+
+    #[test]
+    fn enqueue_dedupes_and_a_changed_file_is_a_new_job() {
+        let t = Tmp::new("dedupe");
+        let q = t.queue();
+        let a = t.clip("UT0UM", "one");
+        assert!(q.enqueue(&a, true).unwrap());
+        assert!(!q.enqueue(&a, true).unwrap(), "same file, same contents");
+        let job = q.next(Utc::now()).unwrap();
+        assert_eq!(job.basename, "ut0um_de_k3it_test_cw_20261215_101010z_14mhz.mp3");
+        // md5("one")
+        assert_eq!(job.md5, "f97c5d29941bfb1b2fdab0874906ab82");
+        assert_eq!((job.size, job.state, job.live), (3, State::Pending, true));
+        q.set(&job, State::Done, None).unwrap();
+        assert!(!q.enqueue(&a, true).unwrap(), "already uploaded");
+        assert!(q.set(&job, State::Pending, None).is_err(), "a finished job stays finished");
+
+        std::fs::write(&a, "two").unwrap();
+        assert!(q.enqueue(&a, true).unwrap(), "changed contents");
+        assert_eq!(q.state_of(&a), Some(State::Pending));
+        std::fs::write(&a, "three").unwrap();
+        assert!(q.enqueue(&a, true).unwrap());
+        let c = q.counts();
+        assert_eq!((c.pending, c.rejected, c.done_today, c.done), (1, 1, 1, 1), "the stale pending job is dropped");
+        assert_eq!(q.next(Utc::now()).unwrap().size, 5);
+    }
+
+    #[test]
+    fn live_newest_first_then_backlog_oldest_first() {
+        let t = Tmp::new("order");
+        let q = t.queue();
+        let now = Utc::now();
+        let add = |call: &str, live: bool, secs: i64| {
+            let n = new(&t.clip(call, call), live);
+            q.add(n.path, n.basename, n.md5, n.size, n.live, now + TimeDelta::seconds(secs)).unwrap();
+        };
+        add("OLD1", false, 0);
+        add("OLD2", false, 1);
+        add("LIVE1", true, 2);
+        add("LIVE2", true, 3);
+        let mut order = vec![];
+        let later = now + TimeDelta::minutes(1);
+        while let Some(job) = q.next(later) {
+            order.push(job.basename[..job.basename.find('_').unwrap()].to_owned());
+            q.set(&job, State::Done, None).unwrap();
+        }
+        assert_eq!(order, ["live2", "live1", "old1", "old2"]);
+
+        // A job waiting for its retry time is not due yet.
+        add("WAIT", true, 4);
+        let mut job = q.next(later).unwrap();
+        job.next_attempt_at = Some(ms(later + TimeDelta::minutes(5)));
+        q.set(&job, State::Pending, Some("hash-mismatch".into())).unwrap();
+        assert!(q.next(later).is_none());
+        assert!(q.next(later + TimeDelta::minutes(5)).is_some());
+    }
+
+    #[test]
+    fn a_batch_is_added_at_once() {
+        let t = Tmp::new("batch");
+        let q = t.queue();
+        let a = t.clip("UT0UM", "one");
+        q.enqueue(&a, true).unwrap();
+        let items = ["G4XYZ", "OK1ABC", "UT0UM"].map(|c| new(&t.clip(c, if c == "UT0UM" { "one" } else { c }), false));
+        assert_eq!(q.add_all(items.into(), Utc::now()).unwrap(), [true, true, false]);
+        assert_eq!(q.counts().pending, 3);
+    }
+
+    #[test]
+    fn scans_are_remembered() {
+        let t = Tmp::new("scans");
+        let q = t.queue();
+        let a = t.clip("UT0UM", "one");
+        assert_eq!(q.scanned(&a), None);
+        let s = Scanned { size: 3, modified: 5, md5: "ab".into(), site: Some(Site::Missing), checked_at: 7 };
+        q.save_scanned(&[(a.clone(), s.clone())]).unwrap();
+        let file = q.file().to_owned();
+        drop(q);
+        assert_eq!(Queue::open(&file, Duration::ZERO).unwrap().scanned(&a), Some(s));
+
+        // Saved before uploads used MD5: no hash, so the scan reads the file and asks again.
+        let old = r#"{"size":3,"modified":5,"sha256":"ab","site":"present","checked_at":7}"#;
+        assert_eq!(serde_json::from_str::<Scanned>(old).unwrap().md5, "");
+    }
+
+    #[test]
+    fn survives_a_restart() {
+        let t = Tmp::new("restart");
+        let q = t.queue();
+        let a = t.clip("UT0UM", "one");
+        let b = t.clip("G4XYZ", "two");
+        let c = t.clip("OK1ABC", "three");
+        q.enqueue(&a, true).unwrap();
+        q.enqueue(&b, false).unwrap();
+        q.enqueue(&c, true).unwrap();
+        let job = q.next(Utc::now()).unwrap();
+        q.set(&job, State::Done, None).unwrap();
+        let job = q.next(Utc::now()).unwrap();
+        q.set(&job, State::Uploading, None).unwrap();
+        assert_eq!(q.state_of(&a), Some(State::Uploading));
+        let e = Queue::open(q.file(), Duration::from_millis(300)).err().unwrap();
+        assert!(e.to_string().contains("in use by another qsorder"), "{e}");
+        let file = q.file().to_owned();
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(q);
+        });
+        // Waits for the other one to close.
+        let q = Queue::open(&file, Duration::from_secs(10)).unwrap();
+        closing.join().unwrap();
+        drop(q);
+
+        let q = t.queue();
+        assert_eq!(q.state_of(&c), Some(State::Done));
+        assert_eq!(q.state_of(&a), Some(State::Pending), "the interrupted upload is pending again");
+        assert_eq!(q.state_of(&b), Some(State::Pending));
+        assert_eq!(q.state_of(&t.0.join("clips/NOPE_de_K3IT_TEST_CW_20261215_101010Z_14MHz.mp3")), None);
+        let n = q.counts();
+        assert_eq!((n.pending, n.live_pending, n.done, n.done_today), (2, 1, 1, 1));
+        assert!(!q.enqueue(&a, true).unwrap());
+        assert!(!q.enqueue(&c, true).unwrap(), "sent ones are remembered");
+        // Ids keep growing after a restart.
+        let d = t.clip("DL1ABC", "four");
+        q.enqueue(&d, true).unwrap();
+        assert_eq!(q.next(Utc::now()).unwrap().id, 4);
+    }
+}

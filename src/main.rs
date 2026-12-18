@@ -67,6 +67,22 @@ struct Args {
     /// Write a debug log to qsorder-debug-log.txt, next to the config file.
     #[arg(short = 'D', long)]
     debug: bool,
+    /// Upload each QSO clip to qsorder.hamradiomap.com, where anyone can find it by either callsign.
+    #[arg(long)]
+    upload: bool,
+    /// Cap the upload speed, in kbit/s (for shared links) [default: no cap].
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    upload_max_kbps: Option<u32>,
+    /// Enter a registration code (connects this PC to an account) or a backfill code (used
+    /// once, never saved).
+    #[arg(long, value_name = "CODE")]
+    registration_code: Option<String>,
+    /// Also upload the older QSO recordings in this folder that the site does not have yet.
+    #[arg(long, value_name = "DIR")]
+    upload_backfill: Option<PathBuf>,
+    /// Upload server, for testing (its key and queue are kept apart from the real ones).
+    #[arg(long, hide = true)]
+    upload_server: Option<String>,
 }
 
 impl Args {
@@ -88,6 +104,9 @@ impl Args {
             ("gui_port", self.gui_port.filter(|p| *p != 0).map(Value::from)),
             ("gui_lan", flag(self.gui_lan)),
             ("debug", flag(self.debug)),
+            ("upload", flag(self.upload)),
+            ("upload_consent", self.upload.then(|| "command line".into())),
+            ("upload_max_kbps", self.upload_max_kbps.map(Value::from)),
         ];
         all.into_iter().filter_map(|(k, v)| Some((k.to_owned(), v?))).collect()
     }
@@ -131,7 +150,12 @@ fn main() -> Result<()> {
 
     let mut warnings: Vec<String> = warning.into_iter().collect();
     warnings.extend(debug_log.as_ref().err().cloned());
-    let started = app::start(store, gui, restarted, warnings)?;
+    let upload = app::UploadArgs {
+        server: a.upload_server.clone(),
+        code: a.registration_code.clone(),
+        backfill: a.upload_backfill.clone(),
+    };
+    let started = app::start(store, gui, restarted, warnings, upload)?;
     let engine = started.engine;
     for line in started.summary.iter().chain(&notes) {
         println!("{line}");

@@ -13,6 +13,17 @@ pub enum Channels {
     Right,
 }
 
+/// ID3 fields written at the start of the file.
+pub struct Tags<'a> {
+    pub title: &'a str,
+    pub artist: &'a str,
+    pub album: &'a str,
+    pub year: &'a str,
+}
+
+/// Artist of recordings that are not of a logged contact.
+pub const DEFAULT_ARTIST: &str = "QSO Audio";
+
 pub struct Mp3 {
     enc: Encoder,
     file: File,
@@ -22,7 +33,7 @@ pub struct Mp3 {
 
 impl Mp3 {
     /// `rate` is the input rate; LAME resamples to `out_rate` (11025 Hz keeps 2.x file sizes).
-    pub fn create(path: &Path, rate: u32, out_rate: u32, ch: Channels, title: &str, year: &str) -> Result<Self> {
+    pub fn create(path: &Path, rate: u32, out_rate: u32, ch: Channels, tags: &Tags) -> Result<Self> {
         let err = |e| anyhow!("mp3 encoder: {e:?}");
         let mut b = Builder::new().ok_or_else(|| anyhow!("mp3 encoder unavailable"))?;
         b.set_sample_rate(rate).map_err(err)?;
@@ -32,12 +43,12 @@ impl Mp3 {
         b.set_brate(Bitrate::Kbps32).map_err(err)?;
         b.set_to_write_vbr_tag(false).map_err(err)?; // CBR, playable even if never finished
         b.set_id3_tag(Id3Tag {
-            title: title.as_bytes(),
-            artist: b"QSO Audio",
-            album: b"",
+            title: tags.title.as_bytes(),
+            artist: tags.artist.as_bytes(),
+            album: tags.album.as_bytes(),
             album_art: b"",
-            year: year.as_bytes(),
-            comment: b"qsorder",
+            year: tags.year.as_bytes(),
+            comment: b"Qsorder by K3IT",
         })
         .map_err(|e| anyhow!("id3: {e:?}"))?;
         if let Some(dir) = path.parent() {
@@ -72,16 +83,8 @@ impl Mp3 {
 }
 
 /// Writes a complete clip in one go.
-pub fn write_clip(
-    path: &Path,
-    rate: u32,
-    out_rate: u32,
-    ch: Channels,
-    frames: &[Frame],
-    title: &str,
-    year: &str,
-) -> Result<()> {
-    let mut mp3 = Mp3::create(path, rate, out_rate, ch, title, year)?;
+pub fn write_clip(path: &Path, rate: u32, out_rate: u32, ch: Channels, frames: &[Frame], tags: &Tags) -> Result<()> {
+    let mut mp3 = Mp3::create(path, rate, out_rate, ch, tags)?;
     for chunk in frames.chunks(rate as usize) {
         mp3.write(chunk)?;
     }
@@ -104,9 +107,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("qsorder-enc-{}", std::process::id()));
         for ch in [Channels::Stereo, Channels::Left, Channels::Right] {
             let path = dir.join(format!("{ch:?}.mp3"));
-            write_clip(&path, 48000, 11025, ch, &tone(48000), "TEST", "2026").unwrap();
+            let tags = Tags { title: "TEST", artist: "K3IT", album: "CQWWCW", year: "2026" };
+            write_clip(&path, 48000, 11025, ch, &tone(48000), &tags).unwrap();
             let data = std::fs::read(&path).unwrap();
             assert!(data.starts_with(b"ID3"), "{ch:?}: no ID3 tag");
+            let has = |s: &[u8]| data.windows(s.len()).any(|w| w == s);
+            assert!(has(b"K3IT") && has(b"CQWWCW"), "{ch:?}: artist/album missing");
             // 1 s at 32 kbps is ~4 kB of audio frames on top of the tag.
             assert!(data.len() > 3000, "{ch:?}: only {} bytes", data.len());
         }

@@ -1,7 +1,7 @@
 # qsorder 4 — design notes
 
-One small cross-platform binary that does what qsorder 2.13 did, plus a local web GUI. Upload to
-hamradiomap is out of scope for now.
+One small cross-platform binary that does what qsorder 2.13 did, plus a local web GUI and an
+opt-in uploader to qsorder.hamradiomap.com.
 
 ## Decisions
 | Topic | Choice | Why |
@@ -16,6 +16,10 @@ hamradiomap is out of scope for now.
 | Hotkey | `global-hotkey` (default feature); Windows thread with its own message loop, Linux X11; not macOS | macOS needs the main-thread run loop |
 | CLI | `clap` derive, same short flags as 2.x where meaning is unchanged | migration is easy for users |
 | Release | static C runtime on Windows; universal (arm64 + x86_64) macOS binary | runs without the VC++ redistributable, and on Intel Macs |
+| HTTP client | `ureq` 3; on Windows and macOS through the system TLS (SChannel, Secure Transport) and certificate store, elsewhere rustls (aws-lc) with Mozilla's roots | blocking, fits the std-thread design; on Windows and macOS TLS fixes come with OS updates; no OpenSSL on Linux |
+| Upload queue | `redb` (pure Rust, embedded) in `upload-queue.redb` next to the settings: jobs by id, and clip path → newest job; only unfinished jobs and the counts in memory | one file instead of one per clip; crash-safe commits; a first run can find tens of thousands of older recordings; recording folders (often synced to cloud storage) get no extra files; a change of output folder does not lose jobs |
+| Uploader | one thread decides when to send and hands jobs to upload streams: one per logical CPU, or one with a speed cap | a large backlog goes out in hours, not days; a capped link is never shared between streams |
+| Upload limits | shown as the server reports them (`GET /v1/me` and each upload's answer) | limits and dates can change without a new release |
 
 ## Audio timing (anchored on the N1MM timestamp)
 - The capture callback copies samples into one fixed ring of `pre + post + 10 s`, indexed by an
@@ -45,6 +49,60 @@ hamradiomap is out of scope for now.
   clips at once with the audio captured so far and end the hourly file, within the ~5 s Windows
   allows for a closed console.
 
+## Upload
+- `Engine` calls a hook with the final path of each written QSO clip (`_2` names included).
+  Hotkey/Snap clips and continuous files never reach it. `upload::names::upload_check` is a second
+  filter: the `<call>_de_<mycall>_…_<band>MHz.mp3` shape, not `HOTKEY`, not under `AUDIO_<year>/`,
+  and only `[a-z0-9._-]` once lower-cased (the server's rule; other names cannot be uploaded).
+- The hook hashes the clip (MD5, which the site matches on) and adds a job to the queue. Jobs: `pending`, `uploading`,
+  `done`, `conflict`, `rejected`. A job left `uploading` by a crash is `pending` at the next start.
+  A file that changed since it was queued is queued again under its new hash. A job saved
+  without an MD5 (earlier test builds kept a SHA-256) takes the MD5 of the file when it is sent. Pending jobs never
+  expire, and finished ones are kept: they stop a clip from going twice, and count the QSOs this
+  computer has shared. `uploading` is only ever in memory; each other change is one commit, and
+  backfill commits a batch at a time. Only one qsorder can open the queue; a restarting one waits
+  up to 5 s for the old one to let go.
+- The uploader thread is idle while `upload` is off (re-checked every few seconds, so no restart
+  is needed). It creates the install key at the first clip, not before. Order: live clips newest
+  first, then backlog oldest first. A stream claims its job (marked `uploading` under the queue's
+  lock), so no two streams send the same clip. A failed job gets the backoff's end as its retry
+  time, and failures in the same outage step the backoff once.
+- Each answer is mapped by its `error` code only: success → `done`; refusals and 409 → final;
+  hash/length mismatch → retried twice; 401, 403 `account-disabled` and 402 block the queue until
+  `/v1/me` shows the problem is gone; 429/503 wait for `Retry-After`; network errors, timeouts and
+  other 5xx back off the whole queue (30 s, 1, 2, 5, 10, then every 15 min, ±20 %). While backing
+  off, `/v1/me` probes the link instead of a file.
+- `/v1/me` is asked at start, after connecting, every 2 min for 30 min after opening the buy page,
+  hourly while blocked, and when metering starts or a UTC year begins. Those times use the
+  server's clock (`server_time`), plus up to 10 random minutes so stations do not call at once.
+- `credentials.json` (mode 0600 on Unix) holds the key. The key is never part of `Config` or
+  `/api/status`, which remote viewers can read. A test server (`--upload-server`) gets its own key
+  file and queue (`credentials-<host>.json`, `upload-queue-<host>.redb`).
+- The GUI's sharing light (`Status::light`: off, on, live, quiet, waiting, stopped; live dims to
+  quiet 30 min after the site last answered, and the site is never asked just for the light) and the shared count
+  are all remote viewers get of the upload status.
+- Older recordings (`upload::backfill`): while uploads are on, a background scan walks the output
+  folder and `upload_folders`, at start, when uploads are turned on and on Rescan. Clips that pass
+  `upload_check` and are not queued are hashed, unless the `scans` table of the queue database
+  has the file at the same size, mtime and an MD5; the site's answer is kept there too. Unknown files,
+  and on Rescan or after a day the missing ones, go to `POST /v1/recordings/check` in batches of
+  500, at least 2.1 s apart (below the server's rate limit), waiting out 429s. `present`
+  means the site has a copy with the same name and MD5, whoever uploaded it; the scan still
+  never marks a job `done` from it. Nothing is queued
+  until the user clicks Upload them; `--upload-backfill` scans one folder and queues at once.
+- After a scan, `POST /v1/backfill/assess` sends the missing count, per call, and the QSO date
+  range; its `contact_needed`, `threshold` and `contact` (address, subject, body) decide the
+  Contact the author button, so no threshold or wording is in the client. The client's own
+  warning: missing clips are matched to backfill grants (base call in `calls`, QSO time from the
+  name before `qso_before`, up to `remaining`), the rest to each base call's free uploads left
+  (`free`, else `free_caps`, else `free_per_year`) and then the account's paid ones. Base call and
+  QSO time follow the server's rules (`names::base_call`, `names::qso_of`).
+- Codes: `POST /v1/redeem` takes registration and backfill codes alike. A registration code of
+  another account answers 409 `other-account` (told apart from `conflict` by its `error` code);
+  the page asks, then repeats it with `"switch": true`. Every field added since the first server
+  version is optional, so older servers still work.
+- Tests run against a scripted fake server (`tests/support/fake_server.rs`), never a real one.
+
 ## Behaviour carried over from 2.13
 Delay (= post-roll), buffer, device selection (index **or name substring**), port, output path,
 SO2R (radio 1 → left channel mono, radio 2 → right channel mono), station/radio filters,
@@ -69,8 +127,11 @@ src/config.rs   settings: defaults < config file < command line
 src/waterfall.rs  spectrogram columns for the GUI
 src/web.rs      local GUI server;  assets/index.html
 src/hotkey.rs   global Ctrl+Alt+<key>
+src/upload/     uploader thread (mod.rs), API client, queue, name check, key file, backfill
 examples/gui_demo.rs  the GUI with synthetic CW and voice
-tests/e2e.rs    synthetic audio + real UDP → MP3 on disk, no sound card needed
+tests/e2e.rs    synthetic audio + real UDP → MP3 on disk, no sound card needed; QSO clips reach a fake upload server
+tests/upload.rs the uploader against the fake upload server
+tests/gui.rs    the GUI's upload API: consent, the key never shown, remote viewers cannot act
 .github/workflows/ci.yml   fmt, clippy, test on Linux/Windows/macOS; release binaries on tags
 ```
 
@@ -85,5 +146,5 @@ timestamp so audio matches the log the way N1MM's own recorder does. Caveat: in 
 station clocks must be synced (N1MM's time sync or NTP).
 
 ## Later
-Upload to qsorder.hamradiomap.com; Tauri app: signing, updater, MSIX for the Microsoft Store; hotkey on macOS;
+Tauri app: signing, updater, MSIX for the Microsoft Store; hotkey on macOS;
 disk-space warning.

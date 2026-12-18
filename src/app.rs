@@ -6,6 +6,7 @@ use crate::{
     engine::{Engine, Level, lock},
     hotkey,
     ring::Ring,
+    upload::{self, Uploader},
     web::{self, Gui},
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -19,9 +20,22 @@ use std::{
 };
 use tiny_http::Server;
 
+/// Upload options given on the command line.
+#[derive(Default)]
+pub struct UploadArgs {
+    /// Another upload server, for testing.
+    pub server: Option<String>,
+    /// A registration code to connect this computer to an account with, once.
+    pub code: Option<String>,
+    /// A folder of older recordings to upload.
+    pub backfill: Option<PathBuf>,
+}
+
 /// A running recorder.
 pub struct Started {
     pub engine: Arc<Engine>,
+    /// `None` if the upload queue could not be opened.
+    pub uploader: Option<Arc<Uploader>>,
     /// The local GUI's address, when the GUI is on.
     pub gui_url: Option<String>,
     /// What the console program prints at startup, one line each.
@@ -52,7 +66,13 @@ pub fn init_log(store: &Store, debug: bool) -> Result<Option<PathBuf>, String> {
 /// Starts recording: audio capture, the N1MM listener, continuous files, the hotkey and (with
 /// `gui`) the web GUI. `warnings` go into the GUI log. With the GUI, problems with the output
 /// folder or the audio input are shown there and can be fixed there; without it they are errors.
-pub fn start(mut store: Store, gui: bool, restarted: bool, mut warnings: Vec<String>) -> Result<Started> {
+pub fn start(
+    mut store: Store,
+    gui: bool,
+    restarted: bool,
+    mut warnings: Vec<String>,
+    upload_args: UploadArgs,
+) -> Result<Started> {
     let mut c = store.effective()?;
     if gui && (c.remote_new_key || c.gui_lan && c.remote_key.is_empty()) {
         // Remote access needs a secret link: make one (or a new one, when asked for, so the old
@@ -106,6 +126,43 @@ pub fn start(mut store: Store, gui: bool, restarted: bool, mut warnings: Vec<Str
         engine.log(Level::Warn, w, None);
     }
 
+    let server = upload_args.server.unwrap_or_else(|| upload::client::SERVER.into());
+    let queue_wait = Duration::from_secs(if restarted { 5 } else { 0 });
+    let opts = upload::Options { server: server.clone(), queue_wait, ..Default::default() };
+    let uploader = match Uploader::spawn(Arc::clone(&engine), &store.file, opts) {
+        Ok(u) => {
+            let hook = Arc::clone(&u);
+            engine.set_on_qso_clip(move |path| hook.enqueue(path, true));
+            Some(u)
+        }
+        Err(e) => {
+            engine.log(Level::Error, format!("uploads are not possible this run: {e:#}"), None);
+            None
+        }
+    };
+    if c.upload {
+        s.push(format!("  upload     QSO clips to {server}"));
+    }
+    if let (Some(u), Some(code)) = (&uploader, upload_args.code) {
+        let u = Arc::clone(u);
+        let e = Arc::clone(&engine);
+        thread::spawn(move || {
+            let text = match u.connect(&code, false) {
+                Ok(_) => return,
+                Err(upload::CodeFail::OtherAccount) => {
+                    "this PC is connected to another account; enter the code in Share QSOs to switch".to_owned()
+                }
+                Err(upload::CodeFail::Text(t)) => t,
+            };
+            e.log(Level::Error, format!("code: {text}"), None);
+        });
+    }
+    if let (Some(u), Some(dir)) = (&uploader, upload_args.backfill)
+        && let Err(err) = u.start_backfill(dir)
+    {
+        engine.log(Level::Error, format!("backfill: {err}"), None);
+    }
+
     let mut gui_url = None;
     if gui {
         let server = bind_gui(c.gui_port, c.gui_lan, restarted)?;
@@ -122,7 +179,7 @@ pub fn start(mut store: Store, gui: bool, restarted: bool, mut warnings: Vec<Str
         if let Err(e) = hotkey {
             engine.log(Level::Warn, format!("hotkey Ctrl+Alt+{key} is off: {e}"), None);
         }
-        let gui = Gui::new(Arc::clone(&engine), capture, store);
+        let gui = Gui::new(Arc::clone(&engine), capture, store, uploader.clone());
         thread::spawn(move || gui.serve(server));
         gui_url = Some(url);
     } else {
@@ -136,7 +193,7 @@ pub fn start(mut store: Store, gui: bool, restarted: bool, mut warnings: Vec<Str
     thread::spawn(move || e.continuous());
     let e = Arc::clone(&engine);
     thread::spawn(move || e.serve_udp());
-    Ok(Started { engine, gui_url, summary: s })
+    Ok(Started { engine, uploader, gui_url, summary: s })
 }
 
 /// True if nothing else listens on this UDP port. Binding is exclusive here: std sets no
@@ -198,7 +255,11 @@ pub fn open(target: &str) {
     use std::process::Command;
     let cmd = if cfg!(windows) {
         // `explorer` for folders: `start` would treat a path with spaces as a window title.
-        if target.starts_with("http") {
+        // A `mailto:` link holds `&` and `%`, which `cmd` would read as its own: the URL
+        // handler takes the link as it is.
+        if target.starts_with("mailto:") {
+            Command::new("rundll32").args(["url.dll,FileProtocolHandler", target]).spawn()
+        } else if target.starts_with("http") {
             Command::new("cmd").args(["/C", "start", "", target]).spawn()
         } else {
             Command::new("explorer").arg(target).spawn()

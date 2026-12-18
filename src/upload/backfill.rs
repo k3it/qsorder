@@ -1,0 +1,472 @@
+//! Older recordings: the QSO clips in the output folder (and in folders the user adds) that the
+//! site does not have yet. While uploads are on, a scan runs in the background at start, when
+//! uploads are turned on and on Rescan. It only finds and counts: nothing is queued until the
+//! user agrees. `--upload-backfill <folder>` queues a folder's missing clips at once.
+//!
+//! A scan reads each file once: the hash and the site's answer are kept in the queue database
+//! and reused while the file keeps its size and modification time. The site is asked again about
+//! missing files after a day, or on Rescan.
+
+use super::{
+    Uploader,
+    client::{Assessed, Checked, Fail, Me},
+    names,
+    queue::{New, Scanned, Site, State, md5_file},
+    thousands,
+};
+use crate::engine::{Level, lock};
+use anyhow::{Result, bail};
+use chrono::Utc;
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::Ordering},
+    thread,
+    time::{Duration, Instant, UNIX_EPOCH},
+};
+
+/// The site checks this many files per request at most.
+const BATCH: usize = 500;
+/// How long the site's "missing" stays good; Rescan asks again sooner.
+const RECHECK_MS: i64 = 24 * 3600 * 1000;
+/// The most calls the site takes in one assessment.
+const MAX_CALLS: usize = 50;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    /// Queued for upload.
+    pub queued: usize,
+    /// Already on the site, or already in the queue.
+    pub present: usize,
+    /// Names the site does not accept.
+    pub skipped_name: usize,
+    /// Longer than the site takes, or unreadable.
+    pub skipped_other: usize,
+}
+
+impl std::fmt::Display for Summary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "queued {}, {} already on the site", thousands(self.queued as u64), thousands(self.present as u64))?;
+        if self.skipped_name > 0 {
+            write!(f, ", {} skipped (name)", thousands(self.skipped_name as u64))?;
+        }
+        if self.skipped_other > 0 {
+            write!(f, ", {} skipped (too long or unreadable)", thousands(self.skipped_other as u64))?;
+        }
+        Ok(())
+    }
+}
+
+/// A QSO clip the site does not have.
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub path: PathBuf,
+    pub basename: String,
+    pub md5: String,
+    pub size: u64,
+    /// The station's call as in the name (`k3it-p`).
+    pub call: String,
+    /// The call uploads count against (`k3it`).
+    pub base: String,
+    /// Unix seconds, from the name.
+    pub qso_time: Option<i64>,
+}
+
+/// The last scan, kept by the uploader.
+#[derive(Default)]
+pub(super) struct Older {
+    pub found: Vec<Found>,
+    pub done: bool,
+    pub progress: Option<String>,
+    pub error: Option<String>,
+    pub assessed: Option<Assessed>,
+    /// How many the user last sent to the queue.
+    pub queued: Option<usize>,
+}
+
+/// Older recordings, for the GUI.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct OlderView {
+    pub scanning: bool,
+    /// "Reading 1,200 of 40,000 files".
+    pub progress: Option<String>,
+    /// A scan has finished.
+    pub done: bool,
+    /// QSO clips not on the site yet (nothing queued until the user says so).
+    pub missing: usize,
+    /// Missing clips per station call, upper case.
+    pub calls: BTreeMap<String, usize>,
+    /// QSO times of the oldest and newest missing clip, Unix seconds.
+    pub oldest: Option<i64>,
+    pub newest: Option<i64>,
+    /// Of `missing`, how many the backfill codes cover.
+    pub covered: u64,
+    /// Of `missing`, how many go beyond the uploads available now; `None` while uploads are
+    /// unlimited.
+    pub over: Option<u64>,
+    /// The site suggests asking for a backfill code, above `threshold` older QSOs.
+    pub contact_needed: bool,
+    pub threshold: Option<u64>,
+    pub error: Option<String>,
+    /// How many the user last sent to the queue.
+    pub queued: Option<usize>,
+}
+
+/// Every file under `dir`. Symbolic links to folders are not followed.
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        match e.file_type() {
+            Ok(t) if t.is_dir() => walk(&e.path(), out),
+            Ok(_) => out.push(e.path()),
+            Err(_) => {}
+        }
+    }
+}
+
+/// How many of `found` the backfill codes cover, and how many are beyond the free and paid
+/// uploads left.
+pub fn room(found: &[Found], me: &Me, full_free: Option<u64>) -> (u64, u64) {
+    let mut left: Vec<u64> = me.backfills.iter().map(|g| g.remaining).collect();
+    let (mut covered, mut need) = (0, BTreeMap::<&str, u64>::new());
+    for f in found {
+        let grant = me.backfills.iter().enumerate().find(|(i, g)| left[*i] > 0 && g.covers(&f.base, f.qso_time));
+        match grant {
+            Some((i, _)) => {
+                left[i] -= 1;
+                covered += 1;
+            }
+            None => *need.entry(&f.base).or_default() += 1,
+        }
+    }
+    let beyond_free: u64 = need.iter().map(|(c, n)| n.saturating_sub(me.free_left(c).or(full_free).unwrap_or(0))).sum();
+    (covered, beyond_free.saturating_sub(me.account.as_ref().map_or(0, |a| a.paid)))
+}
+
+fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+impl Uploader {
+    /// Waits, unless the uploader is stopping.
+    fn pause(&self, d: Duration) -> Result<()> {
+        let until = Instant::now() + d;
+        while Instant::now() < until {
+            if self.stop.load(Ordering::SeqCst) {
+                bail!("stopped");
+            }
+            thread::sleep((until - Instant::now()).min(Duration::from_millis(100)));
+        }
+        Ok(())
+    }
+
+    /// Asks the site about files, no faster than it allows, waiting out its "try later".
+    fn check_paced(&self, items: &[(String, String)], progress: &dyn Fn(String)) -> Result<Checked> {
+        loop {
+            let last = *lock(&self.last_check);
+            let wait = last.map(|t| (t + self.timing.check_every).saturating_duration_since(Instant::now()));
+            self.pause(wait.unwrap_or_default())?;
+            *lock(&self.last_check) = Some(Instant::now());
+            match self.check(items) {
+                Ok(c) => return Ok(c),
+                Err(Fail::Wait { secs, .. }) => {
+                    progress(format!("The site asked to wait; going on in {}", super::span(Duration::from_secs(secs))));
+                    self.pause(Duration::from_secs(secs))?;
+                }
+                Err(Fail::Offline(e)) => bail!("the site could not be reached ({e}), try again later"),
+                Err(f) => bail!("{f}"),
+            }
+        }
+    }
+
+    /// Finds the QSO clips under `dirs` that are neither queued nor on the site. `recheck` asks
+    /// the site again about every file it lacked.
+    fn scan(&self, dirs: &[PathBuf], recheck: bool, progress: &dyn Fn(String)) -> Result<(Vec<Found>, Summary)> {
+        let mut files = vec![];
+        for d in dirs {
+            walk(d, &mut files);
+        }
+        let files: BTreeSet<PathBuf> = files.into_iter().filter_map(|p| std::path::absolute(p).ok()).collect();
+        let (max, now, total) = (self.max_bytes(), now_ms(), thousands(files.len() as u64));
+        let mut sum = Summary::default();
+        let (mut known, mut ask) = (vec![], vec![]);
+        for (i, path) in files.iter().enumerate() {
+            if self.stop.load(Ordering::SeqCst) {
+                bail!("stopped");
+            }
+            if i % 200 == 0 {
+                progress(format!("Reading {} of {total} files", thousands(i as u64)));
+            }
+            match names::upload_check(path) {
+                Ok(()) => {}
+                Err(names::Skip::BadChars) => {
+                    log::debug!("backfill: {} skipped: {}", path.display(), names::Skip::BadChars);
+                    sum.skipped_name += 1;
+                    continue;
+                }
+                Err(_) => continue, // not a QSO clip
+            }
+            if matches!(self.queue.state_of(path), Some(s) if s != State::Rejected) {
+                sum.present += 1;
+                continue;
+            }
+            let (Ok(meta), Some(basename)) = (std::fs::metadata(path), names::site_name(path)) else {
+                sum.skipped_other += 1;
+                continue;
+            };
+            let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+            let (size, modified) = (meta.len(), modified.map_or(0, |d| d.as_millis() as i64));
+            if size > max {
+                sum.skipped_other += 1;
+                continue;
+            }
+            let cached =
+                self.queue.scanned(path).filter(|s| s.size == size && s.modified == modified && !s.md5.is_empty());
+            let entry = match cached {
+                Some(c) => c,
+                None => match md5_file(path) {
+                    Ok((md5, _)) => Scanned { size, modified, md5, site: None, checked_at: 0 },
+                    Err(_) => {
+                        sum.skipped_other += 1;
+                        continue;
+                    }
+                },
+            };
+            let (call, qso_time) = names::qso_of(&basename).unwrap_or_default();
+            let base = names::base_call(&call);
+            let found = Found { path: path.clone(), basename, md5: entry.md5.clone(), size, call, base, qso_time };
+            let fresh = match entry.site {
+                Some(Site::Present | Site::Invalid) => true,
+                Some(Site::Missing) => !recheck && now - entry.checked_at < RECHECK_MS,
+                None => false,
+            };
+            if fresh { known.push((found, entry)) } else { ask.push((found, entry)) }
+        }
+        let asking = thousands(ask.len() as u64);
+        for (n, batch) in ask.chunks_mut(BATCH).enumerate() {
+            progress(format!("Asking the site about {} of {asking} files", thousands((n * BATCH) as u64)));
+            let items: Vec<(String, String)> = batch.iter().map(|(f, _)| (f.basename.clone(), f.md5.clone())).collect();
+            let answer = self.check_paced(&items, progress)?;
+            let now = now_ms();
+            for (f, e) in batch.iter_mut() {
+                // A name the site holds with other contents (older servers say so) is not missing:
+                // its upload would be refused.
+                let on_site = answer.present.contains(&f.basename) || answer.conflict.contains(&f.basename);
+                let invalid = answer.invalid.contains(&f.basename);
+                e.site = Some(if on_site {
+                    Site::Present
+                } else if invalid {
+                    Site::Invalid
+                } else {
+                    Site::Missing
+                });
+                e.checked_at = now;
+            }
+            let save: Vec<(PathBuf, Scanned)> = batch.iter().map(|(f, e)| (f.path.clone(), e.clone())).collect();
+            self.queue.save_scanned(&save)?;
+        }
+        let mut found = vec![];
+        for (f, e) in known.into_iter().chain(ask) {
+            match e.site {
+                Some(Site::Present) => sum.present += 1,
+                Some(Site::Invalid) => sum.skipped_name += 1,
+                _ => found.push(f),
+            }
+        }
+        Ok((found, sum))
+    }
+
+    /// Queues found clips behind live ones, a batch at a time. Returns how many were added.
+    fn queue_found(&self, found: Vec<Found>) -> Result<usize> {
+        let mut added = 0;
+        let mut found = found.into_iter().peekable();
+        while found.peek().is_some() {
+            let batch: Vec<New> = found
+                .by_ref()
+                .take(BATCH)
+                .map(|f| New { path: f.path, basename: f.basename, md5: f.md5, size: f.size, live: false })
+                .collect();
+            added += self.queue.add_all(batch, Utc::now())?.into_iter().filter(|a| *a).count();
+            self.poke();
+        }
+        Ok(added)
+    }
+
+    /// Queues the QSO clips under `dir` that the site does not have yet, behind live clips.
+    pub fn backfill(&self, dir: &Path) -> Result<Summary> {
+        if !self.engine.cfg().upload {
+            bail!("turn uploads on first");
+        }
+        self.log(Level::Info, format!("backfill: checking {}", dir.display()));
+        let progress = |p: String| log::debug!("backfill: {p}");
+        let (found, mut sum) = self.scan(&[dir.to_owned()], true, &progress)?;
+        let count = found.len();
+        sum.queued = self.queue_found(found)?;
+        sum.present += count - sum.queued;
+        self.log(Level::Info, format!("backfill: {sum}"));
+        Ok(sum)
+    }
+
+    /// Looks for older recordings in the output folder and the added folders, on a thread of its
+    /// own; one scan at a time.
+    pub fn start_scan(self: &Arc<Self>, recheck: bool) -> Result<(), String> {
+        let cfg = self.engine.cfg();
+        if !cfg.upload {
+            return Err("Turn uploads on first.".into());
+        }
+        if self.backfilling.swap(true, Ordering::SeqCst) {
+            return Err("Older recordings are being looked for already.".into());
+        }
+        let dirs: Vec<PathBuf> = std::iter::once(cfg.dir.clone()).chain(cfg.upload_folders.iter().cloned()).collect();
+        let me = Arc::clone(self);
+        thread::spawn(move || {
+            {
+                let mut o = lock(&me.older);
+                o.progress = Some("Starting".into());
+                o.error = None;
+            }
+            let progress = |p: String| lock(&me.older).progress = Some(p);
+            let result = me.scan(&dirs, recheck, &progress).map(|(found, _)| {
+                let assessed = me.assess(&found);
+                (found, assessed)
+            });
+            let mut o = lock(&me.older);
+            o.progress = None;
+            match result {
+                Ok((found, assessed)) => {
+                    let n = found.len();
+                    o.found = found;
+                    o.assessed = assessed;
+                    o.done = true;
+                    drop(o);
+                    if n > 0 {
+                        let what = if n == 1 { "recording is" } else { "recordings are" };
+                        me.log(
+                            Level::Info,
+                            format!("upload: {} older QSO {what} not on the site yet", thousands(n as u64)),
+                        );
+                    }
+                }
+                Err(e) if e.to_string() == "stopped" => {}
+                Err(e) => {
+                    o.error = Some(format!("{e:#}"));
+                    drop(o);
+                    me.log(Level::Warn, format!("upload: looking for older recordings: {e:#}"));
+                }
+            }
+            me.backfilling.store(false, Ordering::SeqCst);
+        });
+        Ok(())
+    }
+
+    /// Tells the site about the backlog; it answers whether to ask for a backfill code.
+    fn assess(&self, found: &[Found]) -> Option<Assessed> {
+        if found.is_empty() {
+            return None;
+        }
+        let mut calls = BTreeMap::<String, u64>::new();
+        for f in found.iter().filter(|f| !f.call.is_empty()) {
+            *calls.entry(f.call.clone()).or_default() += 1;
+        }
+        if calls.len() > MAX_CALLS {
+            let mut most: Vec<(String, u64)> = calls.into_iter().collect();
+            most.sort_by_key(|c| std::cmp::Reverse(c.1));
+            calls = most.into_iter().take(MAX_CALLS).collect();
+        }
+        let oldest = found.iter().filter_map(|f| f.qso_time).min();
+        let newest = found.iter().filter_map(|f| f.qso_time).max();
+        match self.client().and_then(|c| c.assess(found.len() as u64, &calls, oldest, newest)) {
+            Ok(a) => a,
+            Err(f) => {
+                log::debug!("upload: no assessment: {f}");
+                None
+            }
+        }
+    }
+
+    /// Queues what the last scan found, behind live clips. Returns how many were added.
+    pub fn queue_older(&self) -> Result<usize, String> {
+        if !self.engine.cfg().upload {
+            return Err("Turn uploads on first.".into());
+        }
+        if self.backfilling.load(Ordering::SeqCst) {
+            return Err("Still looking for older recordings; try again when it is done.".into());
+        }
+        let found = std::mem::take(&mut lock(&self.older).found);
+        let n = self.queue_found(found).map_err(|e| format!("{e:#}"))?;
+        let mut o = lock(&self.older);
+        o.queued = Some(n);
+        o.assessed = None;
+        drop(o);
+        self.log(Level::Info, format!("upload: {} older QSO recordings queued", thousands(n as u64)));
+        Ok(n)
+    }
+
+    /// A `mailto:` link to ask for a backfill code, prepared by the site.
+    pub fn contact_link(&self) -> Option<String> {
+        lock(&self.older).assessed.as_ref().and_then(|a| a.contact.as_ref()).map(|c| c.mailto())
+    }
+
+    /// The last scan, with what the uploads available now cover.
+    pub(super) fn older_view(&self, me: Option<&Me>, metering_on: bool, full_free: Option<u64>) -> OlderView {
+        let o = lock(&self.older);
+        let mut calls = BTreeMap::new();
+        for f in &o.found {
+            *calls.entry(super::display_call(&f.call)).or_default() += 1;
+        }
+        let (covered, over) = me.map(|m| room(&o.found, m, full_free)).unwrap_or_default();
+        OlderView {
+            scanning: self.backfilling.load(Ordering::SeqCst),
+            progress: o.progress.clone(),
+            done: o.done,
+            missing: o.found.len(),
+            calls,
+            oldest: o.found.iter().filter_map(|f| f.qso_time).min(),
+            newest: o.found.iter().filter_map(|f| f.qso_time).max(),
+            covered,
+            over: (metering_on && me.is_some()).then_some(over),
+            contact_needed: o.assessed.as_ref().is_some_and(|a| a.contact_needed),
+            threshold: o.assessed.as_ref().map(|a| a.threshold),
+            error: o.error.clone(),
+            queued: o.queued,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::upload::client::{Account, Grant};
+
+    fn found(base: &str, qso_time: i64) -> Found {
+        Found {
+            path: PathBuf::new(),
+            basename: String::new(),
+            md5: String::new(),
+            size: 0,
+            call: base.into(),
+            base: base.into(),
+            qso_time: Some(qso_time),
+        }
+    }
+
+    #[test]
+    fn codes_then_free_then_paid() {
+        let backlog: Vec<Found> = (0..100).map(|i| found("k3it", i)).chain((0..30).map(|i| found("w1aw", i))).collect();
+        let me = Me { free_per_year: Some(20), ..Me::default() };
+        assert_eq!(room(&backlog, &me, None), (0, 80 + 10), "20 free for each call");
+        // A code for K3IT's QSOs before time 60: 60 of them.
+        let grant = Grant { calls: vec!["k3it".into()], qso_before: 60, remaining: 1000, expires_at: 0 };
+        let me = Me { backfills: vec![grant.clone()], ..me };
+        assert_eq!(room(&backlog, &me, None), (60, 20 + 10));
+        let me = Me { account: Some(Account { paid: 25, packs: vec![] }), ..me };
+        assert_eq!(room(&backlog, &me, None), (60, 5));
+        // A code with little left covers only that many.
+        let small = Me { backfills: vec![Grant { remaining: 10, ..grant }], ..me.clone() };
+        assert_eq!(room(&backlog, &small, None), (10, 70 + 10 - 25));
+        // Used free uploads and calls with an amount of their own.
+        let used = Me { free: [("k3it".into(), 0)].into(), free_caps: [("w1aw".into(), 100)].into(), ..me };
+        assert_eq!(room(&backlog, &used, None), (60, 40 - 25));
+    }
+}

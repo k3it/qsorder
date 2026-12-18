@@ -53,6 +53,10 @@ override them for that run.
 | `--gui-lan` | off | let other computers open the GUI with the secret link, to watch and listen (see [Remote listening](#remote-listening)) |
 | `--config` | per user | settings file; use separate files to run several copies |
 | `-D, --debug` | off | write a debug log to `qsorder-debug-log.txt`, next to the settings file |
+| `--upload` | off | upload each QSO clip to qsorder.hamradiomap.com (see [Upload](#upload-to-qsorderhamradiomapcom)) |
+| `--upload-max-kbps` | no cap | cap the upload speed, for shared links |
+| `--registration-code` | — | enter a registration or backfill code, once (never saved) |
+| `--upload-backfill` | — | queue the older QSO recordings in this folder that the site does not have, without asking |
 
 How it works: audio goes into a rolling buffer. For each `<contactinfo>` packet the clip
 `[timestamp - pre, timestamp + delay]` is cut and written as MP3 once the delay has passed. The
@@ -82,6 +86,10 @@ properly. Set `--gui-port 0` to turn the GUI off.
 - **Config** (the gear in the top bar): every setting. Most apply as soon as they are saved; the
   hotkey, GUI port, remote access and debug log need a restart, which the GUI offers. It waits for
   unfinished clips first.
+- **Share QSOs** (the sharing light in the top bar): [uploading](#upload-to-qsorderhamradiomapcom)
+  on and off, uploads left, the account and older recordings. The light shows whether sharing is
+  off, live (bright green; dark green after half an hour with nothing sent), waiting for the network
+  or stopped, with how many QSOs this PC has shared.
 
 Settings are saved in `%APPDATA%\qsorder\config.json` on Windows, `~/.config/qsorder/config.json` on
 Linux and `~/Library/Application Support/qsorder/config.json` on macOS.
@@ -119,14 +127,69 @@ To work on the GUI without a radio: `cargo run --example gui_demo`.
 If the UDP port is already taken at startup (usually by another qsorder), qsorder asks whether to
 run on the next free port for this run, or to exit. N1MM must then also send contacts to that port.
 
+## Upload to qsorder.hamradiomap.com
+
+qsorder can upload each QSO clip to [qsorder.hamradiomap.com](https://qsorder.hamradiomap.com),
+where the station you worked can find and play it. Uploading is off until you tick
+**Share QSO recordings on qsorder.hamradiomap.com** in the Share QSOs window (click the sharing
+light in the top bar), or start with `--upload`.
+
+**What is shared, and what never is.** Each QSO clip is public as soon as it is uploaded: anyone
+can find it by the DX callsign, the station you worked. A search for your own callsign does not
+list your recordings. Hotkey and Snap buffer clips and continuous recordings never leave
+your computer. Clips whose names have characters the site does not accept are skipped and logged:
+spaces, `+`, `&`, apostrophes and accented letters, which can come from an N1MM contest name.
+qsorder never moves or deletes your recordings.
+
+**Free and paid uploads.** Every callsign gets a number of free uploads each year. They count
+against the home call, so K3IT/P and W1/K3IT use K3IT's. Share QSOs shows how many are
+left, or the date until which uploads are unlimited. For busy contest seasons, **Buy more uploads**
+opens the site's buy page in your browser. Uploads bought there show up in qsorder a few minutes
+later, and the soonest expiry date is shown next to them.
+
+**Registration codes.** Buying from a PC connects that PC to your account. The site also gives
+you a registration code. Enter it under **Account and codes** in Share QSOs, or start once with
+`--registration-code QSO-XXXX-XXXX-XXXX`, to connect another PC (a second operating position, a
+new computer) to the same account. A PC is on one account at a time: a code of another account
+asks before switching. **Disconnect this PC** removes the connection; the PC then uploads with
+free uploads only, under a new key.
+
+**Backfill codes.** For a large archive of older recordings, the author can give you a backfill
+code. Enter it in the same field. It covers older QSOs of the calls it names, logged before the
+code was issued, up to a number of uploads, and does not change the PC's account. Share QSOs
+lists the account and each code with what is left. Codes entered on a PC must be entered again
+after **Disconnect this PC**.
+
+**Offline.** Every QSO clip goes into a queue on disk first, and is sent from there, newest first.
+Several clips go at once (one per CPU core) unless the speed is capped. Without a network,
+clips wait in the queue, across restarts too, and go out by themselves once the network is back;
+recording never waits for uploads. `--upload-max-kbps` caps
+the speed, for a satellite link shared with others, for example.
+
+**Older recordings.** While sharing is on, qsorder looks through the output folder, and any
+folders you add under **Older recordings** in Share QSOs, for QSO clips the site does not have
+yet: at start, when sharing is turned on, and on **Rescan**. It shows how many it found and
+whether your uploads and backfill codes cover them, and queues nothing until you click **Upload
+them**; they then go after new clips. For a very large archive it suggests asking for a backfill
+code, and **Contact the author** opens an email ready to send. `--upload-backfill <folder>`
+queues a folder's missing clips without asking. Nothing is ever sent twice.
+
+**Files.** Two things live next to the settings file:
+
+- `credentials.json` holds this PC's upload key. It is never shown in the GUI, also not to remote
+  viewers. Keep it private: whoever has it can upload as this PC. If it is deleted, the PC
+  starts over with a new key and no account.
+- `upload-queue.redb` lists the clips waiting and those sent, and what qsorder learned about
+  older recordings (so they are read only once). Deleting it loses the waiting clips and the
+  count of QSOs shared; the next look for older recordings finds again what is not on the site.
+
 ## Desktop app (experimental)
 
 `src-tauri/` builds the same recorder as a desktop app (Tauri 2). It uses the same web GUI, shown
 in a window of its own, with a tray icon: Show, Snap buffer, Open recordings folder, Exit.
 Closing the window keeps recording. On first start it asks where to save recordings, and the same
 port check is a dialog. The installers are NSIS/MSI on Windows, .dmg on macOS, and .deb/AppImage
-on Linux. CI builds them on the `tauri` branch
-(`.github/workflows/tauri.yml`).
+on Linux. CI builds them for every pull request, and attaches them to each release.
 
 ```
 cargo install tauri-cli --version "^2" --locked
@@ -136,6 +199,17 @@ cargo tauri build    # installers in src-tauri/target/release/bundle/
 ```
 
 On Linux it needs `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev`.
+
+### Microsoft Store package
+
+`src-tauri/msix/pack.ps1` packs the Windows app as an MSIX for the Microsoft Store, after
+`cargo tauri build` (it needs the Windows SDK for `makeappx`). CI builds it as the
+`qsorder-store-msix` artifact. It is not signed, because the Store signs it, so it is not attached
+to releases. Its identity comes from Partner Center (Product management > Product identity),
+through the repository variables `MSIX_IDENTITY_NAME`, `MSIX_PUBLISHER`,
+`MSIX_PUBLISHER_DISPLAY_NAME` and `MSIX_DISPLAY_NAME`; without them it is a test package. To try a
+package before uploading it, turn on Developer Mode and run
+`Add-AppxPackage -Register src-tauri\target\release\msix\layout\AppxManifest.xml`.
 
 <!-- TODO: add web GUI screenshot once the new interface is finalized -->
 

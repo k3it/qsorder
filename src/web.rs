@@ -8,10 +8,11 @@ use crate::{
     engine::{Engine, lock},
     live,
     ring::Frame,
+    upload::{CodeFail, Uploader},
     waterfall,
 };
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use std::{
     fs::File,
     io::{Cursor, Read, Seek, SeekFrom, Write},
@@ -30,8 +31,14 @@ const INDEX: &str = include_str!("../assets/index.html");
 const ICON: &[u8] = include_bytes!("../qsorder.ico");
 const MARK: &[u8] = include_bytes!("../qsorder-mark.png");
 
-/// Set in the environment of a process started by the GUI's Restart button.
+/// Set in the environment of a process started by the GUI's Restart button: to
+/// [`RESTARTED_IN_TRAY`] when the desktop app's window was hidden, otherwise to "1".
 pub const RESTARTED: &str = "QSORDER_RESTARTED";
+/// The value of [`RESTARTED`] when the desktop app's window was hidden (the GUI in a browser):
+/// the new process starts in the tray too, and the browser tab reconnects by itself.
+pub const RESTARTED_IN_TRAY: &str = "tray";
+/// Whether the desktop app's window is hidden; the app keeps it current.
+pub static WINDOW_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 /// Requests handled at once. More are turned away with 503, so a flood of requests cannot
 /// start unlimited threads in the recorder's process.
@@ -50,6 +57,7 @@ pub struct Gui {
     pub engine: Arc<Engine>,
     pub capture: Capture,
     pub store: Store,
+    pub uploader: Option<Arc<Uploader>>,
     /// Settings at startup, to tell which changes still need a restart.
     started: Config,
     /// Tells the page that it is talking to a new process.
@@ -65,7 +73,7 @@ pub struct Gui {
 }
 
 impl Gui {
-    pub fn new(engine: Arc<Engine>, capture: Capture, store: Store) -> Arc<Self> {
+    pub fn new(engine: Arc<Engine>, capture: Capture, store: Store, uploader: Option<Arc<Uploader>>) -> Arc<Self> {
         let boot = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let started = engine.cfg();
         let (restarting, exiting, saving) = (AtomicBool::new(false), AtomicBool::new(false), Mutex::new(()));
@@ -73,6 +81,7 @@ impl Gui {
             engine,
             capture,
             store,
+            uploader,
             started,
             boot,
             restarting,
@@ -177,6 +186,16 @@ impl Gui {
                     "restarting": self.restarting.load(Ordering::SeqCst),
                     "exiting": self.exiting.load(Ordering::SeqCst),
                     "events": self.engine.events_since(number("since")),
+                    "upload": self.uploader.as_ref().map(|u| {
+                        let s = u.status();
+                        // Other computers see the sharing light and the count, not the account.
+                        if remote {
+                            json!({ "enabled": s.enabled, "light": s.light, "shared": s.shared })
+                        } else {
+                            json!(s)
+                        }
+                    }),
+                    "upload_states": self.upload_states(),
                 })))
             }
             (false, "/api/waterfall") => {
@@ -205,11 +224,22 @@ impl Gui {
             }
             (false, "/live") => self.live(req),
             (true, "/api/config") => {
-                let mut body = String::new();
-                req.as_reader().take(65536).read_to_string(&mut body)?;
+                let body = read_body(&mut req)?;
                 match self.update(&body) {
                     Ok(()) => req.respond(json_response(&self.config())),
                     Err(e) => req.respond(Response::from_string(format!("{e:#}")).with_status_code(400)),
+                }
+            }
+            (true, p) if p.starts_with("/api/upload/") => {
+                let Some(u) = self.uploader.clone() else {
+                    let text = "uploads are not possible this run, see the log";
+                    return req.respond(Response::from_string(text).with_status_code(503));
+                };
+                let body: Value = serde_json::from_str(&read_body(&mut req)?).unwrap_or_default();
+                let answer = self.upload_action(&u, &p["/api/upload/".len()..], &body);
+                match answer {
+                    Ok(v) => req.respond(json_response(&v)),
+                    Err((status, text)) => req.respond(Response::from_string(text).with_status_code(status)),
                 }
             }
             (true, "/api/record") => {
@@ -286,10 +316,75 @@ impl Gui {
         })
     }
 
+    /// Upload actions from this computer's GUI: the answer, or an HTTP status and message.
+    fn upload_action(&self, u: &Arc<Uploader>, action: &str, body: &Value) -> Result<Value, (u16, String)> {
+        let bad = |e: anyhow::Error| (400, format!("{e:#}"));
+        match action {
+            "enable" => {
+                let patch = json!({ "upload": true, "upload_consent": chrono::Utc::now().to_rfc3339() });
+                self.apply(patch.as_object().expect("an object")).map_err(bad)?;
+                u.poke();
+                u.start_scan(false).ok(); // unless one is running
+                Ok(json!(u.status()))
+            }
+            "disable" => {
+                self.apply(json!({ "upload": false }).as_object().expect("an object")).map_err(bad)?;
+                u.poke();
+                Ok(json!(u.status()))
+            }
+            "connect" => {
+                let code = body["code"].as_str().unwrap_or_default();
+                if code.trim().is_empty() {
+                    return Err((400, "Enter a code.".into()));
+                }
+                let switch = body["switch"].as_bool().unwrap_or(false);
+                match u.connect(code, switch) {
+                    Ok(r) => Ok(json!({
+                        "paid": r.account.map(|a| a.paid),
+                        "backfill": r.backfill,
+                    })),
+                    // The page asks before switching, then sends the code again with `switch`.
+                    Err(CodeFail::OtherAccount) => Err((409, "other-account".into())),
+                    Err(CodeFail::Text(e)) => Err((400, e)),
+                }
+            }
+            "disconnect" => u.disconnect().map(|()| json!({})).map_err(|e| (500, format!("{e:#}"))),
+            "rescan" => u.start_scan(true).map(|()| json!({})).map_err(|e| (400, e)),
+            "queue-older" => u.queue_older().map(|n| json!({ "queued": n })).map_err(|e| (400, e)),
+            "contact" => {
+                let link = u.contact_link().ok_or((404, "Look for older recordings first.".to_owned()))?;
+                crate::app::open(&link);
+                Ok(json!({ "url": link }))
+            }
+            "buy" => {
+                let qsos = body["qsos"].as_u64().map(|n| n as u32);
+                let url = u.buy_link(qsos).map_err(|e| (502, e))?;
+                // In the system browser, never inside the desktop app's window.
+                crate::app::open(&url);
+                Ok(json!({ "url": url }))
+            }
+            _ => Err((404, "no such action".into())),
+        }
+    }
+
+    /// The upload state of each QSO clip in the event list, by event id.
+    fn upload_states(&self) -> Map<String, Value> {
+        let Some(u) = &self.uploader else { return Map::new() };
+        let clips = self.engine.qso_clips();
+        clips.into_iter().filter_map(|(id, path)| Some((id.to_string(), json!(u.state_of(&path)?)))).collect()
+    }
+
     fn update(&self, body: &str) -> anyhow::Result<()> {
+        let patch: Map<String, Value> = serde_json::from_str(body)?;
+        // Uploaded clips are public: uploads are turned on through their own confirmation.
+        anyhow::ensure!(!patch.contains_key("upload_consent"), "uploads are turned on in the Upload section");
+        self.apply(&patch)
+    }
+
+    fn apply(&self, patch: &Map<String, Value>) -> anyhow::Result<()> {
         let _one_at_a_time = lock(&self.saving);
         let old = self.engine.cfg();
-        let new = self.store.update(&serde_json::from_str(body)?)?;
+        let new = self.store.update(patch)?;
         let device = (new.device != old.device).then(|| new.device.clone());
         self.engine.set_cfg(new);
         if let Some(d) = device {
@@ -305,7 +400,8 @@ impl Gui {
         let err = match std::env::current_exe() {
             Ok(exe) => {
                 let mut cmd = std::process::Command::new(exe);
-                cmd.args(std::env::args_os().skip(1)).env(RESTARTED, "1");
+                let how = if WINDOW_HIDDEN.load(Ordering::SeqCst) { RESTARTED_IN_TRAY } else { "1" };
+                cmd.args(std::env::args_os().skip(1)).env(RESTARTED, how);
                 replace_process(cmd)
             }
             Err(e) => e,
@@ -341,10 +437,28 @@ fn pick_folder(start: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
     // FolderBrowserDialog needs a single-threaded apartment, so run PowerShell with -STA. The
     // start folder goes in through the environment: no quoting can break the script.
+    // The browser has the focus, and Windows keeps a background process (this one) from taking
+    // it, so the dialog would open behind. Its owner is a shown, always-on-top, invisible 1x1
+    // window (an owned dialog stays above it), which takes the foreground with the Alt-key
+    // unlock (a synthetic Alt press lets SetForegroundWindow through).
     let script = "Add-Type -AssemblyName System.Windows.Forms | Out-Null; \
+         Add-Type -Namespace Qsorder -Name Win -MemberDefinition '\
+           [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr h); \
+           [DllImport(\"user32.dll\")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr x);'; \
+         $a = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea; \
+         $o = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false; \
+           FormBorderStyle = 'None'; Opacity = 0; StartPosition = 'Manual'; \
+           Size = New-Object System.Drawing.Size(1, 1); \
+           Location = New-Object System.Drawing.Point(($a.X + $a.Width / 2), ($a.Y + $a.Height / 3)) }; \
+         $o.Show(); \
+         [Qsorder.Win]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); \
+         [Qsorder.Win]::SetForegroundWindow($o.Handle) | Out-Null; \
+         [Qsorder.Win]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero); \
+         $o.Activate(); \
          $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-         $d.Description = 'qsorder output folder'; $d.SelectedPath = $env:QSORDER_START; \
-         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }";
+         $d.Description = 'qsorder folder'; $d.SelectedPath = $env:QSORDER_START; \
+         if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }; \
+         $o.Dispose()";
     let out = std::process::Command::new("powershell")
         .args(["-STA", "-NoProfile", "-NonInteractive", "-Command", script])
         .env("QSORDER_START", start)
@@ -359,8 +473,9 @@ fn pick_folder(start: &str) -> Option<String> {
 fn pick_folder(start: &str) -> Option<String> {
     // `choose folder` returns an alias; `POSIX path of` turns it into a plain path. A bad
     // default location or a cancel both fall through the `try`, yielding empty output.
+    // `activate` brings the dialog in front of the browser.
     let script = format!(
-        "try\nset f to choose folder with prompt \"qsorder output folder\" default location (POSIX file \"{}\")\nreturn POSIX path of f\nend try",
+        "activate\ntry\nset f to choose folder with prompt \"qsorder folder\" default location (POSIX file \"{}\")\nreturn POSIX path of f\nend try",
         start.replace('\\', "\\\\").replace('"', "\\\""),
     );
     let out = std::process::Command::new("osascript").args(["-e", &script]).output().ok()?;
@@ -377,7 +492,7 @@ fn pick_folder(start: &str) -> Option<String> {
             vec![
                 "--file-selection".into(),
                 "--directory".into(),
-                "--title=qsorder output folder".into(),
+                "--title=qsorder folder".into(),
                 format!("--filename={}/", start.trim_end_matches('/')),
             ],
         ),
@@ -391,6 +506,13 @@ fn pick_folder(start: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// A request body, up to 64 kB.
+fn read_body(req: &mut Request) -> std::io::Result<String> {
+    let mut body = String::new();
+    req.as_reader().take(65536).read_to_string(&mut body)?;
+    Ok(body)
 }
 
 fn header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
@@ -455,7 +577,7 @@ fn same(guess: &str, key: &str) -> bool {
 }
 
 /// This computer's name (`SHACK-PC`), if it can be found.
-fn computer_name() -> Option<String> {
+pub fn computer_name() -> Option<String> {
     let name = std::env::var("COMPUTERNAME").ok().or_else(|| {
         let out = std::process::Command::new("hostname").output().ok()?;
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
