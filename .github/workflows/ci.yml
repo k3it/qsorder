@@ -19,11 +19,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # all commits: the build number counts them
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
           targets: ${{ matrix.os == 'macos-latest' && 'x86_64-apple-darwin' || '' }}
       - uses: Swatinem/rust-cache@v2
+      - name: Version with the build number
+        # After rust-cache: its key hashes the Cargo files, which this changes on every commit.
+        shell: bash
+        run: bash .github/scripts/stamp-version.sh
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: cargo fmt --check
@@ -52,12 +58,18 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # all commits: the build number counts them
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
+      - name: Version with the build number
+        # After rust-cache: its key hashes the Cargo files, which this changes on every commit.
+        shell: bash
+        run: bash .github/scripts/stamp-version.sh
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update

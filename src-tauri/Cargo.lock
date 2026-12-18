@@ -2848,7 +2848,7 @@ dependencies = [
 
 [[package]]
 name = "qsorder"
-version = "4.1.0"
+version = "4.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2875,7 +2875,7 @@ dependencies = [
 
 [[package]]
 name = "qsorder-app"
-version = "4.1.0"
+version = "4.2.0"
 dependencies = [
  "anyhow",
  "qsorder",

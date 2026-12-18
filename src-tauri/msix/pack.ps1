@@ -20,7 +20,7 @@ $app = Split-Path $PSScriptRoot  # src-tauri
 $out = Join-Path $app 'target\release\msix'
 $layout = Join-Path $out 'layout'
 
-# The Store wants four numbers with the last one 0: 4.1.0 becomes 4.1.0.0.
+# The Store wants four numbers with the last one 0: 4.2.231 becomes 4.2.231.0.
 $version = (Select-String -Path (Join-Path $app 'Cargo.toml') -Pattern '^version = "(\d+)\.(\d+)\.(\d+)' |
   Select-Object -First 1).Matches[0].Groups
 $version = "$($version[1]).$($version[2]).$($version[3]).0"
