@@ -1,5 +1,7 @@
 <p align="center">
-  <img src="qsorder-mark.png" alt="qsorder — QSO Recorder (K3IT)" width="150">
+
+  <img width="930" height="543" alt="image" src="https://github.com/user-attachments/assets/733b1263-69e7-4a78-bc17-b35e83e0f304" />
+
 </p>
 
 # qsorder 4
@@ -277,3 +279,6 @@ It is no longer maintained — qsorder 4 replaces it. (The Python builds went up
 Rust version starts at 4.)
 
 73! Vasiliy K3IT
+<p align="center">
+  <img src="qsorder-mark.png" alt="qsorder — QSO Recorder (K3IT)" width="150">
+</p>
