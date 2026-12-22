@@ -53,6 +53,8 @@ pub struct Config {
     pub upload_consent: Option<String>,
     /// More folders to look for older QSO recordings in, besides the output folder.
     pub upload_folders: Vec<PathBuf>,
+    /// Look for a newer release on GitHub once a day (not the Microsoft Store version).
+    pub check_updates: bool,
 }
 
 /// A new secret for the remote access link: 22 random letters and digits (about 128 bits).
@@ -69,7 +71,7 @@ pub fn new_key() -> String {
     key
 }
 
-/// Default output folder: N1MM's "Contest Recordings" folder when N1MM+ is installed, otherwise
+/// Default output folder: N1MM's "QsoRecording" folder when N1MM+ is installed, otherwise
 /// Documents/qsorder. Never the executable's folder: installed copies (Program Files, the
 /// Microsoft Store's WindowsApps) cannot write there.
 pub fn default_dir() -> PathBuf {
@@ -102,6 +104,7 @@ impl Default for Config {
             upload_max_kbps: None,
             upload_consent: None,
             upload_folders: vec![],
+            check_updates: true,
         }
     }
 }

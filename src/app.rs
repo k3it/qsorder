@@ -6,6 +6,7 @@ use crate::{
     engine::{Engine, Level, lock},
     hotkey,
     ring::Ring,
+    update::Updates,
     upload::{self, Uploader},
     web::{self, Gui},
 };
@@ -93,8 +94,16 @@ pub fn start(
     }
     let dir = std::fs::create_dir_all(&c.dir).with_context(|| format!("output directory {}", c.dir.display()));
     let ring = Arc::new(Mutex::new(Ring::new(c.rate, c.buffer_secs())));
-    let (capture, opened) = audio::spawn(c.device.clone(), Arc::clone(&ring));
-    let engine = Engine::new(c.clone(), ring);
+    let engine = Engine::new(c.clone(), Arc::clone(&ring));
+    let e = Arc::clone(&engine);
+    let (capture, opened) = audio::spawn(c.device.clone(), ring, move |n| match n {
+        audio::Notice::Lost(why) => {
+            e.alert(Level::Error, format!("audio input lost, NOT recording: {why}; trying again every 2 s"));
+        }
+        audio::Notice::Back(name) => {
+            e.alert(Level::Warn, format!("audio input was interrupted, recording again from {name}"));
+        }
+    });
 
     let mut s = vec![
         format!("qsorder {} - QSO recorder for N1MM Logger+", env!("CARGO_PKG_VERSION")),
@@ -124,6 +133,11 @@ pub fn start(
     }
     for w in warnings {
         engine.log(Level::Warn, w, None);
+    }
+    if crate::n1mm::is_old_default(&c.dir) {
+        let text = "recordings are saved in \"Contest Recordings\", where N1MM+ does not find them to play from its \
+                    log window: change the output folder in Config to \"QsoRecording\", next to it";
+        engine.log(Level::Warn, text.into(), None);
     }
 
     let server = upload_args.server.unwrap_or_else(|| upload::client::SERVER.into());
@@ -163,6 +177,7 @@ pub fn start(
         engine.log(Level::Error, format!("backfill: {err}"), None);
     }
 
+    let updates = Updates::spawn(Arc::clone(&engine));
     let mut gui_url = None;
     if gui {
         let server = bind_gui(c.gui_port, c.gui_lan, restarted)?;
@@ -180,6 +195,9 @@ pub fn start(
             engine.log(Level::Warn, format!("hotkey Ctrl+Alt+{key} is off: {e}"), None);
         }
         let gui = Gui::new(Arc::clone(&engine), capture, store, uploader.clone());
+        if let Some(u) = updates {
+            gui.updates.set(u).ok();
+        }
         thread::spawn(move || gui.serve(server));
         gui_url = Some(url);
     } else {

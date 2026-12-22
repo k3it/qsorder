@@ -171,3 +171,12 @@ fn other_computers_cannot_act() {
     assert!(s.status()["upload"]["limits"].is_null());
     assert!(s.server.state().seen.is_empty(), "nothing reached the site");
 }
+
+#[test]
+fn no_update_notice_in_a_copy_that_does_not_look() {
+    // As in a Microsoft Store copy: no notice, and the page hides the setting.
+    let s = setup("updates");
+    assert_eq!(s.status()["update"], Value::Null);
+    let info: Value = serde_json::from_str(&s.get("/api/config")).unwrap();
+    assert_eq!((&info["updates"], &info["config"]["check_updates"]), (&json!(false), &json!(true)));
+}

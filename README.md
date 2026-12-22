@@ -20,10 +20,21 @@ match the 2.x version, so playback from the N1MM+ log window keeps working.
 
 ## Install
 
-Download the executable for your platform from [Releases](https://github.com/k3it/qsorder/releases),
-or [build from source](#building-from-source). Release archives ship with a `SHA256SUMS.txt` so
-you can verify the download. The Windows build needs no Visual C++ runtime, and the macOS build
-runs on both Apple Silicon and Intel Macs.
+Download it from [Releases](https://github.com/k3it/qsorder/releases). There are two versions of the
+same recorder:
+
+- The **desktop app** (recommended): an installer for Windows (`-setup.exe` or `.msi`), macOS (`.dmg`,
+  Apple Silicon) or Linux (`.deb`, `.AppImage`). See [Desktop app](#desktop-app).
+- The **console program**: one executable in a `.zip`, with the command-line options below. The macOS
+  one runs on both Apple Silicon and Intel Macs.
+
+`SHA256SUMS.txt` lets you verify the download. No Visual C++ runtime is needed on Windows. You can
+also [build from source](#building-from-source).
+
+**New versions.** Once a day qsorder asks GitHub for the latest release, and shows a link at the top
+of the window when it is newer than yours. It downloads and installs nothing by itself. Turn it off
+with **New versions** in Config. A copy from the Microsoft Store does not ask, because the Store
+updates it.
 
 ## Usage
 
@@ -50,7 +61,7 @@ override them for that run.
 | `-C, --continuous` | off | also record hourly files in `AUDIO_<year>/` |
 | `-k, --hot-key` | O | Ctrl+Alt+key saves the buffer now (Windows, Linux/X11) |
 | `-P, --port` | 12060 | UDP port the logger broadcasts to |
-| `-p, --path` | see below | output directory: on first run, N1MM's `Contest Recordings` folder (in `Documents\N1MM Logger+`) if N1MM+ is installed, otherwise `Documents\qsorder`; saved, change it in Config |
+| `-p, --path` | see below | output directory: on first run, N1MM's `QsoRecording` folder (in `Documents\N1MM Logger+`) if N1MM+ is installed, otherwise `Documents\qsorder`; saved, change it in Config |
 | `--gui-port` | 8873 | web GUI at http://127.0.0.1:8873 (next free port if taken; `0` disables it) |
 | `--gui-lan` | off | let other computers open the GUI with the secret link, to watch and listen (see [Remote listening](#remote-listening)) |
 | `--config` | per user | settings file; use separate files to run several copies |
@@ -185,13 +196,15 @@ queues a folder's missing clips without asking. Nothing is ever sent twice.
   older recordings (so they are read only once). Deleting it loses the waiting clips and the
   count of QSOs shared; the next look for older recordings finds again what is not on the site.
 
-## Desktop app (experimental)
+## Desktop app
 
-`src-tauri/` builds the same recorder as a desktop app (Tauri 2). It uses the same web GUI, shown
-in a window of its own, with a tray icon: Show, Snap buffer, Open recordings folder, Exit.
-Closing the window keeps recording. On first start it asks where to save recordings, and the same
-port check is a dialog. The installers are NSIS/MSI on Windows, .dmg on macOS, and .deb/AppImage
-on Linux. CI builds them for every pull request, and attaches them to each release.
+The desktop app is the same recorder (built with Tauri 2, in `src-tauri/`). It uses the same web
+GUI, shown in a window of its own, with a tray icon: Show, Snap buffer, Open recordings folder,
+Exit. Closing the window keeps recording. If the audio input is lost, for example because the sound
+card was unplugged, a system notification says so, and another one when recording goes on. On first
+start it asks where to save recordings, and the same port check is a dialog. The installers are
+NSIS/MSI on Windows, .dmg on macOS, and .deb/AppImage on Linux. CI builds them for every pull
+request, and attaches them to each release.
 
 ```
 cargo install tauri-cli --version "^2" --locked
@@ -213,8 +226,6 @@ through the repository variables `MSIX_IDENTITY_NAME`, `MSIX_PUBLISHER`,
 package before uploading it, turn on Developer Mode and run
 `Add-AppxPackage -Register src-tauri\target\release\msix\layout\AppxManifest.xml`.
 
-<!-- TODO: add web GUI screenshot once the new interface is finalized -->
-
 ## Set up N1MM+ to broadcast contacts
 
 qsorder listens for N1MM's local "Contact" UDP broadcast on port 12060. Configure it in the N1MM+
@@ -235,7 +246,9 @@ IsBroadcastContact=True
 ```
 
 If prompted by the Windows Firewall, allow local network communication. For playback from the N1MM+
-log window, point `--path` at `…\Documents\N1MM Logger+\QsoRecording`. See also the
+log window, recordings must be in `…\Documents\N1MM Logger+\QsoRecording`, which is the default
+output folder when N1MM+ is installed. Early 4.x betas used `Contest Recordings` instead: if yours is
+still set to that, change it in Config. See also the
 [N1MM third-party software notes](https://n1mmwp.hamdocs.com/appendices/third-party-software/#qsorder-by-vasily-k3it).
 
 ### Multi-station setups

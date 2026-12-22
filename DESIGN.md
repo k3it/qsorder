@@ -110,7 +110,7 @@ duplicate-packet suppression, hotkey dump, continuous hourly recording, same fil
 names (N1MM log playback keeps working).
 Changed: `-b/--pre` (pre-roll seconds, default 25) replaces `-l` (still accepted, hidden: pre = l − d).
 `-i` accepts an index or a unique name substring (cpal indices differ from PortAudio's).
-`-R` is now the MP3 output rate. The default output folder is N1MM's `Contest Recordings` folder, or
+`-R` is now the MP3 output rate. The default output folder is N1MM's `QsoRecording` folder, or
 `Documents/qsorder` (never the executable's folder, which an installed copy cannot write to).
 
 ## Layout
@@ -127,6 +127,7 @@ src/config.rs   settings: defaults < config file < command line
 src/waterfall.rs  spectrogram columns for the GUI
 src/web.rs      local GUI server;  assets/index.html
 src/hotkey.rs   global Ctrl+Alt+<key>
+src/update.rs   daily look for a newer GitHub release (not in Store copies)
 src/upload/     uploader thread (mod.rs), API client, queue, name check, key file, backfill
 examples/gui_demo.rs  the GUI with synthetic CW and voice
 tests/e2e.rs    synthetic audio + real UDP → MP3 on disk, no sound card needed; QSO clips reach a fake upload server

@@ -34,7 +34,7 @@ ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no
 ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_Packaging_Appx", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
 
 # Embeds qsorder.ico into the Windows .exe (see build.rs). Only pulled on Windows hosts.
 [target.'cfg(windows)'.build-dependencies]

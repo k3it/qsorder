@@ -62,6 +62,8 @@ const QUICK_EXIT: Duration = Duration::from_secs(2);
 
 /// What is done with a QSO clip once it is written.
 type ClipHook = Box<dyn Fn(&Path) + Send + Sync>;
+/// Shows an urgent message outside the GUI.
+type AlertHook = Box<dyn Fn(Level, &str) + Send + Sync>;
 
 pub struct Engine {
     cfg: Mutex<Config>,
@@ -82,6 +84,8 @@ pub struct Engine {
     continuous_running: AtomicBool,
     /// Called with the path of each QSO clip once it is written (the uploader's queue).
     on_qso_clip: OnceLock<ClipHook>,
+    /// Called with messages that must not wait until somebody looks at the GUI.
+    on_alert: OnceLock<AlertHook>,
 }
 
 /// Locks a mutex even if another thread panicked while holding it.
@@ -125,6 +129,7 @@ impl Engine {
             paused: AtomicBool::new(false),
             continuous_running: AtomicBool::new(false),
             on_qso_clip: OnceLock::new(),
+            on_alert: OnceLock::new(),
         })
     }
 
@@ -151,6 +156,20 @@ impl Engine {
     /// continuous recordings never reach it. Only the first call counts.
     pub fn set_on_qso_clip(&self, f: impl Fn(&Path) + Send + Sync + 'static) {
         self.on_qso_clip.set(Box::new(f)).ok();
+    }
+
+    /// Sets how urgent messages are shown outside the GUI (the desktop app's notifications).
+    /// Only the first call counts.
+    pub fn set_on_alert(&self, f: impl Fn(Level, &str) + Send + Sync + 'static) {
+        self.on_alert.set(Box::new(f)).ok();
+    }
+
+    /// Logs an urgent message, and shows it outside the GUI if that is set up.
+    pub fn alert(&self, level: Level, text: String) {
+        if let Some(f) = self.on_alert.get() {
+            f(level, &text);
+        }
+        self.log(level, text, None);
     }
 
     /// Clips that are still waiting for their audio or being written.
