@@ -19,6 +19,8 @@ qsorder = { path = ".." }
 tauri = { version = "2", features = ["tray-icon"] }
 anyhow = "1"
 serde_json = "1"
+log = "0.4"
+tauri-plugin-notification = "2"
 rfd = { version = "0.18.0", default-features = false, features = ["gtk3", "common-controls-v6"] }
 
 [profile.release]

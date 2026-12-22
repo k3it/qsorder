@@ -70,6 +70,7 @@ body:not(.remote) .remote-only { display: none !important; }
 #tab svg, #cfg svg { width: 18px; height: 18px; }
 #tab, #cfg, #theme { padding-inline: 7px; }
 #cfg[aria-expanded="true"], #share[aria-expanded="true"] { border-color: var(--lo-2) var(--hi) var(--hi) var(--lo-2); box-shadow: inset 1px 1px 0 var(--lo); background: var(--face-2); }
+#update { color: var(--accent, inherit); font-weight: 700; white-space: nowrap; }
 #conn.bad { color: var(--danger); font-weight: 700; }
 #theme svg, #exit svg { width: 16px; height: 16px; }
 @media (max-width: 900px) { #lan { display: none; } }
@@ -239,6 +240,7 @@ systemDark.onchange = applyTheme;
   <span id="remote" hidden></span>
   <span id="conn" class="dim" role="status"></span>
   <span id="lan" class="dim" hidden>· Remote GUI (read only): <a id="url" class="mono" target="_blank" rel="noopener" title="The address without its key. Copy link gives the full secret link to pass on."></a><button id="copy" class="btn" type="button" title="Copy the secret link: anyone who has it can watch and listen">Copy link</button></span>
+  <a id="update" class="local-only" target="_blank" rel="noopener" title="Opens the download page. Nothing is installed by itself; Config turns this notice off." hidden></a>
   <button id="listen" class="btn remote-only" type="button" title="Listen to the station's audio as it happens"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12"/></svg><span>Listen live</span></button>
   <span id="listen-state" class="dim remote-only" role="status"></span>
   <span class="grow"></span>
@@ -767,6 +769,11 @@ async function pollStatus() {
         $('url').removeAttribute('href');
         $('url').textContent = "on (this computer's address is unknown)";
       }
+      $('update').hidden = !s.update;
+      if (s.update) {
+        $('update').href = s.update.url;
+        $('update').textContent = `Version ${s.update.version} is available`;
+      }
       localUrl = s.local_url;
       $('conn').textContent = s.exiting ? 'Quitting as soon as queued QSOs are saved…'
         : s.restarting ? 'Restarting as soon as queued QSOs are saved…'
@@ -811,6 +818,7 @@ const GROUPS = {
     { name: 'remote_new_key', label: 'New link', type: 'checkbox', hint: '', restart: true, beside: true,
       title: 'Make a new secret link at the restart; the current one then stops working' },
     { name: 'debug', label: 'Debug log', type: 'checkbox', hint: 'Writes qsorder-debug-log.txt next to the settings file.', restart: true },
+    { name: 'check_updates', label: 'New versions', type: 'checkbox', hint: 'Looks on GitHub once a day and tells you. Installs nothing.' },
   ],
 };
 const FIELDS = Object.values(GROUPS).flat();
@@ -901,6 +909,8 @@ function showConfig(next, keepEdits = false) {
     const locked = info.locked.includes(f.name);
     f.input.disabled = locked;
     if (f.pick) f.pick.disabled = locked;
+    // The Microsoft Store updates its own copies.
+    if (f.name === 'check_updates') f.input.closest('.field').hidden = !info.updates;
     f.note.textContent = [locked ? 'Set on the command line for this run.' : f.hint, f.restart && !locked && 'Needs a restart.'].filter(Boolean).join(' ');
     fill(f, f.name in edits ? edits[f.name] : config[f.name]);
   }

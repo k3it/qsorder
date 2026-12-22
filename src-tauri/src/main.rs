@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use qsorder::{
     app,
     config::{self, Store},
-    engine::Engine,
+    engine::{Engine, Level},
     web::{RESTARTED, RESTARTED_IN_TRAY, WINDOW_HIDDEN},
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
@@ -24,6 +24,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::NewWindowResponse,
 };
+use tauri_plugin_notification::NotificationExt;
 
 const TITLE: &str = "qsorder";
 
@@ -58,6 +59,7 @@ fn run() -> Result<()> {
 
     let e = Arc::clone(&engine);
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .setup(move |a| {
             // `?app` tells the page it is in the app, so it offers "Open in browser".
             let gui: tauri::Url = format!("{url}?app").parse()?;
@@ -88,7 +90,19 @@ fn run() -> Result<()> {
                 .center()
                 .visible(!in_tray)
                 .build()?;
-            tray(a.handle(), e)?;
+            tray(a.handle(), Arc::clone(&e))?;
+            // The window is usually in the tray or behind the logger, so a lost audio input is
+            // also shown as a system notification, and stays in the tray icon's tooltip.
+            let handle = a.handle().clone();
+            e.set_on_alert(move |level, text| {
+                if let Some(t) = handle.tray_by_id("tray") {
+                    let tip = if level == Level::Error { "qsorder: NOT RECORDING, no audio input" } else { TITLE };
+                    t.set_tooltip(Some(tip)).ok();
+                }
+                if let Err(e) = handle.notification().builder().title(TITLE).body(text).show() {
+                    log::warn!("no notification: {e}");
+                }
+            });
             Ok(())
         })
         // A recorder should keep running: closing the window only hides it.

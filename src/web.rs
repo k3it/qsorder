@@ -8,6 +8,7 @@ use crate::{
     engine::{Engine, lock},
     live,
     ring::Frame,
+    update::{self, Updates},
     upload::{CodeFail, Uploader},
     waterfall,
 };
@@ -58,6 +59,8 @@ pub struct Gui {
     pub capture: Capture,
     pub store: Store,
     pub uploader: Option<Arc<Uploader>>,
+    /// Set before serving, if this copy looks for newer releases.
+    pub updates: OnceLock<Arc<Updates>>,
     /// Settings at startup, to tell which changes still need a restart.
     started: Config,
     /// Tells the page that it is talking to a new process.
@@ -82,6 +85,7 @@ impl Gui {
             capture,
             store,
             uploader,
+            updates: OnceLock::new(),
             started,
             boot,
             restarting,
@@ -182,6 +186,7 @@ impl Gui {
                     "host": self.host,
                     "device": *lock(&self.capture.device),
                     "level_db": level_db,
+                    "update": (!remote).then(|| self.newer_version()).flatten(),
                     "pending": self.engine.pending(),
                     "restarting": self.restarting.load(Ordering::SeqCst),
                     "exiting": self.exiting.load(Ordering::SeqCst),
@@ -303,6 +308,12 @@ impl Gui {
         stream.run(&mut out)
     }
 
+    /// A newer release to tell the user about, and where to get it.
+    fn newer_version(&self) -> Option<Value> {
+        let version = self.updates.get().filter(|_| self.engine.cfg().check_updates)?.newer()?;
+        Some(json!({ "version": version, "url": update::PAGE }))
+    }
+
     fn config(&self) -> serde_json::Value {
         let cfg = self.engine.cfg();
         json!({
@@ -311,6 +322,7 @@ impl Gui {
             "locked": self.store.overrides.keys().collect::<Vec<_>>(),
             "restart": self.started.needs_restart(&cfg),
             "gui_moved": self.started.gui_port != cfg.gui_port,
+            "updates": self.updates.get().is_some(),
             "file": self.store.file,
             "dir": std::path::absolute(&cfg.dir).unwrap_or(cfg.dir.clone()),
         })

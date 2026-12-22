@@ -40,7 +40,7 @@ struct Args {
     /// UDP port the logger broadcasts to [default: 12060].
     #[arg(short = 'P', long)]
     port: Option<u16>,
-    /// Output directory [default: N1MM's Contest Recordings folder, or Documents/qsorder].
+    /// Output directory [default: N1MM's QsoRecording folder, or Documents/qsorder].
     #[arg(short, long)]
     path: Option<PathBuf>,
     /// SO2R: radio 1 QSOs from the left channel, radio 2 from the right (mono files).
