@@ -267,8 +267,11 @@ cargo build --release      # Linux also needs libasound2-dev
 cargo test                 # tests need no sound card
 ```
 
-Pushing a `v*` tag builds release binaries for all three platforms in GitHub Actions and publishes
-them (with checksums) to a GitHub Release.
+Pushing a `v*` tag builds release binaries for all three platforms in GitHub Actions and puts them
+(with checksums) in a draft GitHub Release. Edit its text on the Releases page, then click **Publish
+release**: only then can others see it and are subscribers notified. The text starts with
+`.github/release-notes.md`, followed by the list of merged pull requests. A tag with a hyphen
+(`v4.2.240-beta.1`) becomes a pre-release. Running the release job again replaces the edited text.
 
 ## Hardware notes
 
