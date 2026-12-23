@@ -803,3 +803,30 @@ fn a_file_garbled_on_the_way_can_be_queued_again() {
     until("the upload", || done(&u, &clip));
     u.stop();
 }
+
+#[test]
+fn a_decimal_comma_in_the_band_goes_out_as_it_is() {
+    let s = Station::new("comma");
+    // An older recording, and one the site has already.
+    let old = s.write("CQWWSSB_2016", "UY5AR_de_LY4OO_CQWWSSB_LSB_20161030_044115Z_3,5MHz.mp3", b"ID3 old");
+    let have = s.write("CQWWSSB_2016", "UT0UM_de_LY4OO_CQWWSSB_LSB_20161030_044215Z_1,8MHz.mp3", b"ID3 have");
+    let md5 = qsorder::upload::queue::md5_file(&have).unwrap().0;
+    s.server.state().files.insert("ut0um_de_ly4oo_cqwwssb_lsb_20161030_044215z_1,8mhz.mp3".into(), md5);
+    let u = s.uploader();
+    let o = scan(&u, false);
+    assert_eq!((o.missing, o.calls["LY4OO"]), (1, 1), "{o:?}");
+    assert_eq!(u.queue_older().unwrap(), 1);
+    until("the older one", || done(&u, &old));
+    let live = s.write("CQWW_2025", "UT0UM_de_LY4OO_CQWW_CW_20251129_101010Z_1,8MHz.mp3", b"ID3 live");
+    u.enqueue(&live, true);
+    until("the live one", || done(&u, &live));
+    let sent: Vec<String> = s.server.seen("put").into_iter().map(|p| p.path.replace("%2C", ",")).collect();
+    assert_eq!(
+        sent,
+        [
+            "/v1/recordings/uy5ar_de_ly4oo_cqwwssb_lsb_20161030_044115z_3,5mhz.mp3",
+            "/v1/recordings/ut0um_de_ly4oo_cqww_cw_20251129_101010z_1,8mhz.mp3"
+        ]
+    );
+    u.stop();
+}
