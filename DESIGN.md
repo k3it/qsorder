@@ -54,6 +54,10 @@ opt-in uploader to qsorder.hamradiomap.com.
   Hotkey/Snap clips and continuous files never reach it. `upload::names::upload_check` is a second
   filter: the `<call>_de_<mycall>_…_<band>MHz.mp3` shape, not `HOTKEY`, not under `AUDIO_<year>/`,
   and only `[a-z0-9._-]` once lower-cased (the server's rule; other names cannot be uploaded).
+- `upload::names::audio_check` compares a file's first 12 bytes with its extension, as the site
+  does (`ID3` or a frame sync for MP3, `RIFF…WAVE` for WAV). They are read in the same pass as the
+  hash, before queueing, in a scan and again before sending. A valid start with damage later on is
+  not noticed.
 - The hook hashes the clip (MD5, which the site matches on) and adds a job to the queue. Jobs: `pending`, `uploading`,
   `done`, `conflict`, `rejected`. A job left `uploading` by a crash is `pending` at the next start.
   A file that changed since it was queued is queued again under its new hash. A job saved
@@ -90,6 +94,14 @@ opt-in uploader to qsorder.hamradiomap.com.
   means the site has a copy with the same name and MD5, whoever uploaded it; the scan still
   never marks a job `done` from it. Nothing is queued
   until the user clicks Upload them; `--upload-backfill` scans one folder and queues at once.
+- Empty and damaged files are counted apart, never sent to the check (its answers are matched by
+  name, so a bad copy would hide a good one) and kept in `scans` as `invalid` with
+  `content: damaged`, so they are read once. A PUT refused with `bad-magic`,
+  `ext-magic-mismatch`, `too-small` or `too-large` is kept there too; other rejections are not. An
+  entry without `content` (older versions) gets its first bytes checked once, without a new hash.
+  A file rejected as missing, or after repeated hash or length mismatches, is counted again and can
+  be queued again unchanged.
+  A file that cannot be read is not kept and is tried again at the next scan.
 - After a scan, `POST /v1/backfill/assess` sends the missing count, per call, and the QSO date
   range; its `contact_needed`, `threshold` and `contact` (address, subject, body) decide the
   Contact the author button, so no threshold or wording is in the client. The client's own

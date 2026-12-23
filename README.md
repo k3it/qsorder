@@ -186,6 +186,8 @@ whether your uploads and backfill codes cover them, and queues nothing until you
 them**; they then go after new clips. For a very large archive it suggests asking for a backfill
 code, and **Contact the author** opens an email ready to send. `--upload-backfill <folder>`
 queues a folder's missing clips without asking. Nothing is ever sent twice.
+Files that are empty or not really MP3 or WAV are skipped and counted separately: many of them can
+mean that a copy of the recordings failed.
 
 **Files.** Two things live next to the settings file:
 
@@ -265,8 +267,11 @@ cargo build --release      # Linux also needs libasound2-dev
 cargo test                 # tests need no sound card
 ```
 
-Pushing a `v*` tag builds release binaries for all three platforms in GitHub Actions and publishes
-them (with checksums) to a GitHub Release.
+Pushing a `v*` tag builds release binaries for all three platforms in GitHub Actions and puts them
+(with checksums) in a draft GitHub Release. Edit its text on the Releases page, then click **Publish
+release**: only then can others see it and are subscribers notified. The text starts with
+`.github/release-notes.md`, followed by the list of merged pull requests. A tag with a hyphen
+(`v4.2.240-beta.1`) becomes a pre-release. Running the release job again replaces the edited text.
 
 ## Hardware notes
 

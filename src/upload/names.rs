@@ -13,6 +13,8 @@ pub enum Skip {
     Continuous,
     /// The site accepts only letters, digits, `.`, `_` and `-` (N1MM contest names may have more).
     BadChars,
+    /// The contents are not what the name says: empty, zeroed, or something else renamed.
+    BadAudio,
 }
 
 impl fmt::Display for Skip {
@@ -22,6 +24,7 @@ impl fmt::Display for Skip {
             Skip::Hotkey => "hotkey and Snap clips are never uploaded",
             Skip::Continuous => "continuous recordings are never uploaded",
             Skip::BadChars => "name has characters the site doesn't accept",
+            Skip::BadAudio => "empty or not a real MP3/WAV file",
         })
     }
 }
@@ -77,6 +80,21 @@ pub fn upload_check(path: &Path) -> Result<(), Skip> {
         return Err(Skip::BadChars);
     }
     Ok(())
+}
+
+/// How much of a file's start `audio_check` needs.
+pub const HEAD_BYTES: usize = 12;
+
+/// Passes files that start like the MP3 or WAV their name says, as the site requires. `head` is
+/// the file's first `HEAD_BYTES` (all of a shorter file).
+pub fn audio_check(path: &Path, head: &[u8]) -> Result<(), Skip> {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let ok = match ext.as_str() {
+        "mp3" => head.starts_with(b"ID3") || matches!(head, [0xFF, b, ..] if b & 0xE0 == 0xE0),
+        "wav" => head.len() >= HEAD_BYTES && head.starts_with(b"RIFF") && &head[8..12] == b"WAVE",
+        _ => false,
+    };
+    if ok { Ok(()) } else { Err(Skip::BadAudio) }
 }
 
 /// The station's call and the QSO time (Unix seconds, UTC) of a clip, from its site name. The
@@ -140,6 +158,32 @@ mod tests {
             ("p", "p"),
         ] {
             assert_eq!(base_call(call), base, "{call}");
+        }
+    }
+
+    #[test]
+    fn contents_match_the_extension() {
+        let wav = b"RIFF\x24\x00\x00\x00WAVE";
+        let cases: &[(&str, &[u8], bool)] = &[
+            ("a.mp3", b"ID3\x04", true),
+            ("a.MP3", b"\xff\xfb\x90", true),
+            ("a.mp3", b"\xff\xe0", true),
+            ("a.mp3", b"\xff\xdf\x90", false),
+            ("a.mp3", b"\xff", false),
+            ("a.mp3", b"ID", false),
+            ("a.mp3", b"", false),
+            ("a.mp3", &[0; 12], false),
+            ("a.mp3", b"some text...", false),
+            ("a.mp3", wav, false),
+            ("a.wav", wav, true),
+            ("a.WAV", wav, true),
+            ("a.wav", &wav[..11], false),
+            ("a.wav", b"RIFF\x24\x00\x00\x00AVI ", false),
+            ("a.wav", b"ID3\x04", false),
+            ("a.wav", b"", false),
+        ];
+        for (name, head, good) in cases {
+            assert_eq!(audio_check(Path::new(name), head).is_ok(), *good, "{name} {head:?}");
         }
     }
 
