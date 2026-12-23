@@ -186,6 +186,8 @@ whether your uploads and backfill codes cover them, and queues nothing until you
 them**; they then go after new clips. For a very large archive it suggests asking for a backfill
 code, and **Contact the author** opens an email ready to send. `--upload-backfill <folder>`
 queues a folder's missing clips without asking. Nothing is ever sent twice.
+Files that are empty or not really MP3 or WAV are skipped and counted separately: many of them can
+mean that a copy of the recordings failed.
 
 **Files.** Two things live next to the settings file:
 

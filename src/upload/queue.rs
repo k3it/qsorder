@@ -5,6 +5,7 @@
 //!
 //! Only unfinished jobs and the counts are held in memory; finished jobs stay on disk.
 
+use super::names::HEAD_BYTES;
 use crate::engine::lock;
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -13,10 +14,11 @@ use redb::{CompactionMode, Database, DatabaseError, ReadableDatabase, ReadableTa
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    fs::Metadata,
     io::Read,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 /// Job id → the job as JSON.
@@ -47,6 +49,9 @@ impl State {
     }
 }
 
+/// `last_error` of a job whose file could not be read when its turn came.
+pub const FILE_MISSING: &str = "file missing";
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Job {
     /// The row's key: later jobs have larger ids.
@@ -72,6 +77,15 @@ pub struct Job {
     pub updated_at: i64,
 }
 
+impl Job {
+    /// Rejected for something that may have passed (a network drive that was offline, a transfer
+    /// garbled on the way), so the same file may be queued again.
+    fn may_try_again(&self) -> bool {
+        let passing = [FILE_MISSING, "hash-mismatch", "length-mismatch"];
+        self.state == State::Rejected && self.last_error.as_deref().is_some_and(|e| passing.contains(&e))
+    }
+}
+
 /// What a scan of older recordings learned about a file, so the next scan needs neither to read
 /// it again nor to ask the site again (while the file stays the same size and age).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +99,20 @@ pub struct Scanned {
     pub site: Option<Site>,
     /// When the site was asked, Unix ms.
     pub checked_at: i64,
+    /// `None` in a scan saved before contents were checked.
+    #[serde(default)]
+    pub content: Option<Content>,
+}
+
+/// What a file holds, by its first bytes or by the site's refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Content {
+    Good,
+    /// Empty, or not the MP3 or WAV its name says.
+    Damaged,
+    /// Refused by the site as too large.
+    TooLong,
 }
 
 /// The site's answer about a file.
@@ -95,7 +123,7 @@ pub enum Site {
     Present,
     /// Not on the site.
     Missing,
-    /// Not a name the site takes.
+    /// Not a name or a file the site takes.
     Invalid,
 }
 
@@ -166,19 +194,50 @@ pub struct Queue {
     mem: Mutex<Mem>,
 }
 
-/// MD5 (lower-case hex) and length of a file.
-pub fn md5_file(path: &Path) -> std::io::Result<(String, u64)> {
+/// A file as read once from start to end.
+pub struct Contents {
+    /// Lower-case hex.
+    pub md5: String,
+    pub size: u64,
+    /// Modification time before reading, Unix ms.
+    pub modified: i64,
+    /// The first `names::HEAD_BYTES`, or all of a shorter file.
+    pub head: Vec<u8>,
+}
+
+/// A file's modification time, Unix ms (0 if there is none).
+pub fn modified_ms(meta: &Metadata) -> i64 {
+    let since = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    since.map_or(0, |d| d.as_millis() as i64)
+}
+
+pub fn read_file(path: &Path) -> std::io::Result<Contents> {
     let mut f = std::fs::File::open(path)?;
-    let (mut hash, mut buf, mut len) = (Md5::new(), vec![0u8; 64 * 1024], 0u64);
+    let modified = modified_ms(&f.metadata()?);
+    let (mut hash, mut buf, mut size, mut head) = (Md5::new(), vec![0u8; 64 * 1024], 0u64, vec![]);
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
+        head.extend(buf[..n].iter().take(HEAD_BYTES - head.len()));
         hash.update(&buf[..n]);
-        len += n as u64;
+        size += n as u64;
     }
-    Ok((hash.finalize().iter().map(|b| format!("{b:02x}")).collect(), len))
+    let md5 = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(Contents { md5, size, modified, head })
+}
+
+/// Only the first `names::HEAD_BYTES` of a file.
+pub fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut head = vec![];
+    std::fs::File::open(path)?.take(HEAD_BYTES as u64).read_to_end(&mut head)?;
+    Ok(head)
+}
+
+/// MD5 (lower-case hex) and length of a file.
+pub fn md5_file(path: &Path) -> std::io::Result<(String, u64)> {
+    read_file(path).map(|c| (c.md5, c.size))
 }
 
 fn ms(t: DateTime<Utc>) -> i64 {
@@ -246,7 +305,7 @@ impl Queue {
     }
 
     /// Adds a clip, hashing it now. Returns false if this file, unchanged, is already queued (in
-    /// any state). A changed file is a new job, and an older pending job for it is dropped.
+    /// any state, unless it was rejected for something that may have passed). A changed file is a new job, and an older pending job for it is dropped.
     pub fn enqueue(&self, path: &Path, live: bool) -> Result<bool> {
         let path = std::path::absolute(path)?;
         let basename = super::names::site_name(&path).context("the file has no usable name")?;
@@ -282,7 +341,7 @@ impl Queue {
                     Some(id) => jobs.get(id)?.and_then(|b| decode(id, b.value())),
                     None => None,
                 };
-                if newest.as_ref().is_some_and(|j| j.md5 == n.md5) {
+                if newest.as_ref().is_some_and(|j| j.md5 == n.md5 && !j.may_try_again()) {
                     added.push(false);
                     continue;
                 }
@@ -525,7 +584,8 @@ mod tests {
         let q = t.queue();
         let a = t.clip("UT0UM", "one");
         assert_eq!(q.scanned(&a), None);
-        let s = Scanned { size: 3, modified: 5, md5: "ab".into(), site: Some(Site::Missing), checked_at: 7 };
+        let (md5, site, content) = ("ab".into(), Some(Site::Missing), Some(Content::Good));
+        let s = Scanned { size: 3, modified: 5, md5, site, checked_at: 7, content };
         q.save_scanned(&[(a.clone(), s.clone())]).unwrap();
         let file = q.file().to_owned();
         drop(q);
@@ -534,6 +594,9 @@ mod tests {
         // Saved before uploads used MD5: no hash, so the scan reads the file and asks again.
         let old = r#"{"size":3,"modified":5,"sha256":"ab","site":"present","checked_at":7}"#;
         assert_eq!(serde_json::from_str::<Scanned>(old).unwrap().md5, "");
+        // Saved before contents were checked.
+        let old = r#"{"size":3,"modified":5,"md5":"ab","site":"missing","checked_at":7}"#;
+        assert_eq!(serde_json::from_str::<Scanned>(old).unwrap().content, None);
     }
 
     #[test]

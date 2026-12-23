@@ -1216,7 +1216,7 @@ function showOlder(u, on) {
     const range = o.oldest && o.newest ? ` (QSOs from ${day(o.oldest)} to ${day(o.newest)})` : '';
     text = `${count(o.missing)} previously recorded QSO ${plural(o.missing)} not on qsorder.hamradiomap.com yet${range}.`;
   } else if (o.queued != null) text = `${count(o.queued)} previously recorded QSO ${o.queued === 1 ? 'recording' : 'recordings'} queued.`;
-  else if (o.done) text = 'All older QSO recordings are found at qsorder.hamradiomap.com.';
+  else if (o.done) text = `All ${o.damaged ? 'readable ' : ''}older QSO recordings are found at qsorder.hamradiomap.com.`;
   $('up-older').textContent = text;
   const notes = [];
   if (on && o.done && o.missing && !o.scanning) {
@@ -1224,6 +1224,9 @@ function showOlder(u, on) {
     if (o.covered) notes.push(`Backfill codes cover ${count(o.covered)} of them.`);
     if (o.over) notes.push([`${count(o.over)} of them are more than this PC can upload now: buy more uploads, or ask for a backfill code.`, 'warn']);
     if (o.contact_needed) notes.push(`For more than ${count(o.threshold)} previous QSOs, ask the author for a backfill code.`);
+  }
+  if (on && o.done && o.damaged && !o.scanning) {
+    notes.push([`${count(o.damaged)} ${o.damaged === 1 ? 'file' : 'files'} skipped: empty or damaged. If you copied them here, check that the copy worked.`, 'warn']);
   }
   const key = notes.flat().join('\n');
   if ($('up-older-notes').dataset.text !== key) {

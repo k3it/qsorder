@@ -6,12 +6,16 @@
 //! A scan reads each file once: the hash and the site's answer are kept in the queue database
 //! and reused while the file keeps its size and modification time. The site is asked again about
 //! missing files after a day, or on Rescan.
+//!
+//! Empty files, and files that do not start like the MP3 or WAV they are named, are only counted:
+//! the site is not asked about them, and its answers, matched by name, never mix them up with a
+//! good copy in another folder.
 
 use super::{
     Uploader,
     client::{Assessed, Checked, Fail, Me},
     names,
-    queue::{New, Scanned, Site, State, md5_file},
+    queue::{Content, New, Scanned, Site, State, modified_ms, read_file, read_head},
     thousands,
 };
 use crate::engine::{Level, lock};
@@ -23,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     thread,
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 /// The site checks this many files per request at most.
@@ -32,6 +36,8 @@ const BATCH: usize = 500;
 const RECHECK_MS: i64 = 24 * 3600 * 1000;
 /// The most calls the site takes in one assessment.
 const MAX_CALLS: usize = 50;
+/// MD5 of no bytes.
+const EMPTY_MD5: &str = "d41d8cd98f00b204e9800998ecf8427e";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
@@ -43,6 +49,8 @@ pub struct Summary {
     pub skipped_name: usize,
     /// Longer than the site takes, or unreadable.
     pub skipped_other: usize,
+    /// Empty, not the MP3 or WAV they are named, or refused by the site for their contents.
+    pub damaged: usize,
 }
 
 impl std::fmt::Display for Summary {
@@ -53,6 +61,9 @@ impl std::fmt::Display for Summary {
         }
         if self.skipped_other > 0 {
             write!(f, ", {} skipped (too long or unreadable)", thousands(self.skipped_other as u64))?;
+        }
+        if self.damaged > 0 {
+            write!(f, ", {} skipped (empty or damaged)", thousands(self.damaged as u64))?;
         }
         Ok(())
     }
@@ -77,6 +88,7 @@ pub struct Found {
 #[derive(Default)]
 pub(super) struct Older {
     pub found: Vec<Found>,
+    pub damaged: usize,
     pub done: bool,
     pub progress: Option<String>,
     pub error: Option<String>,
@@ -95,6 +107,8 @@ pub struct OlderView {
     pub done: bool,
     /// QSO clips not on the site yet (nothing queued until the user says so).
     pub missing: usize,
+    /// Files named like QSO clips that are empty or damaged; not in `missing`.
+    pub damaged: usize,
     /// Missing clips per station call, upper case.
     pub calls: BTreeMap<String, usize>,
     /// QSO times of the oldest and newest missing clip, Unix seconds.
@@ -144,6 +158,10 @@ pub fn room(found: &[Found], me: &Me, full_free: Option<u64>) -> (u64, u64) {
     (covered, beyond_free.saturating_sub(me.account.as_ref().map_or(0, |a| a.paid)))
 }
 
+fn content_of(path: &Path, head: &[u8]) -> Content {
+    if names::audio_check(path, head).is_ok() { Content::Good } else { Content::Damaged }
+}
+
 fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
@@ -190,7 +208,7 @@ impl Uploader {
         let files: BTreeSet<PathBuf> = files.into_iter().filter_map(|p| std::path::absolute(p).ok()).collect();
         let (max, now, total) = (self.max_bytes(), now_ms(), thousands(files.len() as u64));
         let mut sum = Summary::default();
-        let (mut known, mut ask) = (vec![], vec![]);
+        let (mut known, mut ask, mut save) = (vec![], vec![], vec![]);
         for (i, path) in files.iter().enumerate() {
             if self.stop.load(Ordering::SeqCst) {
                 bail!("stopped");
@@ -215,24 +233,63 @@ impl Uploader {
                 sum.skipped_other += 1;
                 continue;
             };
-            let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-            let (size, modified) = (meta.len(), modified.map_or(0, |d| d.as_millis() as i64));
+            let (size, modified) = (meta.len(), modified_ms(&meta));
             if size > max {
                 sum.skipped_other += 1;
                 continue;
             }
             let cached =
                 self.queue.scanned(path).filter(|s| s.size == size && s.modified == modified && !s.md5.is_empty());
-            let entry = match cached {
-                Some(c) => c,
-                None => match md5_file(path) {
-                    Ok((md5, _)) => Scanned { size, modified, md5, site: None, checked_at: 0 },
+            let (mut entry, mut changed) = match cached {
+                Some(c) if size > 0 || c.content == Some(Content::Damaged) => (c, false),
+                _ if size == 0 => {
+                    let content = Some(Content::Damaged);
+                    let md5 = EMPTY_MD5.into();
+                    (Scanned { size, modified, md5, site: Some(Site::Invalid), checked_at: now, content }, true)
+                }
+                _ => match read_file(path) {
+                    Ok(c) => {
+                        let content = Some(content_of(path, &c.head));
+                        (Scanned { size, modified, md5: c.md5, site: None, checked_at: 0, content }, true)
+                    }
                     Err(_) => {
                         sum.skipped_other += 1;
                         continue;
                     }
                 },
             };
+            // Saved before contents were checked. The site's "invalid" may have been meant for a
+            // damaged copy with the same name, so a good file is asked about again.
+            if entry.content.is_none() && entry.site != Some(Site::Present) {
+                let Ok(head) = read_head(path) else {
+                    sum.skipped_other += 1;
+                    continue;
+                };
+                entry.content = Some(content_of(path, &head));
+                entry.site = entry.site.filter(|s| *s != Site::Invalid);
+                changed = true;
+            }
+            if entry.content == Some(Content::Damaged) {
+                entry.site = Some(Site::Invalid);
+            }
+            if changed && entry.site.is_some() {
+                save.push((path.clone(), entry.clone()));
+                if save.len() >= BATCH {
+                    self.queue.save_scanned(&std::mem::take(&mut save))?;
+                }
+            }
+            match entry.content {
+                Some(Content::Damaged) => {
+                    log::debug!("backfill: {} skipped: {}", path.display(), names::Skip::BadAudio);
+                    sum.damaged += 1;
+                    continue;
+                }
+                Some(Content::TooLong) => {
+                    sum.skipped_other += 1;
+                    continue;
+                }
+                _ => {}
+            }
             let (call, qso_time) = names::qso_of(&basename).unwrap_or_default();
             let base = names::base_call(&call);
             let found = Found { path: path.clone(), basename, md5: entry.md5.clone(), size, call, base, qso_time };
@@ -243,6 +300,9 @@ impl Uploader {
             };
             if fresh { known.push((found, entry)) } else { ask.push((found, entry)) }
         }
+        if !save.is_empty() {
+            self.queue.save_scanned(&save)?;
+        }
         let asking = thousands(ask.len() as u64);
         for (n, batch) in ask.chunks_mut(BATCH).enumerate() {
             progress(format!("Asking the site about {} of {asking} files", thousands((n * BATCH) as u64)));
@@ -250,6 +310,15 @@ impl Uploader {
             let answer = self.check_paced(&items, progress)?;
             let now = now_ms();
             for (f, e) in batch.iter_mut() {
+                // Queued and refused for its contents while the site was being asked: that stays.
+                let refused = |s: &Scanned| {
+                    matches!(s.content, Some(Content::Damaged | Content::TooLong))
+                        && (s.size, s.modified) == (e.size, e.modified)
+                };
+                if let Some(s) = self.queue.scanned(&f.path).filter(refused) {
+                    *e = s;
+                    continue;
+                }
                 // A name the site holds with other contents (older servers say so) is not missing:
                 // its upload would be refused.
                 let on_site = answer.present.contains(&f.basename) || answer.conflict.contains(&f.basename);
@@ -269,6 +338,8 @@ impl Uploader {
         let mut found = vec![];
         for (f, e) in known.into_iter().chain(ask) {
             match e.site {
+                _ if e.content == Some(Content::Damaged) => sum.damaged += 1,
+                _ if e.content == Some(Content::TooLong) => sum.skipped_other += 1,
                 Some(Site::Present) => sum.present += 1,
                 Some(Site::Invalid) => sum.skipped_name += 1,
                 _ => found.push(f),
@@ -327,16 +398,17 @@ impl Uploader {
                 o.error = None;
             }
             let progress = |p: String| lock(&me.older).progress = Some(p);
-            let result = me.scan(&dirs, recheck, &progress).map(|(found, _)| {
+            let result = me.scan(&dirs, recheck, &progress).map(|(found, sum)| {
                 let assessed = me.assess(&found);
-                (found, assessed)
+                (found, sum.damaged, assessed)
             });
             let mut o = lock(&me.older);
             o.progress = None;
             match result {
-                Ok((found, assessed)) => {
+                Ok((found, damaged, assessed)) => {
                     let n = found.len();
                     o.found = found;
+                    o.damaged = damaged;
                     o.assessed = assessed;
                     o.done = true;
                     drop(o);
@@ -346,6 +418,11 @@ impl Uploader {
                             Level::Info,
                             format!("upload: {} older QSO {what} not on the site yet", thousands(n as u64)),
                         );
+                    }
+                    if damaged > 0 {
+                        let files = if damaged == 1 { "file" } else { "files" };
+                        let n = thousands(damaged as u64);
+                        me.log(Level::Warn, format!("upload: {n} {files} skipped: empty or damaged"));
                     }
                 }
                 Err(e) if e.to_string() == "stopped" => {}
@@ -421,6 +498,7 @@ impl Uploader {
             progress: o.progress.clone(),
             done: o.done,
             missing: o.found.len(),
+            damaged: o.damaged,
             calls,
             oldest: o.found.iter().filter_map(|f| f.qso_time).min(),
             newest: o.found.iter().filter_map(|f| f.qso_time).max(),

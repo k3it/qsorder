@@ -6,14 +6,18 @@ use qsorder::{
     config::Config,
     engine::Engine,
     ring::Ring,
-    upload::{Blocked, Light, Options, Status, Timing, Uploader, queue::State},
+    upload::{
+        Blocked, Light, Options, Status, Timing, Uploader,
+        backfill::OlderView,
+        queue::{Content, Queue, Scanned, Site, State},
+    },
 };
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use support::fake_server::{Answer, FakeServer, me, unix_now};
 
@@ -488,7 +492,7 @@ fn older_recordings_are_found_and_queued_only_on_request() {
 
 #[test]
 fn a_job_queued_before_md5_goes_out_with_the_md5_of_the_file() {
-    use qsorder::upload::{client, names, queue::Queue};
+    use qsorder::upload::{client, names};
     let s = Station::new("legacy");
     let clip = s.clip("UT0UM");
     {
@@ -503,5 +507,299 @@ fn a_job_queued_before_md5_goes_out_with_the_md5_of_the_file() {
     let puts = s.server.seen("put");
     assert_eq!(puts.len(), 1, "sent once, not queued again as a changed file");
     assert_eq!(puts[0].headers["x-content-md5"], puts[0].body_md5);
+    u.stop();
+}
+
+const MP3: &[u8] = b"\xff\xfb\x90\x64 a bare frame sync";
+const WAV: &[u8] = b"RIFF\x24\x00\x00\x00WAVEfmt more";
+
+/// Files named like QSO clips that hold no usable audio.
+const DAMAGED: [(&str, &[u8]); 4] = [
+    ("EMPTY_de_K3IT_CQWW_CW_20251129_101010Z_14MHz.mp3", b""),
+    ("ZEROS_de_K3IT_CQWW_CW_20251129_101010Z_14MHz.mp3", &[0; 3000]),
+    ("TEXT_de_K3IT_CQWW_CW_20251129_101010Z_14MHz.mp3", b"just some text, renamed"),
+    ("WAVE_de_K3IT_CQWW_CW_20251129_101010Z_14MHz.mp3", WAV),
+];
+
+fn clip_name(call: &str) -> String {
+    format!("{call}_de_K3IT_CQWW_CW_20251129_101010Z_14MHz.mp3")
+}
+
+impl Station {
+    /// Writes a file into a subfolder of the output folder.
+    fn write(&self, sub: &str, name: &str, body: &[u8]) -> PathBuf {
+        let dir = self.dir.join("rec").join(sub);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), body).unwrap();
+        dir.join(name)
+    }
+
+    /// The queue database, for while no uploader is running.
+    fn queue(&self) -> Queue {
+        let file = self.dir.join(format!("upload-queue-{}.redb", host(&self.server.url)));
+        Queue::open(&file, Duration::from_secs(5)).unwrap()
+    }
+
+    fn log_has(&self, text: &str) -> usize {
+        self.engine.events_since(0).iter().filter(|e| e.text.contains(text)).count()
+    }
+
+    /// The names in all requests that asked the site what it has.
+    fn asked(&self) -> Vec<String> {
+        let mut names = vec![];
+        for c in self.server.seen("check") {
+            let v: serde_json::Value = serde_json::from_slice(&c.body).unwrap();
+            names.extend(v["items"].as_array().unwrap().iter().map(|i| i["basename"].as_str().unwrap().to_owned()));
+        }
+        names
+    }
+}
+
+/// Looks through the folders once more and returns what was found.
+fn scan(u: &Arc<Uploader>, recheck: bool) -> OlderView {
+    until("a free scanner", || u.start_scan(recheck).is_ok());
+    until("the scan", || !status(u).older.scanning);
+    let o = status(u).older;
+    assert_eq!(o.error, None);
+    o
+}
+
+fn mtime(p: &Path) -> SystemTime {
+    std::fs::metadata(p).unwrap().modified().unwrap()
+}
+
+/// Rewrites a file and sets its modification time.
+fn rewrite(p: &Path, body: &[u8], modified: SystemTime) {
+    std::fs::write(p, body).unwrap();
+    std::fs::File::options().write(true).open(p).unwrap().set_modified(modified).unwrap();
+}
+
+#[test]
+fn damaged_files_are_not_counted_asked_about_or_queued() {
+    let s = Station::new("damaged");
+    for (name, body) in DAMAGED {
+        s.write("CQWW_2025", name, body);
+    }
+    s.write("CQWW_2025", &clip_name("TAGGED"), b"ID3 a tag first");
+    s.write("CQWW_2025", &clip_name("SYNC"), MP3);
+    s.write("CQWW_2025", &clip_name("RIFF").replace(".mp3", ".wav"), WAV);
+    let u = s.uploader();
+    let o = scan(&u, false);
+    assert_eq!((o.missing, o.damaged), (3, 4), "{o:?}");
+    let mut asked = s.asked();
+    asked.sort();
+    asked.dedup();
+    let calls: Vec<&str> = asked.iter().map(|n| n.split('_').next().unwrap()).collect();
+    assert_eq!(calls, ["riff", "sync", "tagged"]);
+    assert!(s.log_has("4 files skipped: empty or damaged") >= 1);
+    assert_eq!(s.log_has("EMPTY_de"), 0, "one line per scan, not per file");
+
+    let sum = u.backfill(&s.dir.join("rec")).unwrap();
+    assert_eq!((sum.queued, sum.damaged, sum.skipped_name, sum.skipped_other), (3, 4, 0, 0), "{sum}");
+    assert!(sum.to_string().ends_with(", 4 skipped (empty or damaged)"), "{sum}");
+    until("the uploads", || status(&u).shared == 3);
+    assert_eq!(s.server.seen("put").len(), 3);
+    assert_eq!(status(&u).rejected, 0);
+    u.stop();
+}
+
+#[test]
+fn an_empty_copy_does_not_hide_a_good_one() {
+    let s = Station::new("copies");
+    let name = clip_name("UT0UM");
+    // One copy sorts before the good one, the other after it.
+    s.write("A_2025", &name, b"");
+    let good = s.write("B_2025", &name, b"ID3 good");
+    s.write("C_2025", &name, b"");
+    let u = s.uploader();
+    let o = scan(&u, false);
+    assert_eq!((o.missing, o.damaged), (1, 2), "{o:?}");
+    assert_eq!(u.queue_older().unwrap(), 1);
+    until("the upload", || done(&u, &good));
+    let o = scan(&u, true);
+    assert_eq!((o.missing, o.damaged), (0, 2), "{o:?}");
+    assert_eq!(s.server.seen("put").len(), 1);
+    u.stop();
+}
+
+#[test]
+fn unchanged_damaged_files_are_read_once_and_repaired_ones_picked_up() {
+    let s = Station::new("repair");
+    let bad = s.write("CQWW_2025", &clip_name("TEXT"), b"not audio");
+    let empty = s.write("CQWW_2025", &clip_name("EMPTY"), b"");
+    let u = s.uploader();
+    assert_eq!(scan(&u, false).damaged, 2);
+    // Good contents at the same size and time: seen only if the file were read again.
+    let at = mtime(&bad);
+    rewrite(&bad, b"ID3 audio", at);
+    let o = scan(&u, true);
+    assert_eq!((o.missing, o.damaged), (0, 2), "not read again: {o:?}");
+    rewrite(&bad, b"ID3 audio", at + Duration::from_secs(5));
+    rewrite(&empty, b"ID3 repaired", at);
+    let o = scan(&u, false);
+    assert_eq!((o.missing, o.damaged), (2, 0), "{o:?}");
+    assert_eq!(u.queue_older().unwrap(), 2);
+    until("the uploads", || done(&u, &bad) && done(&u, &empty));
+    u.stop();
+}
+
+#[test]
+fn answers_saved_by_older_versions_are_checked_once() {
+    let s = Station::new("old-cache");
+    let now = chrono::Utc::now().timestamp_millis();
+    let good = s.write("CQWW_2025", &clip_name("GOOD"), b"ID3 good");
+    let bad = s.write("CQWW_2025", &clip_name("TEXT"), b"not audio");
+    // The site's answer about an empty copy was applied to this one too.
+    let hidden = s.write("CQWW_2025", &clip_name("HIDDEN"), b"ID3 hidden");
+    let md5 = "0123456789abcdef0123456789abcdef"; // not the real one: shows whether a file is hashed again
+    let old = |p: &Path, site| {
+        let meta = std::fs::metadata(p).unwrap();
+        let modified = mtime(p).duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        let s =
+            Scanned { size: meta.len(), modified, md5: md5.into(), site: Some(site), checked_at: now, content: None };
+        (p.to_owned(), s)
+    };
+    s.queue()
+        .save_scanned(&[old(&good, Site::Missing), old(&bad, Site::Missing), old(&hidden, Site::Invalid)])
+        .unwrap();
+    let u = s.uploader();
+    until("the first scan", || status(&u).older.done);
+    let o = status(&u).older;
+    assert_eq!((o.missing, o.damaged), (2, 1), "{o:?}");
+    assert_eq!(s.asked(), [clip_name("HIDDEN").to_lowercase()], "a recent answer is still good");
+    u.stop();
+    drop(u);
+    let q = s.queue();
+    let of = |p: &Path| q.scanned(p).map(|s| (s.md5, s.site, s.content)).unwrap();
+    assert_eq!(of(&good), (md5.into(), Some(Site::Missing), Some(Content::Good)));
+    assert_eq!(of(&bad), (md5.into(), Some(Site::Invalid), Some(Content::Damaged)));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_is_tried_again() {
+    let s = Station::new("unreadable");
+    // A link to a folder: opening it works, reading it is an error.
+    std::fs::create_dir_all(s.dir.join("rec")).unwrap();
+    let p = s.dir.join("rec").join(clip_name("UT0UM"));
+    std::os::unix::fs::symlink(&s.dir, &p).unwrap();
+    let u = s.uploader();
+    let o = scan(&u, false);
+    assert_eq!((o.missing, o.damaged), (0, 0), "not called damaged: {o:?}");
+    u.stop();
+    drop(u);
+    assert_eq!(s.queue().scanned(&p), None, "not remembered");
+}
+
+#[test]
+fn files_refused_for_their_content_are_not_counted_again() {
+    let s = Station::new("refused");
+    let u = s.uploader_with(Some(1));
+    until("the scan at start", || status(&u).older.done);
+    for (i, code) in ["bad-magic", "ext-magic-mismatch", "too-small", "too-large"].into_iter().enumerate() {
+        let clip = s.write("CQWW_2025", &clip_name(&format!("BAD{i}")), format!("ID3 {i}").as_bytes());
+        s.server.script("put", [Answer::error(if code == "too-large" { 413 } else { 400 }, code)]);
+        u.enqueue(&clip, true);
+        until("the refusal", || u.state_of(&clip) == Some(State::Rejected));
+    }
+    let o = scan(&u, true);
+    assert_eq!((o.missing, o.damaged), (0, 3), "too long is not damaged: {o:?}");
+    assert!(s.asked().is_empty());
+
+    // Other refusals say nothing about the contents.
+    let clip = s.write("CQWW_2025", &clip_name("OTHER"), b"ID3 other");
+    s.server.script("put", [Answer::error(400, "not-a-qso")]);
+    u.enqueue(&clip, true);
+    until("the refusal", || u.state_of(&clip) == Some(State::Rejected));
+    assert_eq!(scan(&u, true).missing, 1);
+    u.stop();
+}
+
+#[test]
+fn a_file_missing_for_a_while_is_counted_again() {
+    let s = Station::new("gone");
+    let clip = s.write("CQWW_2025", &clip_name("UT0UM"), b"ID3 on a network drive");
+    let u = s.uploader();
+    assert_eq!(scan(&u, false).missing, 1);
+    let away = s.dir.join("away");
+    std::fs::rename(&clip, &away).unwrap();
+    assert_eq!(u.queue_older().unwrap(), 1);
+    until("the rejection", || u.state_of(&clip) == Some(State::Rejected));
+    std::fs::rename(&away, &clip).unwrap();
+    assert_eq!(scan(&u, false).missing, 1);
+    assert_eq!(u.queue_older().unwrap(), 1, "queued again, though unchanged");
+    until("the upload", || done(&u, &clip));
+    assert_eq!(scan(&u, true).missing, 0);
+    u.stop();
+}
+
+#[test]
+fn damaged_live_clips_are_not_queued() {
+    let s = Station::new("live-damaged");
+    let u = s.uploader();
+    for (name, body) in DAMAGED {
+        let p = s.write("CQWW_2025", name, body);
+        u.enqueue(&p, true);
+        assert_eq!(u.state_of(&p), None, "{name}");
+        assert_eq!(s.log_has(&format!("{name} not uploaded: empty or not a real MP3/WAV file")), 1);
+    }
+    u.stop();
+}
+
+#[test]
+fn a_damaged_file_queued_by_an_older_version_is_not_sent() {
+    let s = Station::new("old-queue");
+    let clip = s.write("CQWW_2025", &clip_name("EMPTY"), b"");
+    // Good when it was queued, damaged since.
+    let since = s.write("CQWW_2025", &clip_name("SINCE"), b"ID3 good");
+    {
+        let q = s.queue();
+        assert!(q.enqueue(&clip, false).unwrap() && q.enqueue(&since, true).unwrap());
+    }
+    std::fs::write(&since, b"zeroed").unwrap();
+    let u = s.uploader();
+    until("the rejections", || [&clip, &since].iter().all(|p| u.state_of(p) == Some(State::Rejected)));
+    let o = scan(&u, true);
+    assert_eq!((o.missing, o.damaged), (0, 2), "{o:?}");
+    assert_eq!((status(&u).queued, status(&u).rejected), (0, 2));
+    assert!(s.server.seen("put").is_empty());
+    // Put back as it was: a new job.
+    std::fs::write(&since, b"ID3 good").unwrap();
+    u.enqueue(&since, true);
+    until("the upload", || done(&u, &since));
+    u.stop();
+}
+
+#[test]
+fn a_refusal_during_a_scan_is_kept() {
+    let s = Station::new("refused-during-scan");
+    let clip = s.write("CQWW_2025", &clip_name("UT0UM"), b"ID3 refused");
+    // The scan at start has read the file and waits for the site's answer.
+    s.server.script("check", [Answer::error(429, "rate-limited").header("Retry-After", "1")]);
+    s.server.script("put", [Answer::error(400, "bad-magic")]);
+    let u = s.uploader();
+    until("the question", || !s.server.seen("check").is_empty());
+    u.enqueue(&clip, true);
+    until("the refusal", || u.state_of(&clip) == Some(State::Rejected));
+    assert!(status(&u).older.scanning, "refused before the scan ended");
+    until("the scan", || status(&u).older.done);
+    for o in [status(&u).older, scan(&u, true)] {
+        assert_eq!((o.missing, o.damaged), (0, 1), "{o:?}");
+    }
+    u.stop();
+}
+
+#[test]
+fn a_file_garbled_on_the_way_can_be_queued_again() {
+    let s = Station::new("garbled");
+    let clip = s.write("CQWW_2025", &clip_name("UT0UM"), b"ID3 garbled");
+    s.server.script("put", (0..3).map(|_| Answer::error(400, "hash-mismatch")));
+    let u = s.uploader();
+    assert_eq!(scan(&u, false).missing, 1);
+    assert_eq!(u.queue_older().unwrap(), 1);
+    until("the third mismatch", || u.state_of(&clip) == Some(State::Rejected));
+    assert_eq!(scan(&u, false).missing, 1);
+    assert_eq!(u.queue_older().unwrap(), 1);
+    until("the upload", || done(&u, &clip));
     u.stop();
 }

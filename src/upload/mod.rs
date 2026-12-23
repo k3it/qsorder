@@ -13,10 +13,11 @@ pub mod names;
 pub mod queue;
 
 use crate::engine::{Engine, Level, lock};
+use anyhow::Context;
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use client::{Account, Client, Fail, Grant, Left, Me, Redeemed};
 use credentials::Credentials;
-use queue::{Job, Queue, State};
+use queue::{Content, Contents, Job, Queue, Scanned, Site, State};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -367,7 +368,7 @@ impl Uploader {
         self.engine.log(level, text, None);
     }
 
-    /// Queues a clip, if uploads are on and its name is one the site takes.
+    /// Queues a clip, if uploads are on and its name and contents are ones the site takes.
     pub fn enqueue(&self, path: &Path, live: bool) {
         if !self.engine.cfg().upload {
             return;
@@ -377,10 +378,21 @@ impl Uploader {
             self.log(Level::Info, format!("{name} not uploaded: {skip}"));
             return;
         }
-        match self.queue.enqueue(path, live) {
-            Ok(true) => self.poke(),
-            Ok(false) => {}
-            Err(e) => self.log(Level::Warn, format!("upload: could not queue {name}: {e:#}")),
+        let add = || -> anyhow::Result<()> {
+            let path = std::path::absolute(path)?;
+            let c = queue::read_file(&path).with_context(|| format!("reading {}", path.display()))?;
+            if let Err(skip) = names::audio_check(&path, &c.head) {
+                self.log(Level::Warn, format!("{name} not uploaded: {skip}"));
+                return Ok(());
+            }
+            let basename = names::site_name(&path).context("the file has no usable name")?;
+            if self.queue.add(path, basename, c.md5, c.size, live, Utc::now())? {
+                self.poke();
+            }
+            Ok(())
+        };
+        if let Err(e) = add() {
+            self.log(Level::Warn, format!("upload: could not queue {name}: {e:#}"));
         }
     }
 
@@ -617,29 +629,38 @@ impl Uploader {
             }
         };
         let max = self.max_bytes();
-        match queue::md5_file(&job.path) {
-            Err(_) => {
-                set(&job, State::Rejected, Some("file missing".into()));
-                self.log(Level::Warn, format!("{name} not uploaded: the file is gone"));
-                return;
-            }
-            Ok((_, size)) if size > max => {
-                set(&job, State::Rejected, Some("too long".into()));
-                self.log(Level::Warn, format!("{name} not uploaded: longer than about 2 minutes"));
-                return;
-            }
-            Ok((md5, size)) if (!job.md5.is_empty() && md5 != job.md5) || size != job.size => {
-                // Changed since it was queued: queue it again as it is now.
-                let err = match self.queue.enqueue(&job.path, job.live) {
-                    Ok(_) => "the file changed, sent again as a new job".to_owned(),
-                    Err(e) => format!("{e:#}"),
-                };
-                set(&job, State::Rejected, Some(err));
-                return;
-            }
+        let Ok(file) = queue::read_file(&job.path) else {
+            set(&job, State::Rejected, Some(queue::FILE_MISSING.into()));
+            self.log(Level::Warn, format!("{name} not uploaded: the file is gone"));
+            return;
+        };
+        if file.size > max {
+            set(&job, State::Rejected, Some("too long".into()));
+            self.log(Level::Warn, format!("{name} not uploaded: longer than about 2 minutes"));
+            return;
+        }
+        // Queued by an older version, or damaged since.
+        if let Err(skip) = names::audio_check(&job.path, &file.head) {
+            self.remember_refused(&job.path, &file, Content::Damaged);
+            // With the hash of the file as it is, so it can be queued again once repaired.
+            (job.md5, job.size) = (file.md5, file.size);
+            set(&job, State::Rejected, Some(skip.to_string()));
+            let level = if job.live { Level::Warn } else { Level::Info };
+            self.log(level, format!("{name} not uploaded: {skip}"));
+            return;
+        }
+        if (!job.md5.is_empty() && file.md5 != job.md5) || file.size != job.size {
+            // Changed since it was queued: queue it again as it is now.
+            let err = match self.queue.enqueue(&job.path, job.live) {
+                Ok(_) => "the file changed, sent again as a new job".to_owned(),
+                Err(e) => format!("{e:#}"),
+            };
+            set(&job, State::Rejected, Some(err));
+            return;
+        }
+        if job.md5.is_empty() {
             // Queued before uploads used MD5: take the hash of the file as it is.
-            Ok((md5, _)) if job.md5.is_empty() => job.md5 = md5,
-            Ok(_) => {}
+            job.md5 = file.md5.clone();
         }
         let kbps = self.engine.cfg().upload_max_kbps;
         let answer = client.put(&job, kbps);
@@ -674,6 +695,14 @@ impl Uploader {
             }
             Err(Fail::Refused { code, .. }) => {
                 self.log(Level::Warn, format!("{name} not uploaded: the site refused it ({code})"));
+                // Before the job is finished: from then on a scan looks at the file again.
+                match code.as_str() {
+                    "bad-magic" | "ext-magic-mismatch" | "too-small" => {
+                        self.remember_refused(&job.path, &file, Content::Damaged)
+                    }
+                    "too-large" => self.remember_refused(&job.path, &file, Content::TooLong),
+                    _ => {}
+                }
                 set(&job, State::Rejected, Some(code));
             }
             Err(Fail::Conflict) => {
@@ -691,6 +720,21 @@ impl Uploader {
                 });
                 set(&job, State::Pending, Some(err));
             }
+        }
+    }
+
+    /// Keeps scans from counting a file as missing from the site while it stays as it is.
+    fn remember_refused(&self, path: &Path, file: &Contents, content: Content) {
+        let entry = Scanned {
+            size: file.size,
+            modified: file.modified,
+            md5: file.md5.clone(),
+            site: Some(Site::Invalid),
+            checked_at: Utc::now().timestamp_millis(),
+            content: Some(content),
+        };
+        if let Err(e) = self.queue.save_scanned(&[(path.to_owned(), entry)]) {
+            self.log(Level::Warn, format!("upload: {e:#}"));
         }
     }
 
