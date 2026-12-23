@@ -11,7 +11,8 @@ pub enum Skip {
     Hotkey,
     /// A continuous recording (`AUDIO_<year>/CONTEST_AUDIO_…`).
     Continuous,
-    /// The site accepts only letters, digits, `.`, `_` and `-` (N1MM contest names may have more).
+    /// The site accepts only letters, digits, `.`, `_` and `-` (N1MM contest names may have more),
+    /// and a decimal comma in the band.
     BadChars,
     /// The contents are not what the name says: empty, zeroed, or something else renamed.
     BadAudio,
@@ -76,7 +77,11 @@ pub fn upload_check(path: &Path) -> Result<(), Skip> {
     if in_audio_dir {
         return Err(Skip::Continuous);
     }
-    if !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)) {
+    // On a PC with a decimal comma, N1MM sends the band as `3,5`. That one comma is fine, and the
+    // name is sent as it is: the site finds the copies it has by name.
+    let band_comma = parts[n - 1].split_once(',').is_some_and(|(mhz, dial)| digits(mhz) && digits(dial));
+    let allowed = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-,".contains(&b);
+    if name.matches(',').count() != usize::from(band_comma) || !name.bytes().all(allowed) {
         return Err(Skip::BadChars);
     }
     Ok(())
@@ -146,6 +151,11 @@ mod tests {
             Some(("k3it-qrp".into(), Some(t("2026-03-01T12:00:00Z"))))
         );
         assert_eq!(qso_of("ut0um_de_k3it_dx_cw_20260101_0000z_7mhz.mp3"), Some(("k3it".into(), None)), "no seconds");
+        assert_eq!(
+            qso_of("uy5ar_de_ly4oo_cqwwssb_lsb_20161030_044115z_3,5mhz.mp3"),
+            Some(("ly4oo".into(), Some(t("2016-10-30T04:41:15Z")))),
+            "a decimal comma"
+        );
         assert_eq!(qso_of("notes.mp3"), None);
         for (call, base) in [
             ("k3it", "k3it"),
@@ -196,6 +206,14 @@ mod tests {
             ("CQ-WW-CW_2026/UT0UM_de_K3IT_CQ-WW-CW_CW_20261128_000102Z_3.5MHz_2.mp3", Ok(())),
             ("ARRL_2026/W1AW-P_de_K3IT-QRP_ARRL-DX_SSB_20260301_120000Z_28MHz_12.mp3", Ok(())),
             ("DX_2026/ut0um_de_k3it_dx_cw_20260101_000000z_7mhz.wav", Ok(())),
+            ("CQWWSSB_2016/UY5AR_de_LY4OO_CQWWSSB_LSB_20161030_044115Z_3,5MHz.mp3", Ok(())),
+            ("X_2026/UT0UM_de_K3IT_X_CW_20261215_101010Z_1,8MHz_2.wav", Ok(())),
+            ("X_2026/UT0UM_de_K3IT_X_CW_20261215_101010Z_3,MHz.mp3", Err(Skip::BadChars)),
+            ("X_2026/UT0UM_de_K3IT_X_CW_20261215_101010Z_,5MHz.mp3", Err(Skip::BadChars)),
+            ("X_2026/UT0UM_de_K3IT_X_CW_20261215_101010Z_3,5,1MHz.mp3", Err(Skip::BadChars)),
+            ("X_2026/UT0UM_de_K3IT_A,B_CW_20261215_101010Z_3,5MHz.mp3", Err(Skip::BadChars)),
+            ("X_2026/UT0UM_de_K3IT_3,5MHZ_CW_20261215_101010Z_3,5MHz.mp3", Err(Skip::BadChars)),
+            ("X_2026/UT0UM_de_K3IT_1,2_CW_20261215_101010Z_14MHz.mp3", Err(Skip::BadChars)),
             ("AUDIO_2026/HOTKEY_de_AUDIO_AUDIO_RF_20261215_101010Z_0MHz.mp3", Err(Skip::Hotkey)),
             ("AUDIO_2026/HOTKEY_de_AUDIO_AUDIO_RF_20261215_101010Z_0MHz_2.mp3", Err(Skip::Hotkey)),
             ("AUDIO_2026/CONTEST_AUDIO_20261215_1000Z.mp3", Err(Skip::Continuous)),
