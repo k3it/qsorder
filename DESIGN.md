@@ -14,6 +14,7 @@ opt-in uploader to qsorder.hamradiomap.com.
 | GUI | local web page (polling JSON) on 127.0.0.1, Host check + `X-Qsorder` header on POSTs; `gui_lan` binds 0.0.0.0. Other computers (or anything relayed by a local proxy) need the secret key (`?key=`, then a cookie), may only GET a short list of paths, and never POST | no GUI toolkit; any OS browser; the Tauri app (`src-tauri/`) shows the same page in its own window |
 | Web server | our own (`src/http.rs`, on std and `httparse`): a thread per connection, at most 100 for this computer and 100 for others; limits on the size and the time of a request, and on the time a client takes nothing; goes on after an accept error | it runs in the recorder's process and may face the internet, so a flood, a stalled client or a lack of file handles must not stop the recording or lock out the local GUI |
 | Live listening | `src/live.rs`: Opus (libopus via `opusic-c`, 24/32 kbps, 20 ms) in a WebM stream written straight to the socket; the page plays it with Media Source Extensions, which work on plain HTTP (WebCodecs needs HTTPS); about 0.3 s behind; 10 listeners at most; ends after 5 s without audio, so that a listener who left is noticed | any current browser plays it, and a slow link is enough |
+| Bugs | a panic unwinds and is caught at the edge of each part (`src/crash.rs`): the listener, the audio input, the continuous recording, the uploader and the GUI start again; a clip, a request or an upload fails alone. A hook writes it to `qsorder-errors.txt` next to the settings | one bad index must not end a contest recording, and the desktop app has no console to show it |
 | Hotkey | `global-hotkey` (default feature); Windows thread with its own message loop, Linux X11; not macOS | macOS needs the main-thread run loop |
 | CLI | `clap` derive, same short flags as 2.x where meaning is unchanged | migration is easy for users |
 | Release | static C runtime on Windows; universal (arm64 + x86_64) macOS binary | runs without the VC++ redistributable, and on Intel Macs |
@@ -140,6 +141,9 @@ src/audio.rs    cpal capture, device listing, reconnect
 src/encode.rs   MP3 writer (+ channel selection)
 src/engine.rs   QSO filters and scheduling, hotkey/record-now, continuous writer, shutdown
 src/config.rs   settings: defaults < config file < command line
+src/console.rs  what goes to the console, by a thread of its own
+src/crash.rs    panics: caught, written to a file, and the part starts again
+src/files.rs    renames and reads that try again while another program has the file open
 src/waterfall.rs  spectrogram columns for the GUI
 src/web.rs      local GUI: pages, API, access rules;  assets/index.html
 src/http.rs     the web server under it: connections, limits, HTTP/1.1

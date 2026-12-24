@@ -17,6 +17,8 @@ pub const MAX_BYTES: u64 = 512_000;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// Seconds; the site's "try again later" counts up to this, whatever it says.
+const LONGEST_WAIT: u64 = 24 * 3600;
 
 /// What is left for this station after an upload, or when it was refused for lack of credits.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,7 +221,7 @@ pub fn classify(status: u16, body: &str, retry_after: Option<&str>) -> Result<Va
         return Ok(v);
     }
     let code = v["error"].as_str().unwrap_or_default().to_owned();
-    let wait = |default: u64| retry_after.and_then(|s| s.trim().parse().ok()).unwrap_or(default);
+    let wait = |default: u64| retry_after.and_then(|s| s.trim().parse().ok()).unwrap_or(default).min(LONGEST_WAIT);
     Err(match (status, code.as_str()) {
         (400, "hash-mismatch" | "length-mismatch") => Fail::Mismatch(code),
         (400 | 411 | 413, _) | (404, "invalid-code") => {
@@ -494,6 +496,12 @@ mod tests {
             ),
             (503, err(503, "uploads-paused"), None, Err(Fail::Wait { secs: 3600, code: "uploads-paused".into() })),
             (503, err(503, "busy"), Some("5"), Err(Fail::Wait { secs: 5, code: "busy".into() })),
+            (
+                503,
+                err(503, "busy"),
+                Some("18446744073709551615"),
+                Err(Fail::Wait { secs: LONGEST_WAIT, code: "busy".into() }),
+            ),
             (503, "<html>down</html>".into(), None, Err(Fail::Offline("HTTP 503".into()))),
             (500, err(500, "internal"), None, Err(Fail::Offline("HTTP 500 internal".into()))),
             (502, "bad gateway".into(), None, Err(Fail::Offline("HTTP 502".into()))),

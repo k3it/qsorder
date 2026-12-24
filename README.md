@@ -102,7 +102,9 @@ properly. Set `--gui-port 0` to turn the GUI off.
   or stopped, with how many QSOs this PC has shared.
 
 Settings are saved in `%APPDATA%\qsorder\config.json` on Windows, `~/.config/qsorder/config.json` on
-Linux and `~/Library/Application Support/qsorder/config.json` on macOS.
+Linux and `~/Library/Application Support/qsorder/config.json` on macOS. If a part of qsorder fails
+because of a bug, that part starts again and the recording goes on; `qsorder-errors.txt` next to the
+settings says what happened. Please send it along with a bug report.
 
 ### Remote listening
 

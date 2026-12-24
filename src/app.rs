@@ -3,7 +3,7 @@
 use crate::{
     audio,
     config::Store,
-    console,
+    console, crash,
     engine::{Engine, Level, lock},
     hotkey,
     ring::Ring,
@@ -44,8 +44,10 @@ pub struct Started {
 }
 
 /// Sets up logging: warnings to stderr, or with `debug` a debug log next to the settings file.
-/// Returns the log file, or why it could not be made.
+/// Returns the log file, or why it could not be made. Bugs (panics) are always written to a file
+/// there.
 pub fn init_log(store: &Store, debug: bool) -> Result<Option<PathBuf>, String> {
+    crash::write_to(store.file.with_file_name("qsorder-errors.txt"));
     // Next to the config file: the current directory may not be writable (often C:\Windows\System32).
     let file = store.file.with_file_name("qsorder-debug-log.txt");
     let mut log = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"));
@@ -199,7 +201,7 @@ pub fn start(
         if let Some(u) = updates {
             gui.updates.set(u).ok();
         }
-        thread::spawn(move || gui.serve(&listener));
+        crash::keep_running(&engine, "the GUI", move || gui.serve(&listener));
         gui_url = Some(url);
     } else {
         dir?;
@@ -209,9 +211,9 @@ pub fn start(
         }
     }
     let e = Arc::clone(&engine);
-    thread::spawn(move || e.continuous());
+    crash::keep_running(&engine, "the continuous recording", move || e.continuous());
     let e = Arc::clone(&engine);
-    thread::spawn(move || e.serve_udp());
+    crash::keep_running(&engine, "listening to the logger", move || e.serve_udp());
     Ok(Started { engine, uploader, gui_url, summary: s })
 }
 

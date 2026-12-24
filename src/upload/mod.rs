@@ -12,7 +12,10 @@ pub mod credentials;
 pub mod names;
 pub mod queue;
 
-use crate::engine::{Engine, Level, lock};
+use crate::{
+    crash,
+    engine::{Engine, Level, lock},
+};
 use anyhow::Context;
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use client::{Account, Client, Fail, Grant, Left, Me, Redeemed};
@@ -339,7 +342,7 @@ impl Uploader {
             last_check: Mutex::new(None),
         });
         let u = Arc::clone(&me);
-        *lock(&me.thread) = Some(thread::spawn(move || u.run()));
+        *lock(&me.thread) = Some(crash::keep_running(&me.engine, "uploading", move || u.run()));
         if me.engine.cfg().upload {
             me.start_scan(false).ok();
         }
@@ -396,7 +399,7 @@ impl Uploader {
         }
     }
 
-    fn run(self: Arc<Self>) {
+    fn run(self: &Arc<Self>) {
         while !self.stop.load(Ordering::SeqCst) {
             let wait = self.step().min(self.timing.idle);
             let st = lock(&self.st);
@@ -485,14 +488,35 @@ impl Uploader {
         while self.in_flight.load(Ordering::SeqCst) < streams {
             let Some(job) = self.queue.claim(Utc::now()) else { break };
             self.in_flight.fetch_add(1, Ordering::SeqCst);
-            let (me, client) = (Arc::clone(self), client.clone());
-            workers.push(thread::spawn(move || {
-                me.send(&client, job);
+            let (me, client, back) = (Arc::clone(self), client.clone(), job.clone());
+            let started = thread::Builder::new().name("upload".into()).spawn(move || {
+                let again = job.clone();
+                if let Err(e) = crash::catch(|| me.send(&client, job)) {
+                    me.not_sent(again, &format!("{e:#}"));
+                }
                 me.in_flight.fetch_sub(1, Ordering::SeqCst);
                 me.poke();
-            }));
+            });
+            match started {
+                Ok(worker) => workers.push(worker),
+                Err(e) => {
+                    self.not_sent(back, &e.to_string());
+                    self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
         }
         idle
+    }
+
+    /// Puts a job back that could not be sent because of a problem on this computer, for a later
+    /// try.
+    fn not_sent(&self, mut job: Job, why: &str) {
+        self.log(Level::Error, format!("upload: {} not sent: {why}", job.basename));
+        let wait = self.timing.backoff[self.timing.backoff.len() - 1];
+        job.next_attempt_at = Some(Utc::now().timestamp_millis() + wait.as_millis() as i64);
+        if let Err(e) = self.queue.set(&job, State::Pending, Some(why.into())) {
+            self.log(Level::Error, format!("upload: {e:#}"));
+        }
     }
 
     /// Whether to ask `/v1/me` now.
@@ -530,7 +554,7 @@ impl Uploader {
         };
         st.switch_at = switch.map(|t| {
             let jitter = self.timing.switch_jitter.mul_f64(unit());
-            now + Duration::from_secs((t - me.server_time).max(0) as u64) + jitter
+            now + until(t, me.server_time) + jitter
         });
         match st.blocked {
             Some(Blocked::Reconnect | Blocked::Disabled) => {
@@ -925,17 +949,11 @@ impl Uploader {
         if !dir.is_dir() {
             return Err(format!("{} is not a folder.", dir.display()));
         }
-        if self.backfilling.swap(true, Ordering::SeqCst) {
-            return Err("Older recordings are being checked already.".into());
-        }
-        let me = Arc::clone(self);
-        thread::spawn(move || {
+        self.search(move |me| {
             if let Err(e) = me.backfill(&dir) {
                 me.log(Level::Error, format!("backfill: {e:#}"));
             }
-            me.backfilling.store(false, Ordering::SeqCst);
-        });
-        Ok(())
+        })
     }
 
     /// For backfill: the site's answer about these files, with this computer's key.
@@ -944,12 +962,16 @@ impl Uploader {
     }
 }
 
+/// The time from `now` to `t`, both Unix seconds by the site's clock. Whatever the site says, it is
+/// one that can be added to a clock.
+fn until(t: i64, now: i64) -> Duration {
+    const YEARS: u64 = 10 * 366 * 24 * 3600;
+    Duration::from_secs((t.saturating_sub(now).max(0) as u64).min(YEARS))
+}
+
 /// Metering is on if the site said so, or its start has passed by the site's clock since.
 fn metering_on(me: &Me, me_at: Option<Instant>, now: Instant) -> bool {
-    let passed = me_at.is_some_and(|at| {
-        let to_start = me.metering.starts_at - me.server_time;
-        to_start <= 0 || now >= at + Duration::from_secs(to_start as u64)
-    });
+    let passed = me_at.is_some_and(|at| now >= at + until(me.metering.starts_at, me.server_time));
     me.metering.on || passed
 }
 
@@ -1050,6 +1072,9 @@ mod tests {
         // A day later by the site's clock, even though the site's answer still says off.
         assert!(metering_on(&m, Some(now), now + Duration::from_secs(86400)));
         assert!(metering_on(&me(true, &[], None), Some(now), now));
+        // Nonsense from the site is no reason to crash.
+        let never = Me { metering: Metering { on: false, starts_at: i64::MAX }, server_time: i64::MIN, ..m };
+        assert!(!metering_on(&never, Some(now), now));
     }
 
     #[test]

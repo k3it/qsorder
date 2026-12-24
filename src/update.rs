@@ -1,7 +1,10 @@
 //! Looks once a day whether GitHub has a newer release, and tells the user. It only tells:
 //! nothing is downloaded or installed.
 
-use crate::engine::{Engine, Level, lock};
+use crate::{
+    crash,
+    engine::{Engine, Level, lock},
+};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -38,7 +41,7 @@ impl Updates {
         }
         let me = Arc::new(Self::default());
         let updates = Arc::clone(&me);
-        thread::spawn(move || {
+        crash::keep_running(&Arc::clone(&engine), "looking for a newer release", move || {
             let agent = crate::upload::client::agent();
             let mut next = Instant::now() + FIRST;
             loop {

@@ -18,7 +18,10 @@ use super::{
     queue::{Content, New, Scanned, Site, State, modified_ms, read_file, read_head},
     thousands,
 };
-use crate::engine::{Level, lock};
+use crate::{
+    crash,
+    engine::{Level, lock},
+};
 use anyhow::{Result, bail};
 use chrono::Utc;
 use serde::Serialize;
@@ -386,12 +389,8 @@ impl Uploader {
         if !cfg.upload {
             return Err("Turn uploads on first.".into());
         }
-        if self.backfilling.swap(true, Ordering::SeqCst) {
-            return Err("Older recordings are being looked for already.".into());
-        }
         let dirs: Vec<PathBuf> = std::iter::once(cfg.dir.clone()).chain(cfg.upload_folders.iter().cloned()).collect();
-        let me = Arc::clone(self);
-        thread::spawn(move || {
+        self.search(move |me| {
             {
                 let mut o = lock(&me.older);
                 o.progress = Some("Starting".into());
@@ -432,9 +431,28 @@ impl Uploader {
                     me.log(Level::Warn, format!("upload: looking for older recordings: {e:#}"));
                 }
             }
+        })
+    }
+
+    /// Runs `f`, which looks for older recordings, on a thread of its own; one at a time.
+    pub(super) fn search(self: &Arc<Self>, f: impl FnOnce(&Self) + Send + 'static) -> Result<(), String> {
+        if self.backfilling.swap(true, Ordering::SeqCst) {
+            return Err("Older recordings are being looked for already.".into());
+        }
+        let me = Arc::clone(self);
+        let started = thread::Builder::new().name("older recordings".into()).spawn(move || {
+            if let Err(e) = crash::catch(|| f(&me)) {
+                me.log(Level::Error, format!("upload: looking for older recordings: {e:#}"));
+                let mut o = lock(&me.older);
+                o.progress = None;
+                o.error = Some(format!("{e:#}"));
+            }
             me.backfilling.store(false, Ordering::SeqCst);
         });
-        Ok(())
+        started.map(drop).map_err(|e| {
+            self.backfilling.store(false, Ordering::SeqCst);
+            e.to_string()
+        })
     }
 
     /// Tells the site about the backlog; it answers whether to ask for a backfill code.

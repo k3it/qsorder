@@ -2,7 +2,7 @@
 
 use crate::{
     config::Config,
-    console,
+    console, crash,
     encode::{Channels, DEFAULT_ARTIST, Mp3, Tags, write_clip},
     n1mm::{self, Contact, Dedup},
     ring::{Frame, Ring, peak_db},
@@ -283,48 +283,61 @@ impl Engine {
             return;
         }
         let me = Arc::clone(self);
-        let rel = clip_path(&c);
+        let failed = format!("FAILED {} {} {}", c.call, c.band, c.mode);
+        let text = failed.clone();
         self.pending.fetch_add(1, Ordering::SeqCst);
-        thread::spawn(move || {
-            // Half a second of margin so the capture callback has delivered `end`.
-            me.nap((end + TimeDelta::milliseconds(500) - Utc::now()).to_std().unwrap_or_default());
-            let (frames, rate) = me.read_span(start, end);
-            let secs = frames.len() as f32 / rate as f32;
-            // Of what goes into the file: with SO2R, the other radio's channel says nothing about it.
-            let db = peak_db(frames.iter().flat_map(|f| ch.of(f)));
-            let cfg = me.cfg();
-            let path = me.claim(cfg.dir.join(&rel));
-            let shown = path.strip_prefix(&cfg.dir).unwrap_or(&path).display().to_string();
-            let silent = db < -60.0;
-            let warn = if silent { " SILENT? check the input device" } else { "" };
-            let title = rel.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            let res = if frames.is_empty() {
-                Err(anyhow::anyhow!("no audio captured"))
-            } else {
-                // Logged contacts are filed under the operator's call and the contest.
-                let (artist, album) = if qso { (c.mycall.as_str(), c.contest.as_str()) } else { (DEFAULT_ARTIST, "") };
-                let year = end.year().to_string();
-                let tags = Tags { title: &title, artist, album, year: &year };
-                write_clip(&path, rate, cfg.rate, ch, &frames, &tags)
-            };
-            lock(&me.writing).remove(&path);
-            match res {
-                Ok(()) => {
-                    let level = if silent { Level::Warn } else { Level::Info };
-                    let text = format!("saved {secs:.0}s peak {db:.0} dBFS{warn} {shown}");
-                    let (call, band, mode, contest) = (c.call, c.band, c.mode, c.contest);
-                    let clip = Clip { call, band, mode, contest, secs: Some(secs), peak_db: Some(db), path };
-                    let hook = qso.then(|| me.on_qso_clip.get()).flatten();
-                    let file = hook.is_some().then(|| clip.path.clone());
-                    me.log(level, text, Some(clip));
-                    if let (Some(f), Some(file)) = (hook, file) {
-                        f(&file);
-                    }
-                }
-                Err(e) => me.log(Level::Error, format!("FAILED {shown}: {e:#}"), None),
+        let started = thread::Builder::new().name("clip".into()).spawn(move || {
+            if let Err(e) = crash::catch(|| me.write(start, end, c, ch, qso)) {
+                me.log(Level::Error, format!("{text}: {e:#}"), None);
             }
             me.pending.fetch_sub(1, Ordering::SeqCst);
         });
+        if let Err(e) = started {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            self.log(Level::Error, format!("{failed}: {e}"), None);
+        }
+    }
+
+    /// Waits for `end`, then writes the clip.
+    fn write(&self, start: DateTime<Utc>, end: DateTime<Utc>, c: Contact, ch: Channels, qso: bool) {
+        // Half a second of margin so the capture callback has delivered `end`.
+        self.nap((end + TimeDelta::milliseconds(500) - Utc::now()).to_std().unwrap_or_default());
+        let rel = clip_path(&c);
+        let (frames, rate) = self.read_span(start, end);
+        let secs = frames.len() as f32 / rate as f32;
+        // Of what goes into the file: with SO2R, the other radio's channel says nothing about it.
+        let db = peak_db(frames.iter().flat_map(|f| ch.of(f)));
+        let cfg = self.cfg();
+        let path = self.claim(cfg.dir.join(&rel));
+        let shown = path.strip_prefix(&cfg.dir).unwrap_or(&path).display().to_string();
+        let silent = db < -60.0;
+        let warn = if silent { " SILENT? check the input device" } else { "" };
+        let title = rel.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let res = if frames.is_empty() {
+            Err(anyhow::anyhow!("no audio captured"))
+        } else {
+            // Logged contacts are filed under the operator's call and the contest.
+            let (artist, album) = if qso { (c.mycall.as_str(), c.contest.as_str()) } else { (DEFAULT_ARTIST, "") };
+            let year = end.year().to_string();
+            let tags = Tags { title: &title, artist, album, year: &year };
+            write_clip(&path, rate, cfg.rate, ch, &frames, &tags)
+        };
+        lock(&self.writing).remove(&path);
+        match res {
+            Ok(()) => {
+                let level = if silent { Level::Warn } else { Level::Info };
+                let text = format!("saved {secs:.0}s peak {db:.0} dBFS{warn} {shown}");
+                let (call, band, mode, contest) = (c.call, c.band, c.mode, c.contest);
+                let clip = Clip { call, band, mode, contest, secs: Some(secs), peak_db: Some(db), path };
+                let hook = qso.then(|| self.on_qso_clip.get()).flatten();
+                let file = hook.is_some().then(|| clip.path.clone());
+                self.log(level, text, Some(clip));
+                if let (Some(f), Some(file)) = (hook, file) {
+                    f(&file);
+                }
+            }
+            Err(e) => self.log(Level::Error, format!("FAILED {shown}: {e:#}"), None),
+        }
     }
 
     /// Sleeps for `d`, or until `flush` is called.
