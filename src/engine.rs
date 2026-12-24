@@ -275,7 +275,8 @@ impl Engine {
             me.nap((end + TimeDelta::milliseconds(500) - Utc::now()).to_std().unwrap_or_default());
             let (frames, rate) = me.read_span(start, end);
             let secs = frames.len() as f32 / rate as f32;
-            let db = peak_db(&frames);
+            // Of what goes into the file: with SO2R, the other radio's channel says nothing about it.
+            let db = peak_db(frames.iter().flat_map(|f| ch.of(f)));
             let cfg = me.cfg();
             let path = me.claim(cfg.dir.join(&rel));
             let shown = path.strip_prefix(&cfg.dir).unwrap_or(&path).display().to_string();
@@ -531,14 +532,43 @@ mod tests {
         e.events_since(0).into_iter().map(|e| e.text).collect()
     }
 
+    /// N1MM's packet for a QSO logged at `time`.
+    fn packet(time: DateTime<Utc>, call: &str) -> String {
+        let ts = time.format("%Y-%m-%d %H:%M:%S").to_string();
+        include_str!("../tests/udp-test-packet.xml").replace("2016-04-15 02:47:45", &ts).replace("UT0UM", call)
+    }
+
+    /// Waits until every clip is written.
+    fn settle(e: &Engine) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while e.pending() > 0 {
+            assert!(Instant::now() < until, "still waiting: {:?}", texts(e));
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// An output folder of its own for a test, removed at the end.
+    struct Tmp(PathBuf);
+
+    impl Tmp {
+        fn new(name: &str) -> Tmp {
+            let dir = std::env::temp_dir().join(format!("qsorder-{name}-{}", std::process::id()));
+            std::fs::remove_dir_all(&dir).ok();
+            Tmp(dir)
+        }
+    }
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
     #[test]
     fn decides_which_packets_to_record() {
         let e = engine(20);
         let now = Utc::now();
-        let packet = |age: i64, call: &str| {
-            let ts = (now - TimeDelta::seconds(age)).format("%Y-%m-%d %H:%M:%S").to_string();
-            include_str!("../tests/udp-test-packet.xml").replace("2016-04-15 02:47:45", &ts).replace("UT0UM", call)
-        };
+        let packet = |age: i64, call: &str| packet(now - TimeDelta::seconds(age), call);
         // Timestamps are whole seconds: 22 s ago may be 22.9 s ago, and 24 s ahead 23.1 s.
         e.on_packet(packet(22, "SLACK").as_bytes(), now);
         e.on_packet(packet(23, "LATE").as_bytes(), now);
@@ -554,11 +584,7 @@ mod tests {
         assert!(log.iter().any(|t| t == "RELAY 14 CW ignored: relayed from station 0"), "{log:?}");
 
         // SLACK's clip was due at once; its thread may still be running on a slow machine.
-        let until = Instant::now() + Duration::from_secs(5);
-        while e.pending() > 0 && Instant::now() < until {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(e.pending(), 0);
+        settle(&e);
 
         // Quitting saves a waiting clip at once instead of 20 s from now, then takes no new ones.
         e.on_packet(packet(0, "WAIT").as_bytes(), now);
@@ -576,7 +602,8 @@ mod tests {
 
     #[test]
     fn only_qso_clips_reach_the_hook() {
-        let dir = std::env::temp_dir().join(format!("qsorder-hook-{}", std::process::id()));
+        let tmp = Tmp::new("hook");
+        let dir = &tmp.0;
         let cfg = Config { pre: 1, post: 0, dir: dir.clone(), ..Config::default() };
         let ring = Arc::new(Mutex::new(Ring::new(8000, 60)));
         let now = Utc::now();
@@ -586,21 +613,11 @@ mod tests {
         let s = Arc::clone(&seen);
         e.set_on_qso_clip(move |p: &Path| lock(&s).push(p.to_owned()));
 
-        let packet = |call: &str, freq: &str| {
-            let ts = now.format("%Y-%m-%d %H:%M:%S").to_string();
-            include_str!("../tests/udp-test-packet.xml")
-                .replace("2016-04-15 02:47:45", &ts)
-                .replace("UT0UM", call)
-                .replace("1402547", freq)
-        };
-        e.on_packet(packet("UT0UM", "1402547").as_bytes(), now);
-        e.on_packet(packet("UT0UM", "1402548").as_bytes(), now); // same call and second: `_2`
+        e.on_packet(packet(now, "UT0UM").as_bytes(), now);
+        e.on_packet(packet(now, "UT0UM").replace("1402547", "1402548").as_bytes(), now); // same call and second: `_2`
         e.record_now();
         e.record_now();
-        let until = Instant::now() + Duration::from_secs(5);
-        while e.pending() > 0 && Instant::now() < until {
-            thread::sleep(Duration::from_millis(10));
-        }
+        settle(&e);
         let mut seen = lock(&seen).clone();
         seen.sort();
         let stamp = now.format("%Y%m%d_%H%M%S");
@@ -610,13 +627,30 @@ mod tests {
         assert!(seen.iter().all(|p| p.is_file()));
         let hotkeys = std::fs::read_dir(dir.join(format!("AUDIO_{}", now.year()))).unwrap().count();
         assert_eq!(hotkeys, 2, "the hotkey clips were written but not passed on");
-        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_dead_so2r_channel_is_flagged() {
+        let tmp = Tmp::new("so2r");
+        let cfg = Config { pre: 1, post: 0, so2r: true, dir: tmp.0.clone(), ..Config::default() };
+        let ring = Arc::new(Mutex::new(Ring::new(8000, 60)));
+        let now = Utc::now();
+        // Radio 1's receiver is heard on the left; nothing is plugged into the right.
+        lock(&ring).push((0..3 * 8000).map(|n| [((n % 20) * 1000) as i16, 0]), now);
+        let e = Engine::new(cfg, ring);
+        e.on_packet(packet(now, "RADIO1").as_bytes(), now);
+        e.on_packet(packet(now, "RADIO2").replace("<radionr>1", "<radionr>2").as_bytes(), now);
+        settle(&e);
+        let saved = |call: &str| texts(&e).into_iter().find(|t| t.contains("saved") && t.contains(call)).unwrap();
+        assert!(!saved("RADIO1").contains("SILENT"), "{}", saved("RADIO1"));
+        assert!(saved("RADIO2").contains("SILENT? check the input device"), "{}", saved("RADIO2"));
     }
 
     #[test]
     fn clips_never_share_a_file() {
-        let dir = std::env::temp_dir().join(format!("qsorder-claim-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = Tmp::new("claim");
+        let dir = &tmp.0;
+        std::fs::create_dir_all(dir).unwrap();
         let e = engine(1);
         let path = dir.join("HOTKEY_de_AUDIO.mp3");
         assert_eq!(e.claim(path.clone()), path);
@@ -624,6 +658,5 @@ mod tests {
         lock(&e.writing).clear();
         std::fs::write(&path, b"x").unwrap();
         assert_eq!(e.claim(path.clone()), dir.join("HOTKEY_de_AUDIO_2.mp3"), "the first exists");
-        std::fs::remove_dir_all(dir).ok();
     }
 }

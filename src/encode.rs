@@ -13,6 +13,17 @@ pub enum Channels {
     Right,
 }
 
+impl Channels {
+    /// The samples of `frame` that go into the file.
+    pub fn of(self, frame: &Frame) -> &[i16] {
+        match self {
+            Channels::Stereo => frame,
+            Channels::Left => &frame[..1],
+            Channels::Right => &frame[1..],
+        }
+    }
+}
+
 /// ID3 fields written at the start of the file.
 pub struct Tags<'a> {
     pub title: &'a str,

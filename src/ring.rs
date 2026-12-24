@@ -126,7 +126,7 @@ impl Ring {
 
     /// Peak level of the last `frames` frames in dBFS.
     pub fn level(&self, frames: u64) -> f32 {
-        peak_db(&self.read(self.written.saturating_sub(frames), self.written))
+        peak_db(self.read(self.written.saturating_sub(frames), self.written).iter().flatten())
     }
 }
 
@@ -137,9 +137,9 @@ fn copy_in(buf: &mut [Frame], at: usize, src: &[Frame]) {
     buf[..tail.len()].copy_from_slice(tail);
 }
 
-/// Peak level in dBFS (-96 for digital silence).
-pub fn peak_db(frames: &[Frame]) -> f32 {
-    let peak = frames.iter().flatten().map(|s| s.unsigned_abs()).max().unwrap_or(0).max(1);
+/// Peak level in dBFS (about -90 for digital silence).
+pub fn peak_db<'a>(samples: impl Iterator<Item = &'a i16>) -> f32 {
+    let peak = samples.map(|s| s.unsigned_abs()).max().unwrap_or(0).max(1);
     20.0 * (peak as f32 / 32768.0).log10()
 }
 
