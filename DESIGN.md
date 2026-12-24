@@ -38,6 +38,12 @@ opt-in uploader to qsorder.hamradiomap.com.
 - When the device fails and is reopened at the same rate, the ring is kept and the outage is
   filled with silence, so waiting clips keep their pre-roll and frame numbers keep following the
   clock. Only a new device rate replaces the ring.
+- The capture thread also looks at the ring once a second. Without a new frame for 5 s the input
+  counts as lost, even if the system reported no error, and is reopened. "Recording again" is only
+  said once audio arrives.
+- Urgent messages (`Alert`) have a kind. The desktop app shows them as notifications: always for the
+  input, otherwise at most one of a kind per 10 minutes (an hour for silence and the clock). The
+  tray tooltip follows only the input. Those raised before the app can show them are kept until then.
 - Readers copy out of the ring with plain slice copies, and clips do so a couple of seconds at a
   time, so the capture callback never waits long for the lock.
 - Continuous recording is a second reader of the same ring, using its own cursor. It writes

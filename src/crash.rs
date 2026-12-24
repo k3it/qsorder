@@ -3,7 +3,7 @@
 
 use crate::{
     console,
-    engine::{Engine, Level},
+    engine::{Alert, Engine, Level},
 };
 use anyhow::anyhow;
 use chrono::Utc;
@@ -68,7 +68,7 @@ pub fn keep_running(engine: &Arc<Engine>, what: &'static str, f: impl Fn() + Sen
         loop {
             let started = Instant::now();
             let Err(e) = catch(&f) else { return };
-            engine.alert(Level::Error, format!("{what} stopped and starts again: {e:#}"));
+            engine.alert(Alert::Bug, Level::Error, format!("{what} stopped and starts again: {e:#}"));
             if started.elapsed() > LONGEST {
                 wait = Duration::ZERO;
             }

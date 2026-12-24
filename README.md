@@ -82,6 +82,11 @@ Keep the default 11025 Hz. It records audio up to 5.5 kHz, while the filters usu
 less, and 500 Hz or less on CW. The extra room is for the local operator's voice, which can be a
 little wider than the DX station's. Setting a higher sampling rate will probably only raise the noise floor and make the files bigger.
 
+### Audio input
+
+If the input stops giving audio, qsorder says that it is not recording, and opens the input again
+until audio arrives.
+
 ## Web GUI
 
 qsorder always runs a console and serves a local web GUI at `http://127.0.0.1:8873`, printing the
@@ -203,7 +208,9 @@ mean that a copy of the recordings failed.
 The desktop app is the same recorder (built with Tauri 2, in `src-tauri/`). It uses the same web
 GUI, shown in a window of its own, with a tray icon: Show, Snap buffer, Open recordings folder,
 Exit. Closing the window keeps recording. If the audio input is lost, for example because the sound
-card was unplugged, a system notification says so, and another one when recording goes on. On first
+card was unplugged, a system notification says so, and another one when recording goes on.
+Notifications also tell about recordings that are silent or could not be saved, about QSOs that do
+not match the PC clock, and when the logger's port is taken, but not again and again. On first
 start it asks where to save recordings, and the same port check is a dialog. The installers are
 NSIS/MSI on Windows, .dmg on macOS, and .deb/AppImage on Linux. CI builds them for every pull
 request, and attaches them to each release.

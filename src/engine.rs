@@ -63,12 +63,58 @@ const QUICK_EXIT: Duration = Duration::from_secs(2);
 /// Seconds until the continuous recording tries again after a failure, longer each time: a full
 /// disk must not fill the log or leave a file for each try.
 const RETRY: [u32; 5] = [2, 5, 10, 30, 60];
+/// Tests run faster.
 const SECOND: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
+const MINUTE: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 60_000 });
 
 /// What is done with a QSO clip once it is written.
 type ClipHook = Box<dyn Fn(&Path) + Send + Sync>;
 /// Shows an urgent message outside the GUI.
-type AlertHook = Box<dyn Fn(Level, &str) + Send + Sync>;
+type AlertHook = Box<dyn Fn(Alert, &str) + Send + Sync>;
+
+/// What an urgent message is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alert {
+    /// Nothing is being recorded, for want of an audio input.
+    InputLost,
+    /// Recording again.
+    InputBack,
+    /// Recording, but not from the usual input.
+    InputAway,
+    /// The system's default input is another one now; the recording goes on as before.
+    DefaultInput,
+    /// A recording was not saved.
+    Clip,
+    /// A recording is silent.
+    Silent,
+    /// The continuous recording has stopped for now.
+    Continuous,
+    /// The logger's port cannot be used.
+    Port,
+    /// The times of the QSOs do not match the clock.
+    Clock,
+    /// A part of qsorder failed.
+    Bug,
+}
+
+impl Alert {
+    /// After one is shown, others about the same thing are only logged for this long.
+    fn quiet(self) -> Duration {
+        match self {
+            Alert::InputLost | Alert::InputBack | Alert::InputAway | Alert::DefaultInput => Duration::ZERO,
+            Alert::Silent | Alert::Clock => MINUTE * 60,
+            _ => MINUTE * 10,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Alerts {
+    /// The last one of each kind.
+    shown: Vec<(Alert, Instant)>,
+    /// Raised at start, before there was anything to show them.
+    early: Vec<(Alert, String)>,
+}
 
 pub struct Engine {
     cfg: Mutex<Config>,
@@ -91,6 +137,9 @@ pub struct Engine {
     on_qso_clip: OnceLock<ClipHook>,
     /// Called with messages that must not wait until somebody looks at the GUI.
     on_alert: OnceLock<AlertHook>,
+    alerts: Mutex<Alerts>,
+    /// When the last QSO came that was recorded.
+    last_qso: Mutex<Option<Instant>>,
 }
 
 /// The hourly file of the continuous recording.
@@ -146,6 +195,8 @@ impl Engine {
             continuous_running: AtomicBool::new(false),
             on_qso_clip: OnceLock::new(),
             on_alert: OnceLock::new(),
+            alerts: Mutex::default(),
+            last_qso: Mutex::default(),
         })
     }
 
@@ -174,18 +225,48 @@ impl Engine {
         self.on_qso_clip.set(Box::new(f)).ok();
     }
 
-    /// Sets how urgent messages are shown outside the GUI (the desktop app's notifications).
-    /// Only the first call counts.
-    pub fn set_on_alert(&self, f: impl Fn(Level, &str) + Send + Sync + 'static) {
+    /// Sets how urgent messages are shown outside the GUI (the desktop app's notifications),
+    /// beginning with those from the start of the program. Only the first call counts.
+    pub fn set_on_alert(&self, f: impl Fn(Alert, &str) + Send + Sync + 'static) {
         self.on_alert.set(Box::new(f)).ok();
+        for (about, text) in std::mem::take(&mut lock(&self.alerts).early) {
+            self.show(about, &text);
+        }
     }
 
     /// Logs an urgent message, and shows it outside the GUI if that is set up.
-    pub fn alert(&self, level: Level, text: String) {
-        if let Some(f) = self.on_alert.get() {
-            f(level, &text);
-        }
+    pub fn alert(&self, about: Alert, level: Level, text: String) {
+        self.notify(about, &text);
         self.log(level, text, None);
+    }
+
+    /// Shows a message outside the GUI, unless there was one about the same thing just now.
+    fn notify(&self, about: Alert, text: &str) {
+        let mut a = lock(&self.alerts);
+        if a.shown.iter().any(|(k, t)| *k == about && t.elapsed() < about.quiet()) {
+            return;
+        }
+        a.shown.retain(|(k, _)| *k != about);
+        a.shown.push((about, Instant::now()));
+        if self.on_alert.get().is_none() {
+            if a.early.len() < 10 {
+                a.early.push((about, text.to_owned()));
+            }
+            return;
+        }
+        drop(a);
+        self.show(about, text);
+    }
+
+    fn show(&self, about: Alert, text: &str) {
+        if let Some(f) = self.on_alert.get() {
+            f(about, text);
+        }
+    }
+
+    /// When the last QSO came that was recorded.
+    pub fn last_qso(&self) -> Option<Instant> {
+        *lock(&self.last_qso)
     }
 
     /// Clips that are still waiting for their audio or being written.
@@ -243,7 +324,8 @@ impl Engine {
             self.log(Level::Info, format!("{what} ignored: radio {}", c.radio), None);
         } else if age.abs() > cfg.post as i64 + CLOCK_SLACK {
             let when = if age > 0 { format!("{age}s ago") } else { format!("{}s in the future", -age) };
-            self.log(Level::Warn, format!("{what} ignored: logged {when}, check the PC clock"), None);
+            let text = format!("{what} ignored: logged {when}, check the PC clock");
+            self.alert(Alert::Clock, Level::Warn, text);
         } else {
             let ch = match (cfg.so2r, c.radio) {
                 (true, 1) => Channels::Left,
@@ -251,6 +333,7 @@ impl Engine {
                 _ => Channels::Stereo,
             };
             self.log(Level::Info, format!("QSO {what}"), None);
+            *lock(&self.last_qso) = Some(Instant::now());
             let end = c.time + TimeDelta::seconds(cfg.post as i64);
             let start = c.time - TimeDelta::seconds(cfg.pre as i64);
             self.clip(start, end, c, ch, true);
@@ -288,13 +371,13 @@ impl Engine {
         self.pending.fetch_add(1, Ordering::SeqCst);
         let started = thread::Builder::new().name("clip".into()).spawn(move || {
             if let Err(e) = crash::catch(|| me.write(start, end, c, ch, qso)) {
-                me.log(Level::Error, format!("{text}: {e:#}"), None);
+                me.alert(Alert::Clip, Level::Error, format!("{text}: {e:#}"));
             }
             me.pending.fetch_sub(1, Ordering::SeqCst);
         });
         if let Err(e) = started {
             self.pending.fetch_sub(1, Ordering::SeqCst);
-            self.log(Level::Error, format!("{failed}: {e}"), None);
+            self.alert(Alert::Clip, Level::Error, format!("{failed}: {e}"));
         }
     }
 
@@ -327,6 +410,12 @@ impl Engine {
             Ok(()) => {
                 let level = if silent { Level::Warn } else { Level::Info };
                 let text = format!("saved {secs:.0}s peak {db:.0} dBFS{warn} {shown}");
+                if silent {
+                    self.notify(
+                        Alert::Silent,
+                        &format!("the recording of {} is silent, check the input device", c.call),
+                    );
+                }
                 let (call, band, mode, contest) = (c.call, c.band, c.mode, c.contest);
                 let clip = Clip { call, band, mode, contest, secs: Some(secs), peak_db: Some(db), path };
                 let hook = qso.then(|| self.on_qso_clip.get()).flatten();
@@ -336,7 +425,7 @@ impl Engine {
                     f(&file);
                 }
             }
-            Err(e) => self.log(Level::Error, format!("FAILED {shown}: {e:#}"), None),
+            Err(e) => self.alert(Alert::Clip, Level::Error, format!("FAILED {shown}: {e:#}")),
         }
     }
 
@@ -436,7 +525,7 @@ impl Engine {
                 Err(e) => {
                     if failed != Some(port) {
                         let text = format!("UDP port {port}: {e} (is another qsorder or N1MM plugin running?)");
-                        self.log(Level::Error, text, None);
+                        self.alert(Alert::Port, Level::Error, text);
                         failed = Some(port);
                     }
                     thread::sleep(Duration::from_secs(2));
@@ -498,7 +587,7 @@ impl Engine {
                         self.log(Level::Warn, format!("continuous: lost {lost:.1}s of audio"), None);
                     }
                     cursor = cursor.max(oldest) + frames.len() as u64;
-                    if cur.as_ref().is_none_or(|h| h.since.elapsed() > SECOND * 60) {
+                    if cur.as_ref().is_none_or(|h| h.since.elapsed() > MINUTE) {
                         failures = 0;
                     }
                 }
@@ -510,7 +599,7 @@ impl Engine {
                     let text = format!("continuous: NOT recording to {}, trying again: {e:#}", cfg.dir.display());
                     let file = cur.take();
                     if failures == 1 {
-                        self.alert(Level::Error, text);
+                        self.alert(Alert::Continuous, Level::Error, text);
                     } else if file.as_ref().is_some_and(|h| h.listed) {
                         self.log(Level::Error, text, None);
                     }
@@ -671,6 +760,28 @@ mod tests {
         e.resume();
         e.on_packet(packet(1, "AGAIN").as_bytes(), now);
         assert_eq!(e.pending(), 1);
+    }
+
+    #[test]
+    fn urgent_messages_are_shown_but_not_over_and_over() {
+        let e = engine(20);
+        let alert = |about, n: u32| e.alert(about, Level::Warn, format!("{about:?} {n}"));
+        // The first ones come before the desktop app can show them.
+        alert(Alert::InputLost, 1);
+        alert(Alert::Clip, 1);
+        alert(Alert::Clip, 2);
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let s = Arc::clone(&shown);
+        e.set_on_alert(move |_, text| lock(&s).push(text.to_owned()));
+        alert(Alert::InputBack, 1);
+        alert(Alert::InputLost, 2); // always, or the last one shown would be wrong
+        alert(Alert::Clip, 3);
+        alert(Alert::Port, 1);
+        assert_eq!(*lock(&shown), ["InputLost 1", "Clip 1", "InputBack 1", "InputLost 2", "Port 1"]);
+        assert_eq!(texts(&e).len(), 7, "all of them are in the log");
+        thread::sleep(Alert::Clip.quiet());
+        alert(Alert::Clip, 4);
+        assert_eq!(lock(&shown).last().unwrap(), "Clip 4", "again after a while");
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crate::{
     upload::{CodeFail, Uploader},
     waterfall,
 };
+use chrono::Utc;
 use serde_json::{Map, Value, json};
 use std::{
     fs::File,
@@ -146,7 +147,7 @@ impl Gui {
             (false, "/api/status") => {
                 let level_db = {
                     let ring = lock(&self.engine.ring);
-                    ring.level(ring.rate() as u64 / 10)
+                    ring.level(ring.rate() as u64 / 10, Utc::now())
                 };
                 let events = self.engine.events_since(number("since"));
                 Reply::json(&json!({
@@ -310,7 +311,7 @@ impl Gui {
         let bad = |e: anyhow::Error| (400, format!("{e:#}"));
         match action {
             "enable" => {
-                let patch = json!({ "upload": true, "upload_consent": chrono::Utc::now().to_rfc3339() });
+                let patch = json!({ "upload": true, "upload_consent": Utc::now().to_rfc3339() });
                 self.apply(patch.as_object().expect("an object")).map_err(bad)?;
                 u.poke();
                 u.start_scan(false).ok(); // unless one is running

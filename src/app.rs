@@ -4,7 +4,7 @@ use crate::{
     audio,
     config::Store,
     console, crash,
-    engine::{Engine, Level, lock},
+    engine::{Alert, Engine, Level, lock},
     hotkey,
     ring::Ring,
     update::Updates,
@@ -98,15 +98,9 @@ pub fn start(
     let dir = std::fs::create_dir_all(&c.dir).with_context(|| format!("output directory {}", c.dir.display()));
     let ring = Arc::new(Mutex::new(Ring::new(c.rate, c.buffer_secs())));
     let engine = Engine::new(c.clone(), Arc::clone(&ring));
-    let e = Arc::clone(&engine);
-    let (capture, opened) = audio::spawn(c.device.clone(), ring, move |n| match n {
-        audio::Notice::Lost(why) => {
-            e.alert(Level::Error, format!("audio input lost, NOT recording: {why}; trying again every 2 s"));
-        }
-        audio::Notice::Back(name) => {
-            e.alert(Level::Warn, format!("audio input was interrupted, recording again from {name}"));
-        }
-    });
+    let (e, l) = (Arc::clone(&engine), Arc::clone(&engine));
+    let logging = move || l.last_qso().is_some();
+    let (capture, opened) = audio::spawn(c.device.clone(), ring, logging, move |n| input_notice(&e, n));
 
     let mut s = vec![
         format!("qsorder {} - QSO recorder for N1MM Logger+", env!("CARGO_PKG_VERSION")),
@@ -191,8 +185,9 @@ pub fn start(
             let ip = web::lan_ip().map_or("<this computer's IP>".into(), |ip| ip.to_string());
             s.push(format!("  remote GUI http://{ip}:{port}/?key={} (watch and listen only)", c.remote_key));
         }
-        for e in [dir.err(), opened.err().map(|e| e.context("audio input"))].into_iter().flatten() {
-            engine.log(Level::Error, format!("{e:#}"), None);
+        // The audio input has told about itself.
+        if let Err(e) = dir {
+            engine.alert(Alert::Clip, Level::Error, format!("{e:#}"));
         }
         if let Err(e) = hotkey {
             engine.log(Level::Warn, format!("hotkey Ctrl+Alt+{key} is off: {e}"), None);
@@ -215,6 +210,34 @@ pub fn start(
     let e = Arc::clone(&engine);
     crash::keep_running(&engine, "listening to the logger", move || e.serve_udp());
     Ok(Started { engine, uploader, gui_url, summary: s })
+}
+
+/// Tells the user what happened to the audio input.
+fn input_notice(engine: &Engine, n: audio::Notice) {
+    use audio::Notice;
+    let (about, level, text) = match n {
+        Notice::Lost(why) => {
+            let text = format!("no audio input, NOT recording: {why}; trying again every 2 s");
+            (Alert::InputLost, Level::Error, text)
+        }
+        Notice::Back(name) => {
+            (Alert::InputBack, Level::Warn, format!("audio input was interrupted, recording again from {name}"))
+        }
+        Notice::Moved(name) => {
+            return engine.log(Level::Info, format!("the default input changed, recording from {name}"), None);
+        }
+        Notice::Stays { default, input } => {
+            let text = format!(
+                "the default input is now {default}; still recording from {input} (choose the input in Config to change it)"
+            );
+            (Alert::DefaultInput, Level::Warn, text)
+        }
+        Notice::Away { from, input } => {
+            let text = format!("audio input {from} is gone, recording from {input} until it is back");
+            (Alert::InputAway, Level::Error, text)
+        }
+    };
+    engine.alert(about, level, text);
 }
 
 /// True if nothing else listens on this UDP port. Binding is exclusive here: std sets no
