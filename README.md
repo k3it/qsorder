@@ -16,7 +16,7 @@ Windows, Linux and macOS.  Rust programming language has replaced the original P
 qsorder keeps a ring buffer of the TRX audio and listens for the "Contact" UDP
 broadcasts N1MM sends when you log a QSO. Each N1MM Logger contact triggers an MP3 clip cut around
 **logged QSO's timestamp**.  The ring buffer allows capture of the pre- and post-roll delay to include the full QSO in the "clip" .  
-This idea was inspired by the TV/Radio industry "blip button" implementation for live broadcasts (see https://en.wikipedia.org/wiki/Broadcast_delay).   
+This idea was borrowed from the TV/Radio industry "blip button" implementation for live broadcasts (see https://en.wikipedia.org/wiki/Broadcast_delay).   
 
 ## Install
 
