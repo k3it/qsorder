@@ -10,13 +10,13 @@ use crate::{
 use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::Serialize;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
     io::ErrorKind,
     net::UdpSocket,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -58,8 +58,10 @@ const MAX_EVENTS: usize = 500;
 /// N1MM timestamps are whole seconds, so a QSO may look up to a second older than it is. Also
 /// allows for small clock differences between networked PCs.
 const CLOCK_SLACK: i64 = 2;
-/// How long shutting down may take when the console is closed (Windows allows about 5 s).
+/// How long shutting down may take when the console is closed (Windows allows about 5 s),
 const QUICK_EXIT: Duration = Duration::from_secs(2);
+/// and how long it waits for a disk that does not answer otherwise.
+const SLOW_DISK: Duration = Duration::from_secs(30);
 /// Seconds until the continuous recording tries again after a failure, longer each time: a full
 /// disk must not fill the log or leave a file for each try.
 const RETRY: [u32; 5] = [2, 5, 10, 30, 60];
@@ -121,14 +123,11 @@ pub struct Engine {
     pub ring: Arc<Mutex<Ring>>,
     events: Mutex<VecDeque<Event>>,
     dedup: Mutex<Dedup>,
-    pending: AtomicUsize,
+    clips: Mutex<Clips>,
+    /// Wakes the waiting clips when `Clips::closed` is set.
+    closed: Condvar,
     /// Files being written, so two clips never share a name.
     writing: Mutex<HashSet<PathBuf>>,
-    /// Set when quitting: waiting clips save at once with the audio captured so far.
-    flush: Mutex<bool>,
-    wake: Condvar,
-    /// No new clips are started (quitting or restarting).
-    closing: AtomicBool,
     /// Continuous recording is asked to end its file and pause, and confirms with `paused`.
     hold: AtomicBool,
     paused: AtomicBool,
@@ -140,6 +139,15 @@ pub struct Engine {
     alerts: Mutex<Alerts>,
     /// When the last QSO came that was recorded.
     last_qso: Mutex<Option<Instant>>,
+}
+
+/// The clips that wait for the end of their audio, or are being written.
+#[derive(Default)]
+struct Clips {
+    waiting: BTreeSet<u64>,
+    last_id: u64,
+    /// When quitting: no new ones, and those waiting are saved at once with the audio so far.
+    closed: bool,
 }
 
 /// The hourly file of the continuous recording.
@@ -185,11 +193,9 @@ impl Engine {
             ring,
             events: Mutex::default(),
             dedup: Mutex::default(),
-            pending: AtomicUsize::new(0),
+            clips: Mutex::default(),
+            closed: Condvar::new(),
             writing: Mutex::default(),
-            flush: Mutex::new(false),
-            wake: Condvar::new(),
-            closing: AtomicBool::new(false),
             hold: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             continuous_running: AtomicBool::new(false),
@@ -271,7 +277,7 @@ impl Engine {
 
     /// Clips that are still waiting for their audio or being written.
     pub fn pending(&self) -> usize {
-        self.pending.load(Ordering::SeqCst)
+        lock(&self.clips).waiting.len()
     }
 
     /// Prints a console line and keeps it for the GUI.
@@ -361,22 +367,27 @@ impl Engine {
     /// Writes `[start, end)` to the contact's file once the wall clock has passed `end`. `qso`:
     /// a logged contact, not a hotkey or Snap clip.
     fn clip(self: &Arc<Self>, start: DateTime<Utc>, end: DateTime<Utc>, c: Contact, ch: Channels, qso: bool) {
-        if self.closing.load(Ordering::SeqCst) {
+        let mut clips = lock(&self.clips);
+        if clips.closed {
+            drop(clips);
             self.log(Level::Warn, format!("{} not recorded: qsorder is shutting down", c.call), None);
             return;
         }
+        clips.last_id += 1;
+        let id = clips.last_id;
+        clips.waiting.insert(id);
+        drop(clips);
         let me = Arc::clone(self);
         let failed = format!("FAILED {} {} {}", c.call, c.band, c.mode);
         let text = failed.clone();
-        self.pending.fetch_add(1, Ordering::SeqCst);
         let started = thread::Builder::new().name("clip".into()).spawn(move || {
             if let Err(e) = crash::catch(|| me.write(start, end, c, ch, qso)) {
                 me.alert(Alert::Clip, Level::Error, format!("{text}: {e:#}"));
             }
-            me.pending.fetch_sub(1, Ordering::SeqCst);
+            lock(&me.clips).waiting.remove(&id);
         });
         if let Err(e) = started {
-            self.pending.fetch_sub(1, Ordering::SeqCst);
+            lock(&self.clips).waiting.remove(&id);
             self.alert(Alert::Clip, Level::Error, format!("{failed}: {e}"));
         }
     }
@@ -429,9 +440,9 @@ impl Engine {
         }
     }
 
-    /// Sleeps for `d`, or until `flush` is called.
+    /// Sleeps for `d`, or until qsorder quits.
     fn nap(&self, d: Duration) {
-        drop(self.wake.wait_timeout_while(lock(&self.flush), d, |flush| !*flush));
+        drop(self.closed.wait_timeout_while(lock(&self.clips), d, |c| !c.closed));
     }
 
     /// Copies the audio captured between `start` and `end`, a couple of seconds at a time, so
@@ -478,19 +489,23 @@ impl Engine {
         pick
     }
 
-    /// Gets ready to quit. Starts no new clips; waits for the waiting ones, or with `quick` saves
-    /// them at once with the audio captured so far (for up to a couple of seconds); then ends the
-    /// continuous file cleanly. `resume` undoes it.
+    /// Gets ready to quit. Unless `quick`, first waits for the clips that are waiting now, and still
+    /// takes the QSOs logged meanwhile. Then it takes no more, saves the clips left at once with the
+    /// audio captured so far, and ends the continuous file cleanly. `resume` undoes it.
     pub fn shutdown(&self, quick: bool) {
-        self.closing.store(true, Ordering::SeqCst);
-        if quick {
-            *lock(&self.flush) = true;
-            self.wake.notify_all();
+        let wait = |longest: Duration, done: &dyn Fn(&Clips) -> bool| {
+            let until = Instant::now() + longest;
+            while !done(&lock(&self.clips)) && Instant::now() < until {
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        if !quick {
+            let now = lock(&self.clips).waiting.clone();
+            wait(Duration::from_secs(self.cfg().post as u64) + SLOW_DISK, &|c| c.waiting.is_disjoint(&now));
         }
-        let until = Instant::now() + QUICK_EXIT;
-        while self.pending() > 0 && (!quick || Instant::now() < until) {
-            thread::sleep(Duration::from_millis(50));
-        }
+        lock(&self.clips).closed = true;
+        self.closed.notify_all();
+        wait(if quick { QUICK_EXIT } else { SLOW_DISK }, &|c| c.waiting.is_empty());
         self.hold.store(true, Ordering::SeqCst);
         let until = Instant::now() + QUICK_EXIT;
         while self.continuous_running.load(Ordering::SeqCst)
@@ -504,8 +519,7 @@ impl Engine {
 
     /// Carries on after `shutdown` (a restart that failed).
     pub fn resume(&self) {
-        *lock(&self.flush) = false;
-        self.closing.store(false, Ordering::SeqCst);
+        lock(&self.clips).closed = false;
         self.paused.store(false, Ordering::SeqCst);
         self.hold.store(false, Ordering::SeqCst);
     }
@@ -760,6 +774,33 @@ mod tests {
         e.resume();
         e.on_packet(packet(1, "AGAIN").as_bytes(), now);
         assert_eq!(e.pending(), 1);
+    }
+
+    #[test]
+    fn qsos_logged_while_a_restart_waits_are_recorded() {
+        let tmp = Tmp::new("restart");
+        let cfg = Config { pre: 1, post: 2, dir: tmp.0.clone(), ..Config::default() };
+        let e = Engine::new(cfg, Arc::new(Mutex::new(Ring::new(8000, 60))));
+        let qso = |call: &str| e.on_packet(packet(Utc::now(), call).as_bytes(), Utc::now());
+        let has = |text: &str| texts(&e).iter().any(|t| t.contains(text));
+        // The times have whole seconds: FIRST ends 1.5 s after it is logged, SECOND 2.5 s after that.
+        run_until(&e, "half a second", || (500..550).contains(&Utc::now().timestamp_subsec_millis()));
+        qso("FIRST");
+        let (me, t) = (Arc::clone(&e), Instant::now());
+        let restart = thread::spawn(move || me.shutdown(false));
+        run_until(&e, "the next second", || t.elapsed() > Duration::from_millis(700));
+        qso("SECOND");
+        assert!(has("QSO SECOND"));
+        run_until(&e, "the restart", || restart.is_finished());
+        restart.join().unwrap();
+        assert_eq!(e.pending(), 0);
+        let files: Vec<_> = e.qso_clips().into_iter().map(|(_, path)| path).collect();
+        assert_eq!(files.len(), 2, "{:?}", texts(&e));
+        assert!(files.iter().all(|f| f.is_file()));
+        // SECOND did not get all of its audio: the restart waits for FIRST only.
+        assert!(t.elapsed() < Duration::from_millis(2300), "{:?}", t.elapsed());
+        qso("THIRD");
+        assert!(has("THIRD not recorded: qsorder is shutting down"));
     }
 
     #[test]

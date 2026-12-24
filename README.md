@@ -106,7 +106,7 @@ properly. Set `--gui-port 0` to turn the GUI off.
   a player for this session's recordings, and the log. Recordings that look silent are flagged.
 - **Config** (the gear in the top bar): every setting. Most apply as soon as they are saved; the
   hotkey, GUI port, remote access and debug log need a restart, which the GUI offers. It waits for
-  unfinished clips first.
+  unfinished clips first; a QSO logged meanwhile is saved with the audio recorded by then.
 - **Share QSOs** (the sharing light in the top bar): [uploading](#upload-to-qsorderhamradiomapcom)
   on and off, uploads left, the account and older recordings. The light shows whether sharing is
   off, live (bright green; dark green after half an hour with nothing sent), waiting for the network

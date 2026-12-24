@@ -56,8 +56,10 @@ opt-in uploader to qsorder.hamradiomap.com.
 - Two clips in the same second (two hotkey presses) get separate files: the second gets `_2`.
 
 ## Shutting down
-- Exit and Restart in the GUI stop taking new clips, wait for the waiting ones, end the hourly
-  file cleanly, then exit or restart. A failed restart carries on recording.
+- Exit and Restart in the GUI (and Exit in the tray menu) wait for the clips that wait at that
+  moment. QSOs logged meanwhile are still taken; when the wait is over, their clips are saved with
+  the audio so far, so a busy log cannot put off the restart forever. Then no new clips are taken,
+  the hourly file ends cleanly and qsorder exits or restarts. A failed restart carries on recording.
 - Ctrl+C, closing the console window, logoff or shutdown (and SIGTERM/SIGHUP on Unix) save waiting
   clips at once with the audio captured so far and end the hourly file, within the ~5 s Windows
   allows for a closed console.
