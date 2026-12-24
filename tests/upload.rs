@@ -347,8 +347,8 @@ fn backfill_queues_only_what_the_site_lacks() {
     for name in ["HOTKEY_de_AUDIO_AUDIO_RF_20261215_101010Z_0MHz.mp3", "CONTEST_AUDIO_20261215_1000Z.mp3"] {
         std::fs::write(audio.join(name), b"ID3 never sent").unwrap();
     }
-    let bad = s.dir.join("TEST_2026").join("OK1ABC_de_K3IT_MY CONTEST_CW_20261215_101010Z_14MHz.mp3");
-    std::fs::write(&bad, b"ID3 a space in the name").unwrap();
+    let bad = s.dir.join("TEST_2026").join("OK1ABC_de_K3IT_MY+CONTEST_CW_20261215_101010Z_14MHz.mp3");
+    std::fs::write(&bad, b"ID3 a plus in the name").unwrap();
     std::fs::write(s.dir.join("TEST_2026").join("notes.txt"), b"not audio").unwrap();
 
     let sum = u.backfill(&s.dir.join("TEST_2026")).unwrap();
@@ -826,6 +826,38 @@ fn a_decimal_comma_in_the_band_goes_out_as_it_is() {
         [
             "/v1/recordings/uy5ar_de_ly4oo_cqwwssb_lsb_20161030_044115z_3,5mhz.mp3",
             "/v1/recordings/ut0um_de_ly4oo_cqww_cw_20251129_101010z_1,8mhz.mp3"
+        ]
+    );
+    u.stop();
+}
+
+#[test]
+fn spaces_and_apostrophes_in_the_contest_go_out_as_they_are() {
+    let s = Station::new("spaces");
+    // An older recording, and one the site has already.
+    let old = s.write(
+        "Kubok ''Ataman''_2017",
+        "D1WA_de_R9CD_Kubok ''Ataman''_CW_20170317_193559Z_3.516848MHz.mp3",
+        b"ID3 old",
+    );
+    let have = s.write("AFRICA DX_2016", "7R7W_de_PD8DX_AFRICA DX_USB_20160917_184344Z_14MHz.mp3", b"ID3 have");
+    let md5 = qsorder::upload::queue::md5_file(&have).unwrap().0;
+    s.server.state().files.insert("7r7w_de_pd8dx_africa dx_usb_20160917_184344z_14mhz.mp3".into(), md5);
+    let u = s.uploader();
+    let o = scan(&u, false);
+    assert_eq!((o.missing, o.calls["R9CD"]), (1, 1), "{o:?}");
+    assert_eq!(u.queue_older().unwrap(), 1);
+    until("the older one", || done(&u, &old));
+    let live =
+        s.write("CQ WPX Contest_2026", "OM9AA_de_R9CD_CQ WPX Contest_CW_20260530_112333Z_14MHz.mp3", b"ID3 live");
+    u.enqueue(&live, true);
+    until("the live one", || done(&u, &live));
+    let sent: Vec<String> = s.server.seen("put").into_iter().map(|p| p.path).collect();
+    assert_eq!(
+        sent,
+        [
+            "/v1/recordings/d1wa_de_r9cd_kubok%20%27%27ataman%27%27_cw_20170317_193559z_3.516848mhz.mp3",
+            "/v1/recordings/om9aa_de_r9cd_cq%20wpx%20contest_cw_20260530_112333z_14mhz.mp3"
         ]
     );
     u.stop();

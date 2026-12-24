@@ -11,8 +11,8 @@ pub enum Skip {
     Hotkey,
     /// A continuous recording (`AUDIO_<year>/CONTEST_AUDIO_…`).
     Continuous,
-    /// The site accepts only letters, digits, `.`, `_` and `-` (N1MM contest names may have more),
-    /// and a decimal comma in the band.
+    /// The site accepts only letters, digits, `.`, `_` and `-`, a decimal comma in the band, and
+    /// spaces and apostrophes in the contest (N1MM contest names may have more).
     BadChars,
     /// The contents are not what the name says: empty, zeroed, or something else renamed.
     BadAudio,
@@ -81,7 +81,11 @@ pub fn upload_check(path: &Path) -> Result<(), Skip> {
     // name is sent as it is: the site finds the copies it has by name.
     let band_comma = parts[n - 1].split_once(',').is_some_and(|(mhz, dial)| digits(mhz) && digits(dial));
     let allowed = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-,".contains(&b);
-    if name.matches(',').count() != usize::from(band_comma) || !name.bytes().all(allowed) {
+    // Operators name their own contests in N1MM: `CQ WPX Contest`, `Kubok ''Ataman''`.
+    let contest = |i: usize| (3..n - 4).contains(&i);
+    let spaced = |b: u8| b == b' ' || b == b'\'';
+    let fields_ok = parts.iter().enumerate().all(|(i, p)| p.bytes().all(|b| allowed(b) || (contest(i) && spaced(b))));
+    if name.matches(',').count() != usize::from(band_comma) || !fields_ok {
         return Err(Skip::BadChars);
     }
     Ok(())
@@ -219,7 +223,15 @@ mod tests {
             ("AUDIO_2026/CONTEST_AUDIO_20261215_1000Z.mp3", Err(Skip::Continuous)),
             ("CONTEST_AUDIO_20261215_100000Z.mp3", Err(Skip::Continuous)),
             ("AUDIO_2026/UT0UM_de_K3IT_AUDIO_CW_20261215_101010Z_14MHz.mp3", Err(Skip::Continuous)),
-            ("My Contest_2026/UT0UM_de_K3IT_My Contest_CW_20261215_101010Z_14MHz.mp3", Err(Skip::BadChars)),
+            ("My Contest_2026/UT0UM_de_K3IT_My Contest_CW_20261215_101010Z_14MHz.mp3", Ok(())),
+            ("X_2017/D1WA_de_R9CD_Kubok ''Ataman''_CW_20170317_193559Z_3.516848MHz.mp3", Ok(())),
+            ("X_2026/UT0UM_de_K3IT-P_My_Own Contest_X_SSB_20261215_101010Z_3,5MHz_2.mp3", Ok(())),
+            ("X_2026/UT 0UM_de_K3IT_My Contest_CW_20261215_101010Z_14MHz.mp3", Err(Skip::BadChars)),
+            ("X_2026/UT0UM_de_K3'IT_My Contest_CW_20261215_101010Z_14MHz.mp3", Err(Skip::BadChars)),
+            ("X_2026/UT0UM_de_K3IT_My Contest_C W_20261215_101010Z_14MHz.mp3", Err(Skip::BadChars)),
+            ("X_2026/UT0UM_de_K3IT_My Contest_CW_20261215_101010Z_14 MHz.mp3", Err(Skip::BadChars)),
+            ("X_2026/UT0UM_de_K3IT_My+Contest 1_CW_20261215_101010Z_14MHz.mp3", Err(Skip::BadChars)),
+            ("X_2026/UT0UM_de_K3IT_My Contest_CW_20261215_101010Z_14MHz (1).mp3", Err(Skip::NotQso)),
             ("X_2026/UT0UM_de_K3IT_RÉGION+1_CW_20261215_101010Z_14MHz.mp3", Err(Skip::BadChars)),
             ("X_2026/OK1'A_de_K3IT_X_CW_20261215_101010Z_14MHz.mp3", Err(Skip::BadChars)),
             ("UT0UM_de_K3IT_OKOMDX_DX_CW_20160415_024745Z_14MHz.ogg", Err(Skip::NotQso)),
