@@ -453,7 +453,10 @@ fn pick_folder(start: &str) -> Option<String> {
     // it, so the dialog would open behind. Its owner is a shown, always-on-top, invisible 1x1
     // window (an owned dialog stays above it), which takes the foreground with the Alt-key
     // unlock (a synthetic Alt press lets SetForegroundWindow through).
-    let script = "Add-Type -AssemblyName System.Windows.Forms | Out-Null; \
+    // Without the output encoding, PowerShell answers in the console's old code page, and a
+    // folder name with letters like ü comes back garbled.
+    let script = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; \
+         Add-Type -AssemblyName System.Windows.Forms | Out-Null; \
          Add-Type -Namespace Qsorder -Name Win -MemberDefinition '\
            [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr h); \
            [DllImport(\"user32.dll\")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr x);'; \
@@ -477,7 +480,7 @@ fn pick_folder(start: &str) -> Option<String> {
         .creation_flags(0x08000000) // CREATE_NO_WINDOW: no flashing console
         .output()
         .ok()?;
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let path = String::from_utf8_lossy(&out.stdout).trim_start_matches('\u{feff}').trim().to_owned();
     (!path.is_empty()).then_some(path)
 }
 
