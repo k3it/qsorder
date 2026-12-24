@@ -1,6 +1,10 @@
 //! Audio capture into the ring. A dedicated thread owns the stream. It opens the input again when
 //! the device fails (unplugged, driver reset) or gives no more audio, and switches devices on
 //! request.
+//!
+//! The system's default input can change at any time on Windows, for example to a headset that was
+//! just plugged in. Until the first QSO is logged, the recording moves along: the radio is often
+//! switched on after qsorder. From then on it stays with the device it has.
 
 use crate::{crash, engine::lock, ring::Ring};
 use anyhow::{Context, Result, anyhow, bail};
@@ -71,7 +75,9 @@ impl Inputs for Cpal {
     type Id = cpal::DeviceId;
 
     fn default(&self) -> Option<(cpal::DeviceId, String)> {
-        None
+        // Elsewhere a stream stays with its device, or the sound server does this.
+        let dev = cfg!(windows).then(|| cpal::default_host().default_input_device()).flatten()?;
+        Some((dev.id().ok()?, dev.to_string()))
     }
 
     fn is_there(&self, id: &cpal::DeviceId) -> bool {

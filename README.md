@@ -87,6 +87,12 @@ little wider than the DX station's. Setting a higher sampling rate will probably
 If the input stops giving audio, qsorder says that it is not recording, and opens the input again
 until audio arrives.
 
+With the system default input on Windows, qsorder follows Windows when another input becomes the
+default, but only until the first QSO is logged: the radio is often switched on later than the
+computer. From then on it stays with the input it has, so a headset or a webcam plugged in during
+the contest changes nothing. Only when that input disappears for more than 10 seconds does it
+record from the default one, until the usual input is back. The log tells about each of these.
+
 ## Web GUI
 
 qsorder always runs a console and serves a local web GUI at `http://127.0.0.1:8873`, printing the

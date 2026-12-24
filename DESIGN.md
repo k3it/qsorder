@@ -41,6 +41,11 @@ opt-in uploader to qsorder.hamradiomap.com.
 - The capture thread also looks at the ring once a second. Without a new frame for 5 s the input
   counts as lost, even if the system reported no error, and is reopened. "Recording again" is only
   said once audio arrives.
+- The system's default input on Windows can move to another device under an open stream. So the
+  device behind the default is opened by its id. Until the first QSO the thread follows the default
+  (the radio may be switched on later); then it stays, and tells once when the default changes. If
+  the device is gone for 10 s, it records from the current default and returns when it is back.
+  Elsewhere the default stays with its device, or the sound server moves it.
 - Urgent messages (`Alert`) have a kind. The desktop app shows them as notifications: always for the
   input, otherwise at most one of a kind per 10 minutes (an hour for silence and the clock). The
   tray tooltip follows only the input. Those raised before the app can show them are kept until then.
