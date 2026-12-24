@@ -478,7 +478,8 @@ impl Engine {
                 let tags = Tags { title: "Qsorder Contest Recording", artist: DEFAULT_ARTIST, album: "", year: &year };
                 match Mp3::create(&path, rate, cfg.rate, Channels::Stereo, &tags) {
                     Ok(mp3) => {
-                        let text = format!("continuous: recording {}", path.display());
+                        let shown = path.strip_prefix(&cfg.dir).unwrap_or(&path);
+                        let text = format!("continuous: recording {}", shown.display());
                         let clip = Clip {
                             call: "CONTINUOUS".into(),
                             band: String::new(),

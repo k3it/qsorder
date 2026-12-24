@@ -5,7 +5,7 @@ mod support;
 use qsorder::{
     audio::Capture,
     config::Store,
-    engine::Engine,
+    engine::{Engine, Level},
     ring::Ring,
     upload::{Options, Timing, Uploader},
     web::Gui,
@@ -22,6 +22,7 @@ use tiny_http::Server;
 
 struct Setup {
     dir: PathBuf,
+    engine: Arc<Engine>,
     url: String,
     uploader: Arc<Uploader>,
     server: FakeServer,
@@ -50,12 +51,12 @@ fn setup(name: &str) -> Setup {
     let uploader = Uploader::spawn(Arc::clone(&engine), &file, opts).unwrap();
     let (tx, rx) = mpsc::channel();
     let capture = Capture { tx, device: Arc::new(Mutex::new("test input".into())) };
-    let gui = Gui::new(engine, capture, store, Some(Arc::clone(&uploader)));
+    let gui = Gui::new(Arc::clone(&engine), capture, store, Some(Arc::clone(&uploader)));
     let http = Server::http("127.0.0.1:0").unwrap();
     let url = format!("http://{}", http.server_addr().to_ip().unwrap());
     thread::spawn(move || gui.serve(http));
     let agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
-    Setup { dir, url, uploader, server, agent, _rx: rx }
+    Setup { dir, engine, url, uploader, server, agent, _rx: rx }
 }
 
 impl Setup {
@@ -71,6 +72,12 @@ impl Setup {
 
     fn status(&self) -> Value {
         serde_json::from_str(&self.get("/api/status")).unwrap()
+    }
+
+    /// What another computer with the secret link gets.
+    fn remote(&self, path: &str) -> Value {
+        let r = self.agent.get(format!("{}{path}?key=remotekey123", self.url)).header("X-Forwarded-For", "192.0.2.7");
+        serde_json::from_str(&r.call().unwrap().body_mut().read_to_string().unwrap()).unwrap()
     }
 }
 
@@ -164,12 +171,29 @@ fn other_computers_cannot_act() {
         assert_eq!(r.status().as_u16(), 403, "{action}");
     }
     // They may watch: the sharing light and the count, nothing about the account.
-    let r = s.agent.get(format!("{}/api/status?key=remotekey123", s.url)).header("X-Forwarded-For", "192.0.2.7").call();
-    let body: Value = serde_json::from_str(&r.unwrap().body_mut().read_to_string().unwrap()).unwrap();
-    assert_eq!(body["upload"], json!({ "enabled": false, "light": "off", "shared": 0 }));
+    assert_eq!(s.remote("/api/status")["upload"], json!({ "enabled": false, "light": "off", "shared": 0 }));
     assert_eq!(s.status()["upload"]["light"], "off", "this computer sees it all");
     assert!(s.status()["upload"]["limits"].is_null());
     assert!(s.server.state().seen.is_empty(), "nothing reached the site");
+}
+
+#[test]
+fn other_computers_see_no_folders_and_no_settings() {
+    let s = setup("folders");
+    s.post("/api/upload/enable", json!({}));
+    s.engine.log(Level::Error, format!("could not write {}: disk full", s.dir.join("rec").display()), None);
+    s.engine.log(Level::Warn, format!("old file is {}", s.dir.join("config.json").display()), None);
+    let folder = s.dir.to_string_lossy();
+    // Windows paths have their backslashes doubled in JSON.
+    let folder = serde_json::to_string(&folder).unwrap().trim_matches('"').to_owned();
+
+    assert!(s.status()["events"].to_string().contains(&folder), "this computer sees them");
+    let events = s.remote("/api/status")["events"].to_string();
+    assert!(!events.contains(&folder), "{events}");
+    assert!(events.contains("could not write …: disk full") && events.contains("old file is …"), "{events}");
+
+    let config = s.remote("/api/config");
+    assert_eq!(config, json!({ "config": { "port": 12060 }, "defaults": {}, "locked": [] }));
 }
 
 #[test]

@@ -5,7 +5,7 @@
 use crate::{
     audio::{self, Capture, Msg},
     config::{Config, Store},
-    engine::{Engine, lock},
+    engine::{Engine, Event, lock},
     live,
     ring::Frame,
     update::{self, Updates},
@@ -18,7 +18,7 @@ use std::{
     fs::File,
     io::{Cursor, Read, Seek, SeekFrom, Write},
     net::{IpAddr, UdpSocket},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -174,6 +174,7 @@ impl Gui {
                     let ring = lock(&self.engine.ring);
                     ring.level(ring.rate() as u64 / 10)
                 };
+                let events = self.engine.events_since(number("since"));
                 req.respond(json_response(&json!({
                     "boot": self.boot,
                     "version": env!("CARGO_PKG_VERSION"),
@@ -190,7 +191,7 @@ impl Gui {
                     "pending": self.engine.pending(),
                     "restarting": self.restarting.load(Ordering::SeqCst),
                     "exiting": self.exiting.load(Ordering::SeqCst),
-                    "events": self.engine.events_since(number("since")),
+                    "events": if remote { self.without_folders(events) } else { events },
                     "upload": self.uploader.as_ref().map(|u| {
                         let s = u.status();
                         // Other computers see the sharing light and the count, not the account.
@@ -220,13 +221,12 @@ impl Gui {
                 req.respond(typed(Response::from_data(body), "application/octet-stream"))
             }
             (false, "/api/inputs") => req.respond(json_response(&audio::inputs())),
-            (false, "/api/config") => {
-                let mut c = self.config();
-                if remote {
-                    c["config"]["remote_key"] = "".into();
-                }
-                req.respond(json_response(&c))
+            // Other computers get only what their page shows: no folders, no secret link.
+            (false, "/api/config") if remote => {
+                let port = self.engine.cfg().port;
+                req.respond(json_response(&json!({ "config": { "port": port }, "defaults": {}, "locked": [] })))
             }
+            (false, "/api/config") => req.respond(json_response(&self.config())),
             (false, "/live") => self.live(req),
             (true, "/api/config") => {
                 let body = read_body(&mut req)?;
@@ -326,6 +326,23 @@ impl Gui {
             "file": self.store.file,
             "dir": std::path::absolute(&cfg.dir).unwrap_or(cfg.dir.clone()),
         })
+    }
+
+    /// The log as other computers see it: this computer's folders (which often hold the owner's
+    /// name) shortened to `…`.
+    fn without_folders(&self, mut events: Vec<Event>) -> Vec<Event> {
+        let cfg = self.engine.cfg();
+        let known = [std::path::absolute(&cfg.dir).ok(), self.store.file.parent().map(Into::into), dirs::home_dir()];
+        let mut folders: Vec<PathBuf> =
+            known.into_iter().flatten().chain([cfg.dir]).chain(cfg.upload_folders).collect();
+        folders.retain(|d| d.is_absolute() && d.parent().is_some());
+        folders.sort_by_key(|d| std::cmp::Reverse(d.as_os_str().len()));
+        for e in &mut events {
+            for d in &folders {
+                e.text = e.text.replace(&*d.to_string_lossy(), "…");
+            }
+        }
+        events
     }
 
     /// Upload actions from this computer's GUI: the answer, or an HTTP status and message.
