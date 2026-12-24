@@ -14,13 +14,12 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value};
 use std::{
-    net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::PathBuf,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
-use tiny_http::Server;
 
 /// Upload options given on the command line.
 #[derive(Default)]
@@ -182,8 +181,8 @@ pub fn start(
     let updates = Updates::spawn(Arc::clone(&engine));
     let mut gui_url = None;
     if gui {
-        let server = bind_gui(c.gui_port, c.gui_lan, restarted)?;
-        let port = server.server_addr().to_ip().map_or(c.gui_port, |a| a.port());
+        let listener = bind_gui(c.gui_port, c.gui_lan, restarted)?;
+        let port = listener.local_addr()?.port();
         let url = format!("http://127.0.0.1:{port}/");
         s.push(format!("  GUI        {url}"));
         if c.gui_lan {
@@ -200,7 +199,7 @@ pub fn start(
         if let Some(u) = updates {
             gui.updates.set(u).ok();
         }
-        thread::spawn(move || gui.serve(server));
+        thread::spawn(move || gui.serve(&listener));
         gui_url = Some(url);
     } else {
         dir?;
@@ -242,7 +241,7 @@ pub fn udp_port_free_after(port: u16, restarted: bool) -> bool {
 }
 
 /// Binds the GUI port, or one of the next few if it is taken.
-fn bind_gui(port: u16, lan: bool, restarted: bool) -> Result<Server> {
+fn bind_gui(port: u16, lan: bool, restarted: bool) -> Result<TcpListener> {
     let host = if lan { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
     let bind = |p: u16| {
         // Windows lets 0.0.0.0 and 127.0.0.1 share a port, so a second copy could end up behind
@@ -251,7 +250,7 @@ fn bind_gui(port: u16, lan: bool, restarted: bool) -> Result<Server> {
         if TcpStream::connect_timeout(&local, Duration::from_millis(100)).is_ok() {
             return Err(anyhow!("port {p} is in use"));
         }
-        Server::http((host, p)).map_err(|e| anyhow!(e))
+        Ok(TcpListener::bind((host, p))?)
     };
     let mut last = None;
     // After a restart the previous process may need a moment to let go of the port.

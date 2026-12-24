@@ -6,27 +6,26 @@ use crate::{
     audio::{self, Capture, Msg},
     config::{Config, Store},
     engine::{Engine, Event, lock},
+    http::{self, Reply, Request},
     live,
     ring::Frame,
     update::{self, Updates},
     upload::{CodeFail, Uploader},
     waterfall,
 };
-use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::{
     fs::File,
-    io::{Cursor, Read, Seek, SeekFrom, Write},
-    net::{IpAddr, UdpSocket},
+    io::{Seek, SeekFrom},
+    net::{IpAddr, TcpListener, UdpSocket},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 const INDEX: &str = include_str!("../assets/index.html");
 const ICON: &[u8] = include_bytes!("../qsorder.ico");
@@ -40,11 +39,6 @@ pub const RESTARTED: &str = "QSORDER_RESTARTED";
 pub const RESTARTED_IN_TRAY: &str = "tray";
 /// Whether the desktop app's window is hidden; the app keeps it current.
 pub static WINDOW_HIDDEN: AtomicBool = AtomicBool::new(false);
-
-/// Requests handled at once. More are turned away with 503, so a flood of requests cannot
-/// start unlimited threads in the recorder's process.
-const MAX_REQUESTS: usize = 64;
-static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 /// What other computers may fetch (with the key). Everything else is for this computer only.
 const REMOTE_PATHS: [&str; 7] =
@@ -96,41 +90,27 @@ impl Gui {
         })
     }
 
-    /// Serves forever. Each request gets its own thread so a slow audio download never stalls
-    /// the polling.
-    pub fn serve(self: &Arc<Self>, server: Server) {
-        let port = server.server_addr().to_ip().map_or(0, |a| a.port());
+    /// Serves forever.
+    pub fn serve(self: &Arc<Self>, listener: &TcpListener) -> ! {
+        let port = listener.local_addr().map_or(0, |a| a.port());
         let lan = self.started.gui_lan.then(lan_ip).flatten();
         self.lan_url.set(lan.map(|ip| format!("http://{ip}:{port}/"))).ok();
-        for req in server.incoming_requests() {
-            if ACTIVE.fetch_add(1, Ordering::SeqCst) >= MAX_REQUESTS {
-                ACTIVE.fetch_sub(1, Ordering::SeqCst);
-                req.respond(Response::empty(503)).ok();
-                continue;
-            }
-            let me = Arc::clone(self);
-            thread::spawn(move || {
-                me.handle(req, port).unwrap_or_else(|e| log::debug!("web: {e}"));
-                ACTIVE.fetch_sub(1, Ordering::SeqCst);
-            });
-        }
+        let me = Arc::clone(self);
+        http::serve(listener, move |req| me.handle(&req, port))
     }
 
-    fn handle(self: &Arc<Self>, mut req: Request, port: u16) -> std::io::Result<()> {
-        let post = *req.method() == Method::Post;
-        let url = req.url().to_owned();
-        let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+    fn handle(self: &Arc<Self>, req: &Request, port: u16) -> Reply {
+        let post = req.post;
+        let (path, query) = req.url.split_once('?').unwrap_or((&req.url, ""));
         let param = |name| query.split('&').filter_map(|p| p.split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v);
         let number = |name| param(name).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-        // A proxy or tunnel on this computer (forwarding headers) relays other computers.
-        let forwarded = ["X-Forwarded-For", "Forwarded", "X-Real-IP"].iter().any(|h| header(&req, h).is_some());
-        let remote = forwarded || !req.remote_addr().is_some_and(|a| a.ip().is_loopback());
+        let remote = req.remote();
         if !remote {
             // DNS rebinding guard, and custom-header CSRF guard (cross-site pages can't set it without a preflight).
-            if !host_ok(header(&req, "Host"), port, self.started.gui_lan)
-                || (post && header(&req, "X-Qsorder") != Some("1"))
+            if !host_ok(req.header("Host"), port, self.started.gui_lan)
+                || (post && req.header("X-Qsorder") != Some("1"))
             {
-                return req.respond(Response::empty(403));
+                return Reply::empty(403);
             }
         } else {
             // Other computers need the secret link. It works from any host name (DDNS, a public
@@ -138,44 +118,38 @@ impl Gui {
             let key = self.engine.cfg().remote_key;
             let cookie = cookie_name(port);
             let in_url = param("key").is_some_and(|k| same(k, &key));
-            let in_cookie =
-                header(&req, "Cookie").and_then(|c| cookie_value(c, &cookie)).is_some_and(|k| same(k, &key));
+            let in_cookie = req.header("Cookie").and_then(|c| cookie_value(c, &cookie)).is_some_and(|k| same(k, &key));
             if key.is_empty() || !(in_url || in_cookie) {
-                let page = typed(Response::from_string(NO_KEY), "text/html; charset=utf-8");
-                return req.respond(page.with_status_code(403));
+                return Reply::data("text/html; charset=utf-8", NO_KEY.as_bytes()).status(403);
             }
             if post {
-                return req
-                    .respond(Response::from_string("only possible on the recording computer").with_status_code(403));
+                return Reply::text(403, "only possible on the recording computer");
             }
             if !(REMOTE_PATHS.contains(&path) || path.starts_with("/clip/")) {
-                return req.respond(Response::empty(403));
+                return Reply::empty(403);
             }
             if in_url && path == "/" {
                 // Keep the key in a cookie and take it out of the address bar.
                 let set = format!("{cookie}={key}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax");
-                let resp =
-                    Response::empty(303).with_header(field("Location", "/")).with_header(field("Set-Cookie", &set));
-                return req.respond(resp);
+                return Reply::empty(303).header("Location", "/").header("Set-Cookie", set);
             }
         }
         match (post, path) {
             (false, "/") => {
                 // Never inside another site's frame, where a hidden page could steer clicks.
-                let page = typed(Response::from_string(INDEX), "text/html; charset=utf-8")
-                    .with_header(field("X-Frame-Options", "DENY"))
-                    .with_header(field("Content-Security-Policy", "frame-ancestors 'none'"));
-                req.respond(page)
+                Reply::data("text/html; charset=utf-8", INDEX.as_bytes())
+                    .header("X-Frame-Options", "DENY")
+                    .header("Content-Security-Policy", "frame-ancestors 'none'")
             }
-            (false, "/favicon.ico") => req.respond(typed(Response::from_data(ICON), "image/x-icon")),
-            (false, "/qsorder-mark.png") => req.respond(typed(Response::from_data(MARK), "image/png")),
+            (false, "/favicon.ico") => Reply::data("image/x-icon", ICON),
+            (false, "/qsorder-mark.png") => Reply::data("image/png", MARK),
             (false, "/api/status") => {
                 let level_db = {
                     let ring = lock(&self.engine.ring);
                     ring.level(ring.rate() as u64 / 10)
                 };
                 let events = self.engine.events_since(number("since"));
-                req.respond(json_response(&json!({
+                Reply::json(&json!({
                     "boot": self.boot,
                     "version": env!("CARGO_PKG_VERSION"),
                     "local_url": format!("http://127.0.0.1:{port}/"),
@@ -202,7 +176,7 @@ impl Gui {
                         }
                     }),
                     "upload_states": self.upload_states(),
-                })))
+                }))
             }
             (false, "/api/waterfall") => {
                 let pick: fn(&Frame) -> f32 = match param("ch") {
@@ -218,45 +192,40 @@ impl Gui {
                 body.extend((c.bins as u32).to_le_bytes());
                 body.extend(c.bin_hz.to_le_bytes());
                 body.extend(c.data);
-                req.respond(typed(Response::from_data(body), "application/octet-stream"))
+                Reply::data("application/octet-stream", body)
             }
-            (false, "/api/inputs") => req.respond(json_response(&audio::inputs())),
+            (false, "/api/inputs") => Reply::json(&audio::inputs()),
             // Other computers get only what their page shows: no folders, no secret link.
             (false, "/api/config") if remote => {
                 let port = self.engine.cfg().port;
-                req.respond(json_response(&json!({ "config": { "port": port }, "defaults": {}, "locked": [] })))
+                Reply::json(&json!({ "config": { "port": port }, "defaults": {}, "locked": [] }))
             }
-            (false, "/api/config") => req.respond(json_response(&self.config())),
-            (false, "/live") => self.live(req),
-            (true, "/api/config") => {
-                let body = read_body(&mut req)?;
-                match self.update(&body) {
-                    Ok(()) => req.respond(json_response(&self.config())),
-                    Err(e) => req.respond(Response::from_string(format!("{e:#}")).with_status_code(400)),
-                }
-            }
+            (false, "/api/config") => Reply::json(&self.config()),
+            (false, "/live") => self.live(),
+            (true, "/api/config") => match self.update(&req.body) {
+                Ok(()) => Reply::json(&self.config()),
+                Err(e) => Reply::text(400, format!("{e:#}")),
+            },
             (true, p) if p.starts_with("/api/upload/") => {
                 let Some(u) = self.uploader.clone() else {
-                    let text = "uploads are not possible this run, see the log";
-                    return req.respond(Response::from_string(text).with_status_code(503));
+                    return Reply::text(503, "uploads are not possible this run, see the log");
                 };
-                let body: Value = serde_json::from_str(&read_body(&mut req)?).unwrap_or_default();
-                let answer = self.upload_action(&u, &p["/api/upload/".len()..], &body);
-                match answer {
-                    Ok(v) => req.respond(json_response(&v)),
-                    Err((status, text)) => req.respond(Response::from_string(text).with_status_code(status)),
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                match self.upload_action(&u, &p["/api/upload/".len()..], &body) {
+                    Ok(v) => Reply::json(&v),
+                    Err((status, text)) => Reply::text(status, text),
                 }
             }
             (true, "/api/record") => {
                 self.engine.record_now();
-                req.respond(Response::empty(204))
+                Reply::empty(204)
             }
             (true, "/api/browse") => {
                 // Opens a native folder picker on this machine (remote POSTs are refused above).
                 let start = self.engine.cfg().dir.to_string_lossy().into_owned();
                 match pick_folder(&start) {
-                    Some(dir) => req.respond(json_response(&json!({ "dir": dir }))),
-                    None => req.respond(Response::empty(204)), // cancelled, or no picker available
+                    Some(dir) => Reply::json(&json!({ "dir": dir })),
+                    None => Reply::empty(204), // cancelled, or no picker available
                 }
             }
             (true, "/api/exit") => {
@@ -267,45 +236,36 @@ impl Gui {
                         std::process::exit(0);
                     });
                 }
-                req.respond(Response::empty(204))
+                Reply::empty(204)
             }
             (true, "/api/restart") => {
                 if !self.restarting.swap(true, Ordering::SeqCst) {
                     let me = Arc::clone(self);
                     thread::spawn(move || me.restart());
                 }
-                req.respond(Response::empty(204))
+                Reply::empty(204)
             }
             (false, p) if p.starts_with("/clip/") => {
                 let file = p["/clip/".len()..].parse().ok().and_then(|id| self.engine.clip_file(id));
-                match file {
-                    Some(f) => send_audio(req, &f),
-                    None => req.respond(Response::empty(404)),
-                }
+                file.and_then(|f| audio_reply(req, &f).ok()).unwrap_or_else(|| Reply::empty(404))
             }
-            _ => req.respond(Response::empty(404)),
+            _ => Reply::empty(404),
         }
     }
 
     /// Streams live audio (see `live`) until the listener leaves.
-    fn live(self: &Arc<Self>, req: Request) -> std::io::Result<()> {
-        let Some(_slot) = live::Slot::take() else {
-            return req.respond(Response::from_string("too many listeners, try again later").with_status_code(503));
+    fn live(self: &Arc<Self>) -> Reply {
+        let Some(slot) = live::Slot::take() else {
+            return Reply::text(503, "too many listeners, try again later");
         };
-        let stream = match live::Live::new(Arc::clone(&self.engine)) {
-            Ok(s) => s,
-            Err(e) => return req.respond(Response::from_string(format!("{e:#}")).with_status_code(500)),
-        };
-        // Straight to the socket, flushed every 20 ms: tiny_http's chunked responses would hold
-        // back 8 kB (two seconds of audio).
-        let mut out = req.into_writer();
-        write!(
-            out,
-            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-store\r\n\
-             X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-            live::CONTENT_TYPE
-        )?;
-        stream.run(&mut out)
+        match live::Live::new(Arc::clone(&self.engine)) {
+            Ok(stream) => Reply::stream(live::CONTENT_TYPE, move |out| {
+                let _slot = slot;
+                stream.run(out)
+            })
+            .header("X-Content-Type-Options", "nosniff"),
+            Err(e) => Reply::text(500, format!("{e:#}")),
+        }
     }
 
     /// A newer release to tell the user about, and where to get it.
@@ -403,8 +363,8 @@ impl Gui {
         clips.into_iter().filter_map(|(id, path)| Some((id.to_string(), json!(u.state_of(&path)?)))).collect()
     }
 
-    fn update(&self, body: &str) -> anyhow::Result<()> {
-        let patch: Map<String, Value> = serde_json::from_str(body)?;
+    fn update(&self, body: &[u8]) -> anyhow::Result<()> {
+        let patch: Map<String, Value> = serde_json::from_slice(body)?;
         // Uploaded clips are public: uploads are turned on through their own confirmation.
         anyhow::ensure!(!patch.contains_key("upload_consent"), "uploads are turned on in the Upload section");
         self.apply(&patch)
@@ -540,47 +500,18 @@ fn pick_folder(start: &str) -> Option<String> {
     None
 }
 
-/// A request body, up to 64 kB.
-fn read_body(req: &mut Request) -> std::io::Result<String> {
-    let mut body = String::new();
-    req.as_reader().take(65536).read_to_string(&mut body)?;
-    Ok(body)
-}
-
-fn header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
-    req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str())
-}
-
-fn field(name: &str, value: &str) -> Header {
-    Header::from_bytes(name, value).expect("valid header")
-}
-
-fn typed<R: Read>(resp: Response<R>, mime: &str) -> Response<R> {
-    resp.with_header(field("Content-Type", mime)).with_header(field("Cache-Control", "no-store"))
-}
-
-fn json_response(v: &impl Serialize) -> Response<Cursor<Vec<u8>>> {
-    typed(Response::from_data(serde_json::to_vec(v).unwrap_or_default()), "application/json")
-}
-
-/// Sends an MP3, honouring `Range` so the player can seek.
-fn send_audio(req: Request, path: &Path) -> std::io::Result<()> {
-    let Ok(mut file) = File::open(path) else {
-        return req.respond(Response::empty(404));
-    };
+/// An MP3, honouring `Range` so the player can seek.
+fn audio_reply(req: &Request, path: &Path) -> std::io::Result<Reply> {
+    let mut file = File::open(path)?;
     let len = file.metadata()?.len();
-    let range = header(&req, "Range").and_then(|r| parse_range(r, len));
+    let range = req.header("Range").and_then(|r| parse_range(r, len));
     let (from, to) = range.unwrap_or((0, len));
     file.seek(SeekFrom::Start(from))?;
-    let status = StatusCode(if range.is_some() { 206 } else { 200 });
-    let body = file.take(to - from);
-    let mut resp = typed(Response::new(status, Vec::new(), body, Some((to - from) as usize), None), "audio/mpeg")
-        .with_header(field("Accept-Ranges", "bytes"))
-        .with_chunked_threshold(usize::MAX); // always send Content-Length
-    if range.is_some() {
-        resp = resp.with_header(field("Content-Range", &format!("bytes {from}-{}/{len}", to - 1)));
-    }
-    req.respond(resp)
+    let reply = Reply::file("audio/mpeg", file, to - from).header("Accept-Ranges", "bytes");
+    Ok(match range {
+        Some(_) => reply.status(206).header("Content-Range", format!("bytes {from}-{}/{len}", to - 1)),
+        None => reply,
+    })
 }
 
 /// Parses a single `bytes=a-b`, `a-` or `-n` range into `[from, to)`. Anything else means the whole file.

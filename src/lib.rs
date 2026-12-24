@@ -8,6 +8,7 @@ pub mod encode;
 pub mod engine;
 pub mod files;
 pub mod hotkey;
+pub mod http;
 pub mod live;
 pub mod n1mm;
 pub mod ring;

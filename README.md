@@ -128,9 +128,9 @@ the secret link with your public address or DDNS name. Know what that means:
   such as on public Wi-Fi, can see the key and hear the audio.
 - Anyone who has the link can listen, see the log and download this session's recordings. If the
   link leaks, make a new one (**New link** in Config).
-- Without the key, visitors get a "secret link needed" page and nothing else. Even so, the built-in
-  web server is small, and a determined attacker can tie it up with a flood of connections. That
-  could disturb recording on that computer. Turn remote access off when nobody needs it.
+- Without the key, visitors get a "secret link needed" page and nothing else. A determined attacker
+  can still keep other listeners out with a flood of connections. Their number is limited, so
+  recording and the GUI on that computer go on. Turn remote access off when nobody needs it.
 
 To work on the GUI without a radio: `cargo run --example gui_demo`.
 

@@ -5,20 +5,20 @@ mod support;
 use qsorder::{
     audio::Capture,
     config::Store,
-    engine::{Engine, Level},
+    engine::{Clip, Engine, Level},
     ring::Ring,
     upload::{Options, Timing, Uploader},
     web::Gui,
 };
 use serde_json::{Map, Value, json};
 use std::{
+    net::TcpListener,
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
 use support::fake_server::FakeServer;
-use tiny_http::Server;
 
 struct Setup {
     dir: PathBuf,
@@ -52,9 +52,9 @@ fn setup(name: &str) -> Setup {
     let (tx, rx) = mpsc::channel();
     let capture = Capture { tx, device: Arc::new(Mutex::new("test input".into())) };
     let gui = Gui::new(Arc::clone(&engine), capture, store, Some(Arc::clone(&uploader)));
-    let http = Server::http("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", http.server_addr().to_ip().unwrap());
-    thread::spawn(move || gui.serve(http));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || gui.serve(&listener));
     let agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
     Setup { dir, engine, url, uploader, server, agent, _rx: rx }
 }
@@ -194,6 +194,34 @@ fn other_computers_see_no_folders_and_no_settings() {
 
     let config = s.remote("/api/config");
     assert_eq!(config, json!({ "config": { "port": 12060 }, "defaults": {}, "locked": [] }));
+}
+
+#[test]
+fn a_player_can_seek_in_a_recording() {
+    let s = setup("seek");
+    let path = s.dir.join("a.mp3");
+    std::fs::write(&path, "0123456789").unwrap();
+    let word = String::new;
+    let (call, band, mode, contest) = ("DL1ABC".into(), word(), word(), word());
+    s.engine.log(
+        Level::Info,
+        "saved".into(),
+        Some(Clip { call, band, mode, contest, secs: Some(1.0), peak_db: Some(0.0), path }),
+    );
+    let id = s.engine.events_since(0)[0].id;
+    let get = |range: &str| {
+        let mut r = s.agent.get(format!("{}/clip/{id}", s.url)).header("Range", range).call().unwrap();
+        let part = r.headers().get("Content-Range").map(|v| v.to_str().unwrap().to_owned()).unwrap_or_default();
+        assert_eq!(r.headers()["Content-Type"], "audio/mpeg");
+        (r.status().as_u16(), part, r.body_mut().read_to_string().unwrap())
+    };
+    let part = |status, range: &str, text: &str| (status, range.to_owned(), text.to_owned());
+    assert_eq!(get("bytes=0-"), part(206, "bytes 0-9/10", "0123456789"));
+    assert_eq!(get("bytes=2-4"), part(206, "bytes 2-4/10", "234"));
+    assert_eq!(get("bytes=-3"), part(206, "bytes 7-9/10", "789"));
+    assert_eq!(get("bytes=50-"), part(200, "", "0123456789"));
+    let r = s.agent.get(format!("{}/clip/{}", s.url, id + 1)).call().unwrap();
+    assert_eq!(r.status().as_u16(), 404);
 }
 
 #[test]

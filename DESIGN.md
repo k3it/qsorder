@@ -11,8 +11,9 @@ opt-in uploader to qsorder.hamradiomap.com.
 | Encoding | `mp3lame-encoder` 0.2 (LAME 3.100 linked in), 32 kbps CBR | no external lame.exe; keeps .mp3 output for N1MM playback |
 | Sample rate | capture at the device rate (any sample format converted to i16); LAME resamples to `-R` (11025) | no resampler code, 2.x file sizes |
 | N1MM packets | `roxmltree`; a contact needs call, my call, band, mode and a timestamp (as in 2.x). Edits, deletes, lookups, scores, spots and contacts relayed by another networked computer (`IsOriginal` false) are ignored | only new QSOs logged at this station trigger; TR4W-style look-alikes work |
-| GUI | local web page (`tiny_http`, polling JSON) on 127.0.0.1, Host check + `X-Qsorder` header on POSTs; `gui_lan` binds 0.0.0.0. Other computers (or anything relayed by a local proxy) need the secret key (`?key=`, then a cookie), may only GET a short list of paths, and never POST; at most 64 requests at once |
-| Live listening | `src/live.rs`: Opus (libopus via `opusic-c`, 24/32 kbps, 20 ms) in a WebM stream written straight to the socket; the page plays it with Media Source Extensions, which work on plain HTTP (WebCodecs needs HTTPS); about 0.3 s behind; 10 listeners at most | no GUI toolkit; any OS browser; the Tauri app (`src-tauri/`) shows the same page in its own window |
+| GUI | local web page (polling JSON) on 127.0.0.1, Host check + `X-Qsorder` header on POSTs; `gui_lan` binds 0.0.0.0. Other computers (or anything relayed by a local proxy) need the secret key (`?key=`, then a cookie), may only GET a short list of paths, and never POST | no GUI toolkit; any OS browser; the Tauri app (`src-tauri/`) shows the same page in its own window |
+| Web server | our own (`src/http.rs`, on std and `httparse`): a thread per connection, at most 100 for this computer and 100 for others; limits on the size and the time of a request, and on the time a client takes nothing; goes on after an accept error | it runs in the recorder's process and may face the internet, so a flood, a stalled client or a lack of file handles must not stop the recording or lock out the local GUI |
+| Live listening | `src/live.rs`: Opus (libopus via `opusic-c`, 24/32 kbps, 20 ms) in a WebM stream written straight to the socket; the page plays it with Media Source Extensions, which work on plain HTTP (WebCodecs needs HTTPS); about 0.3 s behind; 10 listeners at most; ends after 5 s without audio, so that a listener who left is noticed | any current browser plays it, and a slow link is enough |
 | Hotkey | `global-hotkey` (default feature); Windows thread with its own message loop, Linux X11; not macOS | macOS needs the main-thread run loop |
 | CLI | `clap` derive, same short flags as 2.x where meaning is unchanged | migration is easy for users |
 | Release | static C runtime on Windows; universal (arm64 + x86_64) macOS binary | runs without the VC++ redistributable, and on Intel Macs |
@@ -140,7 +141,8 @@ src/encode.rs   MP3 writer (+ channel selection)
 src/engine.rs   QSO filters and scheduling, hotkey/record-now, continuous writer, shutdown
 src/config.rs   settings: defaults < config file < command line
 src/waterfall.rs  spectrogram columns for the GUI
-src/web.rs      local GUI server;  assets/index.html
+src/web.rs      local GUI: pages, API, access rules;  assets/index.html
+src/http.rs     the web server under it: connections, limits, HTTP/1.1
 src/hotkey.rs   global Ctrl+Alt+<key>
 src/update.rs   daily look for a newer GitHub release (not in Store copies)
 src/upload/     uploader thread (mod.rs), API client, queue, name check, key file, backfill

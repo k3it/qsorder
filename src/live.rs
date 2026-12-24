@@ -17,7 +17,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Most listeners at once: each one costs an encoder, a thread and upload bandwidth.
@@ -31,6 +31,9 @@ const START_MS: u64 = 100;
 /// A listener this far behind (a slow connection) skips ahead to stay live.
 const MAX_BEHIND_MS: u64 = 1000;
 const PACKET_MS: u64 = 20;
+/// A stream ends when the input gives no audio for this long: with nothing to send, nobody would
+/// notice that the listener left. The page connects again.
+const NO_AUDIO: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 5000 });
 
 pub const CONTENT_TYPE: &str = "audio/webm";
 
@@ -108,13 +111,14 @@ impl Live {
         })
     }
 
-    /// Sends the stream to `out` until writing fails (the listener left) or the audio input
-    /// changes rate (the page then reconnects).
+    /// Sends the stream to `out` until writing fails (the listener left), or the audio input
+    /// stops or changes its rate (the page then reconnects).
     pub fn run(mut self, out: &mut impl Write) -> io::Result<()> {
         // The encoder's look-ahead, in the 48 kHz samples OpusHead counts.
         let pre_skip = (self.enc.get_look_ahead().unwrap_or(0) as u64 * 48000 / self.rate as u64) as u16;
         out.write_all(&webm::header(self.rate, self.channels as u8, pre_skip))?;
         out.flush()?;
+        let mut heard = Instant::now();
         loop {
             thread::sleep(Duration::from_millis(PACKET_MS));
             let frames = {
@@ -129,6 +133,11 @@ impl Live {
                 }
                 ring.read(self.cursor, written)
             };
+            if !frames.is_empty() {
+                heard = Instant::now();
+            } else if heard.elapsed() > NO_AUDIO {
+                return Ok(());
+            }
             self.cursor += frames.len() as u64;
             let packets = self.encode(&frames).map_err(io::Error::other)?;
             if !packets.is_empty() {
@@ -343,6 +352,16 @@ mod tests {
             let bytes: usize = packets.iter().map(Vec::len).sum();
             assert!((1500..6000).contains(&bytes), "{bytes} bytes");
         }
+    }
+
+    #[test]
+    fn a_stream_without_audio_ends() {
+        let ring = Arc::new(std::sync::Mutex::new(crate::ring::Ring::new(48000, 5)));
+        lock(&ring).push([[0; 2]; 4800], chrono::Utc::now());
+        let live = Live::new(Engine::new(crate::config::Config::default(), ring)).unwrap();
+        let mut out = Vec::new();
+        live.run(&mut out).unwrap();
+        assert!(out.windows(4).any(|w| w == [0x1F, 0x43, 0xB6, 0x75]), "the audio before the end was sent");
     }
 
     #[test]
