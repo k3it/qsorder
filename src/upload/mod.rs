@@ -1,4 +1,4 @@
-//! Uploading QSO clips to qsorder.hamradiomap.com, where anyone can find them by either callsign.
+//! Uploading QSO clips to qsorder.hamradiomap.com, where anyone can find them by the DX callsign.
 //!
 //! Each QSO clip goes into a durable queue first (`queue`). One background thread watches the
 //! settings and the site, and hands jobs to upload streams: one stream per logical CPU, or one

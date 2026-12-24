@@ -58,7 +58,7 @@ struct Args {
     /// Port of the local web GUI [default: 8873].
     #[arg(long)]
     gui_port: Option<u16>,
-    /// Let other computers on the network open the GUI, to watch and play recordings only (no password).
+    /// Let other computers open the GUI with its secret link, to watch and play recordings only.
     #[arg(long)]
     gui_lan: bool,
     /// Config file [default: qsorder/config.json in the user's application data folder].
@@ -67,7 +67,7 @@ struct Args {
     /// Write a debug log to qsorder-debug-log.txt, next to the config file.
     #[arg(short = 'D', long)]
     debug: bool,
-    /// Upload each QSO clip to qsorder.hamradiomap.com, where anyone can find it by either callsign.
+    /// Upload each QSO clip to qsorder.hamradiomap.com, where anyone can find it by the DX callsign.
     #[arg(long)]
     upload: bool,
     /// Cap the upload speed, in kbit/s (for shared links) [default: no cap].
