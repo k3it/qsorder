@@ -10,31 +10,29 @@
 [![codecov](https://codecov.io/gh/k3it/qsorder/branch/master/graph/badge.svg)](https://codecov.io/gh/k3it/qsorder)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 
-Contest QSO audio recorder for **N1MM Logger+** (and TR4W). A single small executable for
-Windows, Linux and macOS — no `lame.exe` and no Python — with a built-in local web GUI.
+Contest QSO audio recorder for **N1MM Logger+** (also TR4W, and similar). A small executable for
+Windows, Linux and macOS.  Rust programming language has replaced the original Python based prototype.  
 
-qsorder keeps a rolling buffer of your receiver audio and listens for the "Contact" UDP
-broadcasts N1MM sends when you log a QSO. Each broadcast triggers an MP3 clip cut around
-**N1MM's own QSO timestamp**, so the audio lines up with the log entry. File and folder names
-match the 2.x version, so playback from the N1MM+ log window keeps working.
+qsorder keeps a ring buffer of the TRX audio and listens for the "Contact" UDP
+broadcasts N1MM sends when you log a QSO. Each N1MM Logger contact triggers an MP3 clip cut around
+**logged QSO's timestamp**.  The ring buffer allows capture of the pre- and post-roll delay to include the full QSO in the "clip" .  
+This idea was borrowed from the TV/Radio industry "blip button" implementation for live broadcasts (see https://en.wikipedia.org/wiki/Broadcast_delay).   
 
 ## Install
 
-Download it from [Releases](https://github.com/k3it/qsorder/releases). There are two versions of the
-same recorder:
+Download it from [Releases](https://github.com/k3it/qsorder/releases). 
 
-- The **desktop app** (recommended): an installer for Windows (`-setup.exe` or `.msi`), macOS (`.dmg`,
+- The **desktop app** (recommended) installer for Windows (`-setup.exe` or `.msi`), macOS (`.dmg`,
   Apple Silicon) or Linux (`.deb`, `.AppImage`). See [Desktop app](#desktop-app).
-- The **console program**: one executable in a `.zip`, with the command-line options below. The macOS
-  one runs on both Apple Silicon and Intel Macs.
+- The portable **console program**: one executable in a `.zip`, with the command-line options below.
 
-`SHA256SUMS.txt` lets you verify the download. No Visual C++ runtime is needed on Windows. You can
+  The installer packages make it easier to upgrade to the new versions.
+
+`SHA256SUMS.txt` has the signatures to verify the download. You can
 also [build from source](#building-from-source).
 
-**New versions.** Once a day qsorder asks GitHub for the latest release, and shows a link at the top
-of the window when it is newer than yours. It downloads and installs nothing by itself. Turn it off
-with **New versions** in Config. A copy from the Microsoft Store does not ask, because the Store
-updates it.
+**New versions.** Starting with 4.1.228 once a day qsorder asks GitHub for the latest release, and shows a link at the top
+of the window when it is newer than yours. It does not download or upgrade anything by itself. 
 
 ## Usage
 
@@ -78,24 +76,23 @@ call lookups, score reports and spots never trigger a recording. Pressing the ho
 (default Ctrl+Alt+O) saves the current buffer immediately into `AUDIO_<year>/` — use it whenever
 you hear something interesting, even when N1MM is not running.
 
-### Sample rate
+### Sampling rate
 
-Keep the default 11025 Hz. It records audio up to 5.5 kHz, while radio filters usually pass 3 kHz or
+Keep the default 11025 Hz. It records audio up to 5.5 kHz, while the filters usually pass 3 kHz or
 less, and 500 Hz or less on CW. The extra room is for the local operator's voice, which can be a
-little wider than the DX station's. A higher rate adds nothing from the radio, and because the MP3
-bitrate is fixed at 32 kbps, it spreads the same bits thinner and can make clips sound worse.
+little wider than the DX station's. Setting a higher sampling rate will probably only raise the noise floor and make the files bigger.
 
 ## Web GUI
 
 qsorder always runs a console and serves a local web GUI at `http://127.0.0.1:8873`, printing the
 clickable link at startup and opening it as a tab in your default browser. Closing the tab does not
-stop the recorder; closing the console window or pressing Ctrl+C does. Clips still waiting for
-their post-roll are then saved with the audio captured so far, and the hourly file is closed
+stop the recorder; closing the console window or pressing Ctrl+C does. Recordings still waiting for
+the post-roll are then saved with the audio captured so far, and the hourly file is closed
 properly. Set `--gui-port 0` to turn the GUI off.
 
-- The main view: a live waterfall of the input (time runs left to right, pitch bottom to top,
-  up to half the MP3 sample rate) on which CW can be read by eye, the input device, **Snap buffer**,
-  a player for this session's recordings, and the log. Clips that look silent are flagged.
+- The main view: a waterfall of the input (time runs left to right, pitch bottom to top,
+  up to half the sampling rate rate).  This is mostly a for monitoring the recording level but sometimes CW can be read by eye, the input device, **Snap buffer**,
+  a player for this session's recordings, and the log. Recordings that look silent are flagged.
 - **Config** (the gear in the top bar): every setting. Most apply as soon as they are saved; the
   hotkey, GUI port, remote access and debug log need a restart, which the GUI offers. It waits for
   unfinished clips first.
