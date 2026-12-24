@@ -5,6 +5,7 @@ pub mod audio;
 pub mod config;
 pub mod encode;
 pub mod engine;
+pub mod files;
 pub mod hotkey;
 pub mod live;
 pub mod n1mm;
