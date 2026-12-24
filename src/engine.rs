@@ -60,6 +60,10 @@ const MAX_EVENTS: usize = 500;
 const CLOCK_SLACK: i64 = 2;
 /// How long shutting down may take when the console is closed (Windows allows about 5 s).
 const QUICK_EXIT: Duration = Duration::from_secs(2);
+/// Seconds until the continuous recording tries again after a failure, longer each time: a full
+/// disk must not fill the log or leave a file for each try.
+const RETRY: [u32; 5] = [2, 5, 10, 30, 60];
+const SECOND: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
 
 /// What is done with a QSO clip once it is written.
 type ClipHook = Box<dyn Fn(&Path) + Send + Sync>;
@@ -87,6 +91,17 @@ pub struct Engine {
     on_qso_clip: OnceLock<ClipHook>,
     /// Called with messages that must not wait until somebody looks at the GUI.
     on_alert: OnceLock<AlertHook>,
+}
+
+/// The hourly file of the continuous recording.
+struct Hourly {
+    mp3: Mp3,
+    path: PathBuf,
+    hour: u32,
+    rate: u32,
+    since: Instant,
+    /// It holds audio, and is listed in the GUI.
+    listed: bool,
 }
 
 /// Locks a mutex even if another thread panicked while holding it.
@@ -433,8 +448,8 @@ impl Engine {
     /// While enabled, records everything into hourly files under `AUDIO_<year>/`. Runs forever.
     pub fn continuous(self: &Arc<Self>) {
         self.continuous_running.store(true, Ordering::SeqCst);
-        let fail = |e: anyhow::Error| self.log(Level::Error, format!("continuous: {e:#}"), None);
-        let mut cur: Option<(Mp3, u32, u32)> = None; // encoder, hour, rate
+        let mut cur: Option<Hourly> = None;
+        let (mut failures, mut retry) = (0, Instant::now()); // in a row, and when to try again
         let (mut ring_id, mut cursor) = {
             let ring = lock(&self.ring);
             (ring.id(), ring.written())
@@ -445,11 +460,14 @@ impl Engine {
                 if self.hold.load(Ordering::SeqCst) && !self.paused.load(Ordering::SeqCst) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(SECOND / 10);
             }
             let (now, cfg) = (Utc::now(), self.cfg());
             let held = self.hold.load(Ordering::SeqCst);
             let on = cfg.continuous && !held;
+            if on && Instant::now() < retry {
+                continue;
+            }
             let (frames, rate, oldest) = {
                 let ring = lock(&self.ring);
                 if ring.id() != ring_id {
@@ -460,54 +478,94 @@ impl Engine {
                 }
                 (ring.read(cursor, ring.written()), ring.rate(), ring.oldest())
             };
-            if oldest > cursor {
-                let lost = (oldest - cursor) as f32 / rate as f32;
-                self.log(Level::Warn, format!("continuous: lost {lost:.1}s of audio"), None);
-            }
-            cursor = cursor.max(oldest) + frames.len() as u64;
-            if let Some((mp3, ..)) = cur.take_if(|(_, h, r)| *h != now.hour() || *r != rate) {
-                mp3.finish().unwrap_or_else(fail);
-            }
-            if on && cur.is_none() {
-                let dir = cfg.dir.join(format!("AUDIO_{}", now.year()));
-                let mut path = dir.join(format!("CONTEST_AUDIO_{}Z.mp3", now.format("%Y%m%d_%H%M")));
-                if path.exists() {
-                    // Restarted within the same minute: don't overwrite the first file.
-                    path = dir.join(format!("CONTEST_AUDIO_{}Z.mp3", now.format("%Y%m%d_%H%M%S")));
-                }
-                let year = now.year().to_string();
-                let tags = Tags { title: "Qsorder Contest Recording", artist: DEFAULT_ARTIST, album: "", year: &year };
-                match Mp3::create(&path, rate, cfg.rate, Channels::Stereo, &tags) {
-                    Ok(mp3) => {
-                        let shown = path.strip_prefix(&cfg.dir).unwrap_or(&path);
-                        let text = format!("continuous: recording {}", shown.display());
-                        let clip = Clip {
-                            call: "CONTINUOUS".into(),
-                            band: String::new(),
-                            mode: String::new(),
-                            contest: String::new(),
-                            secs: None,
-                            peak_db: None,
-                            path,
-                        };
-                        self.log(Level::Info, text, Some(clip));
-                        cur = Some((mp3, now.hour(), rate));
+            match self.write_hourly(&mut cur, on, &frames, rate, now, &cfg) {
+                Ok(()) => {
+                    if oldest > cursor {
+                        let lost = (oldest - cursor) as f32 / rate as f32;
+                        self.log(Level::Warn, format!("continuous: lost {lost:.1}s of audio"), None);
                     }
-                    Err(e) => fail(e),
+                    cursor = cursor.max(oldest) + frames.len() as u64;
+                    if cur.as_ref().is_none_or(|h| h.since.elapsed() > SECOND * 60) {
+                        failures = 0;
+                    }
                 }
-            }
-            if let Some((mp3, ..)) = cur.as_mut()
-                && let Err(e) = mp3.write(&frames)
-            {
-                fail(e);
-                cur = None;
-            }
-            if !on && let Some((mp3, ..)) = cur.take() {
-                mp3.finish().unwrap_or_else(fail);
-                self.log(Level::Info, "continuous: stopped".into(), None);
+                Err(e) if !on => self.log(Level::Error, format!("continuous: {e:#}"), None),
+                // The same audio goes into the next file.
+                Err(e) => {
+                    retry = Instant::now() + SECOND * RETRY[failures.min(RETRY.len() - 1)];
+                    failures += 1;
+                    let text = format!("continuous: NOT recording to {}, trying again: {e:#}", cfg.dir.display());
+                    let file = cur.take();
+                    if failures == 1 {
+                        self.alert(Level::Error, text);
+                    } else if file.as_ref().is_some_and(|h| h.listed) {
+                        self.log(Level::Error, text, None);
+                    }
+                    if let Some(Hourly { mp3, path, listed: false, .. }) = file {
+                        drop(mp3); // closes the file: Windows removes no open ones
+                        std::fs::remove_file(path).ok();
+                    }
+                }
             }
             self.paused.store(held && cur.is_none(), Ordering::SeqCst);
         }
+    }
+
+    /// Adds `frames` to the hourly file `cur`, and begins and ends files as needed.
+    fn write_hourly(
+        &self,
+        cur: &mut Option<Hourly>,
+        on: bool,
+        frames: &[Frame],
+        rate: u32,
+        now: DateTime<Utc>,
+        cfg: &Config,
+    ) -> anyhow::Result<()> {
+        if let Some(h) = cur.take_if(|h| h.hour != now.hour() || h.rate != rate) {
+            h.mp3.finish()?;
+        }
+        if (on || cur.is_some()) && !frames.is_empty() {
+            let h = match cur {
+                Some(h) => h,
+                None => cur.insert(Hourly::create(rate, now, cfg)?),
+            };
+            h.mp3.write(frames)?;
+            if !std::mem::replace(&mut h.listed, true) {
+                let path = h.path.clone();
+                let shown = path.strip_prefix(&cfg.dir).unwrap_or(&path);
+                let text = format!("continuous: recording {}", shown.display());
+                let clip = Clip {
+                    call: "CONTINUOUS".into(),
+                    band: String::new(),
+                    mode: String::new(),
+                    contest: String::new(),
+                    secs: None,
+                    peak_db: None,
+                    path,
+                };
+                self.log(Level::Info, text, Some(clip));
+            }
+        }
+        if !on && let Some(h) = cur.take() {
+            self.log(Level::Info, "continuous: stopped".into(), None);
+            h.mp3.finish()?;
+        }
+        Ok(())
+    }
+}
+
+impl Hourly {
+    fn create(rate: u32, now: DateTime<Utc>, cfg: &Config) -> anyhow::Result<Self> {
+        let dir = cfg.dir.join(format!("AUDIO_{}", now.year()));
+        let mut path = dir.join(format!("CONTEST_AUDIO_{}Z.mp3", now.format("%Y%m%d_%H%M")));
+        if path.exists() {
+            // Restarted within the same minute: don't overwrite the first file.
+            path = dir.join(format!("CONTEST_AUDIO_{}Z.mp3", now.format("%Y%m%d_%H%M%S")));
+        }
+        let year = now.year().to_string();
+        let tags = Tags { title: "Qsorder Contest Recording", artist: DEFAULT_ARTIST, album: "", year: &year };
+        let mp3 = Mp3::create(&path, rate, cfg.rate, Channels::Stereo, &tags)?;
+        Ok(Self { mp3, path, hour: now.hour(), rate, since: Instant::now(), listed: false })
     }
 }
 
@@ -646,6 +704,73 @@ mod tests {
         let saved = |call: &str| texts(&e).into_iter().find(|t| t.contains("saved") && t.contains(call)).unwrap();
         assert!(!saved("RADIO1").contains("SILENT"), "{}", saved("RADIO1"));
         assert!(saved("RADIO2").contains("SILENT? check the input device"), "{}", saved("RADIO2"));
+    }
+
+    /// Runs the continuous recording with audio arriving, until `done` or a time limit.
+    fn run_until(e: &Engine, what: &str, done: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < until, "timed out waiting for {what}: {:?}", texts(e));
+            lock(&e.ring).push((0..80).map(|n| [(n % 20) * 1000; 2]), Utc::now());
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn start_continuous(tmp: &Tmp) -> Arc<Engine> {
+        let cfg = Config { continuous: true, dir: tmp.0.clone(), ..Config::default() };
+        let e = Engine::new(cfg, Arc::new(Mutex::new(Ring::new(8000, 60))));
+        let c = Arc::clone(&e);
+        thread::spawn(move || c.continuous());
+        e
+    }
+
+    #[test]
+    fn continuous_recording_tells_once_about_a_failure_and_comes_back() {
+        let tmp = Tmp::new("hourly");
+        std::fs::create_dir_all(&tmp.0).unwrap();
+        // A file where the folder should be.
+        let year = tmp.0.join(format!("AUDIO_{}", Utc::now().year()));
+        std::fs::write(&year, "x").unwrap();
+        let e = start_continuous(&tmp);
+        let failures = || texts(&e).iter().filter(|t| t.starts_with("continuous: NOT recording to ")).count();
+        run_until(&e, "the failure", || failures() > 0);
+        let t = Instant::now();
+        run_until(&e, "more tries", || t.elapsed() > SECOND * 30);
+        assert_eq!(texts(&e).len(), 1, "{:?}", texts(&e));
+
+        std::fs::remove_file(&year).unwrap();
+        run_until(&e, "the recording", || texts(&e).iter().any(|t| t.starts_with("continuous: recording AUDIO_")));
+        e.shutdown(true);
+        let files: Vec<_> = std::fs::read_dir(&year).unwrap().flatten().collect();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].metadata().unwrap().len() > 100);
+        assert_eq!(texts(&e).last().unwrap(), "continuous: stopped");
+    }
+
+    /// Everything written to /dev/full fails as on a full disk.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_gets_no_empty_hourly_file() {
+        let tmp = Tmp::new("hourly-full");
+        let year = tmp.0.join(format!("AUDIO_{}", Utc::now().year()));
+        std::fs::create_dir_all(&year).unwrap();
+        // Under each name that the recording may choose first.
+        for s in 0..120 {
+            let t = Utc::now() + TimeDelta::seconds(s);
+            for name in ["%Y%m%d_%H%M", "%Y%m%d_%H%M%S"] {
+                let file = year.join(format!("CONTEST_AUDIO_{}Z.mp3", t.format(name)));
+                std::os::unix::fs::symlink("/dev/full", file).ok();
+            }
+        }
+        let links = || std::fs::read_dir(&year).unwrap().flatten().filter(|f| f.path().is_symlink()).count();
+        let before = links();
+        let e = start_continuous(&tmp);
+        run_until(&e, "the failure", || !texts(&e).is_empty());
+        assert!(texts(&e)[0].ends_with("trying again: No space left on device (os error 28)"), "{:?}", texts(&e));
+        run_until(&e, "the empty file to go", || links() < before);
+        // The next try chooses the same name, which is free now.
+        run_until(&e, "the recording", || texts(&e).iter().any(|t| t.starts_with("continuous: recording AUDIO_")));
+        e.shutdown(true);
     }
 
     #[test]

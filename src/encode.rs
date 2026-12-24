@@ -1,7 +1,7 @@
 //! Streaming MP3 writer.
 
-use crate::ring::Frame;
-use anyhow::{Result, anyhow};
+use crate::{files, ring::Frame};
+use anyhow::{Context, Result, anyhow};
 use mp3lame_encoder::{Bitrate, Builder, DualPcm, Encoder, FlushNoGap, Id3Tag, Mode, MonoPcm};
 use std::{fs::File, io::Write, num::NonZeroU32, path::Path};
 
@@ -93,13 +93,19 @@ impl Mp3 {
     }
 }
 
-/// Writes a complete clip in one go.
+/// Writes a complete clip in one go. It gets its name once it is on the disk, so neither a full
+/// disk nor a crash leaves half a recording that looks like a whole one.
 pub fn write_clip(path: &Path, rate: u32, out_rate: u32, ch: Channels, frames: &[Frame], tags: &Tags) -> Result<()> {
-    let mut mp3 = Mp3::create(path, rate, out_rate, ch, tags)?;
-    for chunk in frames.chunks(rate as usize) {
-        mp3.write(chunk)?;
+    let part = path.with_extension("mp3.part");
+    let written = Mp3::create(&part, rate, out_rate, ch, tags).and_then(|mut mp3| {
+        frames.chunks(rate as usize).try_for_each(|chunk| mp3.write(chunk))?;
+        mp3.finish()
+    });
+    if written.is_err() {
+        std::fs::remove_file(&part).ok();
+        return written;
     }
-    mp3.finish()
+    files::rename(&part, path).with_context(|| format!("the recording is in {}", part.display()))
 }
 
 #[cfg(test)]
@@ -127,6 +133,23 @@ mod tests {
             // 1 s at 32 kbps is ~4 kB of audio frames on top of the tag.
             assert!(data.len() > 3000, "{ch:?}: only {} bytes", data.len());
         }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "nothing else is left");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Everything written to /dev/full fails as on a full disk.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_leaves_no_broken_clip() {
+        let dir = std::env::temp_dir().join(format!("qsorder-enc-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("/dev/full", dir.join("a.mp3.part")).unwrap();
+        let tags = Tags { title: "", artist: "", album: "", year: "" };
+        let write = || write_clip(&dir.join("a.mp3"), 8000, 11025, Channels::Stereo, &tone(8000), &tags);
+        let e = format!("{:#}", write().unwrap_err());
+        assert!(e.contains("No space left"), "{e}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        write().unwrap();
         std::fs::remove_dir_all(dir).ok();
     }
 }
