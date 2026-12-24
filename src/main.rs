@@ -3,11 +3,12 @@ use clap::Parser;
 use qsorder::{
     app, audio,
     config::{self, Store},
+    console,
     engine::Level,
     web::RESTARTED,
 };
 use serde_json::{Map, Value};
-use std::{path::PathBuf, sync::Arc, thread};
+use std::{path::PathBuf, sync::Arc, thread, time::Duration};
 
 /// Records N1MM Logger+ contest QSOs: keeps a rolling audio buffer and saves an MP3 around each
 /// logged contact.
@@ -120,6 +121,13 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    let result = run(a);
+    console::flush(Duration::from_secs(1)); // what led to the error, before the error
+    result
+}
+
+/// Records until the program is stopped; returns only when it could not start.
+fn run(a: Args) -> Result<()> {
     let gui = a.gui_port != Some(0);
     let restarted = std::env::var_os(RESTARTED).is_some();
 
@@ -157,11 +165,11 @@ fn main() -> Result<()> {
     };
     let started = app::start(store, gui, restarted, warnings, upload)?;
     let engine = started.engine;
-    for line in started.summary.iter().chain(&notes) {
-        println!("{line}");
+    for line in started.summary.into_iter().chain(notes) {
+        console::line(line);
     }
     if let Ok(Some(f)) = &debug_log {
-        println!("  debug log  {}", f.display());
+        console::line(format!("  debug log  {}", f.display()));
     }
     let e = Arc::clone(&engine);
     if let Err(err) = on_terminate(move || e.shutdown(true)) {
@@ -172,7 +180,7 @@ fn main() -> Result<()> {
     {
         app::open(url);
     }
-    println!();
+    console::line("");
     loop {
         thread::park();
     }

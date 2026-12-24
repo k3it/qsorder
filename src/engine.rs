@@ -2,6 +2,7 @@
 
 use crate::{
     config::Config,
+    console,
     encode::{Channels, DEFAULT_ARTIST, Mp3, Tags, write_clip},
     n1mm::{self, Contact, Dedup},
     ring::{Frame, Ring, peak_db},
@@ -10,7 +11,7 @@ use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::Serialize;
 use std::{
     collections::{HashSet, VecDeque},
-    io::{ErrorKind, Write},
+    io::ErrorKind,
     net::UdpSocket,
     path::{Path, PathBuf},
     sync::{
@@ -180,8 +181,7 @@ impl Engine {
     /// Prints a console line and keeps it for the GUI.
     pub fn log(&self, level: Level, text: String, clip: Option<Clip>) {
         let time = Utc::now().format("%m-%d %H:%M:%S").to_string();
-        // Not println!, which panics (and so aborts) when the console is gone.
-        writeln!(std::io::stdout(), "{time} {text}").ok();
+        console::line(format!("{time} {text}"));
         let mut ev = lock(&self.events);
         if ev.len() == MAX_EVENTS {
             ev.pop_front();
@@ -382,6 +382,7 @@ impl Engine {
         {
             thread::sleep(Duration::from_millis(20));
         }
+        console::flush(Duration::from_millis(300));
     }
 
     /// Carries on after `shutdown` (a restart that failed).

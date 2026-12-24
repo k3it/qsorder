@@ -3,6 +3,7 @@
 pub mod app;
 pub mod audio;
 pub mod config;
+pub mod console;
 pub mod encode;
 pub mod engine;
 pub mod files;

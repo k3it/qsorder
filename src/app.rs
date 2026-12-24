@@ -3,6 +3,7 @@
 use crate::{
     audio,
     config::Store,
+    console,
     engine::{Engine, Level, lock},
     hotkey,
     ring::Ring,
@@ -49,6 +50,7 @@ pub fn init_log(store: &Store, debug: bool) -> Result<Option<PathBuf>, String> {
     // Next to the config file: the current directory may not be writable (often C:\Windows\System32).
     let file = store.file.with_file_name("qsorder-debug-log.txt");
     let mut log = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"));
+    log.target(env_logger::Target::Pipe(Box::new(console::Stderr)));
     let mut result = Ok(None);
     if debug {
         let dir = file.parent().map_or(Ok(()), std::fs::create_dir_all);
@@ -289,7 +291,7 @@ pub fn open(target: &str) {
     };
     if let Err(e) = cmd {
         log::warn!("could not open {target}: {e}");
-        eprintln!("could not open ({e}), go to {target}");
+        console::line(format!("could not open ({e}), go to {target}"));
     }
 }
 
