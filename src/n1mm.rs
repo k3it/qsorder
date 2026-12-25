@@ -33,6 +33,8 @@ pub struct Contact {
     pub time: DateTime<Utc>,
     /// False when another networked N1MM computer relays a contact logged elsewhere.
     pub original: bool,
+    /// Logged while running (calling CQ), or in search and pounce; `None` if the logger does not say.
+    pub run: Option<bool>,
 }
 
 /// N1MM broadcasts that are not new contacts. Some of them (call lookups, score reports)
@@ -72,6 +74,11 @@ pub fn parse(xml: &str, now: DateTime<Utc>) -> Option<Contact> {
         radio: num("radionr"),
         time: parse_time(&get("timestamp"), now)?,
         original: !get("IsOriginal").eq_ignore_ascii_case("false"),
+        run: match get("IsRunQSO").to_ascii_lowercase().as_str() {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        },
     })
 }
 
@@ -148,6 +155,9 @@ mod tests {
         assert_eq!((c.contest.as_str(), c.station, c.radio), ("OKOMDX_DX", 0, 1));
         assert_eq!(c.time, at("2016-04-15T02:47:45Z"));
         assert!(c.original);
+        assert_eq!(c.run, Some(false));
+        let run = |v: &str| parse(&PACKET.replace("<IsRunQSO>0<", &format!("<IsRunQSO>{v}<")), Utc::now()).unwrap().run;
+        assert_eq!((run("1"), run("True"), run("False"), run("")), (Some(true), Some(true), Some(false), None));
         let relayed = parse(&PACKET.replace("<IsOriginal>True", "<IsOriginal>False"), Utc::now()).unwrap();
         assert!(!relayed.original);
     }

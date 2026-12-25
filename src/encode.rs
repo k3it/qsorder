@@ -30,6 +30,8 @@ pub struct Tags<'a> {
     pub artist: &'a str,
     pub album: &'a str,
     pub year: &'a str,
+    /// Running or search and pounce, if known: goes into the comment.
+    pub run: Option<bool>,
 }
 
 /// Artist of recordings that are not of a logged contact.
@@ -53,13 +55,18 @@ impl Mp3 {
         b.set_output_sample_rate(NonZeroU32::new(out_rate)).map_err(err)?;
         b.set_brate(Bitrate::Kbps32).map_err(err)?;
         b.set_to_write_vbr_tag(false).map_err(err)?; // CBR, playable even if never finished
+        let comment = match tags.run {
+            Some(true) => "Running, Qsorder by K3IT",
+            Some(false) => "S&P, Qsorder by K3IT",
+            None => "Qsorder by K3IT",
+        };
         b.set_id3_tag(Id3Tag {
             title: tags.title.as_bytes(),
             artist: tags.artist.as_bytes(),
             album: tags.album.as_bytes(),
             album_art: b"",
             year: tags.year.as_bytes(),
-            comment: b"Qsorder by K3IT",
+            comment: comment.as_bytes(),
         })
         .map_err(|e| anyhow!("id3: {e:?}"))?;
         if let Some(dir) = path.parent() {
@@ -122,14 +129,20 @@ mod tests {
     #[test]
     fn writes_valid_mp3() {
         let dir = std::env::temp_dir().join(format!("qsorder-enc-{}", std::process::id()));
-        for ch in [Channels::Stereo, Channels::Left, Channels::Right] {
+        let cases = [
+            (Channels::Stereo, None, "Qsorder by K3IT"),
+            (Channels::Left, Some(true), "Running, Qsorder by K3IT"),
+            (Channels::Right, Some(false), "S&P, Qsorder by K3IT"),
+        ];
+        for (ch, run, comment) in cases {
             let path = dir.join(format!("{ch:?}.mp3"));
-            let tags = Tags { title: "TEST", artist: "K3IT", album: "CQWWCW", year: "2026" };
+            let tags = Tags { title: "TEST", artist: "K3IT", album: "CQWWCW", year: "2026", run };
             write_clip(&path, 48000, 11025, ch, &tone(48000), &tags).unwrap();
             let data = std::fs::read(&path).unwrap();
             assert!(data.starts_with(b"ID3"), "{ch:?}: no ID3 tag");
             let has = |s: &[u8]| data.windows(s.len()).any(|w| w == s);
             assert!(has(b"K3IT") && has(b"CQWWCW"), "{ch:?}: artist/album missing");
+            assert!(has(format!("\0{comment}").as_bytes()), "{ch:?}: comment");
             // 1 s at 32 kbps is ~4 kB of audio frames on top of the tag.
             assert!(data.len() > 3000, "{ch:?}: only {} bytes", data.len());
         }
@@ -144,7 +157,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("qsorder-enc-full-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::symlink("/dev/full", dir.join("a.mp3.part")).unwrap();
-        let tags = Tags { title: "", artist: "", album: "", year: "" };
+        let tags = Tags { title: "", artist: "", album: "", year: "", run: None };
         let write = || write_clip(&dir.join("a.mp3"), 8000, 11025, Channels::Stereo, &tone(8000), &tags);
         let e = format!("{:#}", write().unwrap_err());
         assert!(e.contains("No space left"), "{e}");

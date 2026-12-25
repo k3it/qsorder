@@ -8,7 +8,8 @@ opt-in uploader to qsorder.hamradiomap.com.
 |---|---|---|
 | Language | Rust (stable) | small single exe, memory-safe audio path, good cross-platform crates |
 | Audio | `cpal` (WASAPI / ALSA / CoreAudio) | replaces PortAudio; UTF-8 device names |
-| Encoding | `mp3lame-encoder` 0.2 (LAME 3.100 linked in), 32 kbps CBR | no external lame.exe; keeps .mp3 output for N1MM playback |
+| Encoding | `mp3lame-encoder` 0.2 (LAME 3.100 linked in), 32 kbps CBR. A clip is written as `<name>.mp3.part` and gets its name when it is complete | no external lame.exe; keeps .mp3 output for N1MM playback; a full disk or a crash leaves no half recording |
+| Tags | title: the file name; artist: my call; album: contest; comment: "Qsorder by K3IT", with "Running" or "S&P" before it if the logger sends `IsRunQSO` | recordings can be sorted in any player |
 | Sample rate | capture at the device rate (any sample format converted to i16); LAME resamples to `-R` (11025) | no resampler code, 2.x file sizes |
 | N1MM packets | `roxmltree`; a contact needs call, my call, band, mode and a timestamp (as in 2.x). Edits, deletes, lookups, scores, spots and contacts relayed by another networked computer (`IsOriginal` false) are ignored | only new QSOs logged at this station trigger; TR4W-style look-alikes work |
 | GUI | local web page (polling JSON) on 127.0.0.1, Host check + `X-Qsorder` header on POSTs; `gui_lan` binds 0.0.0.0. Other computers (or anything relayed by a local proxy) need the secret key (`?key=`, then a cookie), may only GET a short list of paths, and never POST | no GUI toolkit; any OS browser; the Tauri app (`src-tauri/`) shows the same page in its own window |

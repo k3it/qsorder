@@ -71,8 +71,9 @@ override them for that run.
 
 How it works: audio goes into a rolling buffer. For each `<contactinfo>` packet the clip
 `[timestamp - pre, timestamp + delay]` is cut and written as MP3 once the delay has passed. The
-delay captures the tail end of a contact after it was entered into the log. Edits, deletions,
-call lookups, score reports and spots never trigger a recording. Pressing the hotkey
+delay captures the tail end of a contact after it was entered into the log. The MP3 tags hold your
+callsign (artist), the contest (album) and, if the logger tells, whether you were running or in S&P
+(comment). Edits, deletions, call lookups, score reports and spots never trigger a recording. Pressing the hotkey
 (default Ctrl+Alt+O) saves the current buffer immediately into `AUDIO_<year>/` — use it whenever
 you hear something interesting, even when N1MM is not running.
 

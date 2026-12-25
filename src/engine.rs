@@ -365,6 +365,7 @@ impl Engine {
             radio: 0,
             time: now,
             original: true,
+            run: None,
         };
         let start = now - TimeDelta::seconds((cfg.pre + cfg.post) as i64);
         self.clip(start, now, c, Channels::Stereo, false);
@@ -419,7 +420,7 @@ impl Engine {
             // Logged contacts are filed under the operator's call and the contest.
             let (artist, album) = if qso { (c.mycall.as_str(), c.contest.as_str()) } else { (DEFAULT_ARTIST, "") };
             let year = end.year().to_string();
-            let tags = Tags { title: &title, artist, album, year: &year };
+            let tags = Tags { title: &title, artist, album, year: &year, run: c.run };
             write_clip(&path, rate, cfg.rate, ch, &frames, &tags)
         };
         lock(&self.writing).remove(&path);
@@ -685,7 +686,8 @@ impl Hourly {
             path = dir.join(format!("CONTEST_AUDIO_{}Z.mp3", now.format("%Y%m%d_%H%M%S")));
         }
         let year = now.year().to_string();
-        let tags = Tags { title: "Qsorder Contest Recording", artist: DEFAULT_ARTIST, album: "", year: &year };
+        let title = "Qsorder Contest Recording";
+        let tags = Tags { title, artist: DEFAULT_ARTIST, album: "", year: &year, run: None };
         let mp3 = Mp3::create(&path, rate, cfg.rate, Channels::Stereo, &tags)?;
         Ok(Self { mp3, path, hour: now.hour(), rate, since: Instant::now(), listed: false })
     }
