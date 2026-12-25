@@ -113,6 +113,24 @@ fn turning_uploads_on_needs_the_confirmation() {
 }
 
 #[test]
+fn the_logger_light_shows_what_comes_in() {
+    let s = setup("logger");
+    let light = |v: Value| v["logger"]["light"].as_str().unwrap().to_owned();
+    assert_eq!(light(s.status()), "off");
+    let now = chrono::Utc::now();
+    s.engine.on_packet(b"not from a logger", now);
+    assert_eq!(light(s.status()), "off");
+    s.engine.on_packet(b"<RadioInfo><app>N1MM</app></RadioInfo>", now);
+    let v = s.status();
+    assert!(v["logger"]["text"].as_str().unwrap().contains("RadioInfo"), "{v}");
+    assert_eq!(light(v), "on");
+    let packet = include_str!("udp-test-packet.xml");
+    s.engine.on_packet(packet.as_bytes(), now);
+    assert_eq!(light(s.status()), "live", "also with a QSO that is not recorded");
+    assert_eq!(light(s.remote("/api/status")), "live", "on other computers too");
+}
+
+#[test]
 fn the_key_never_reaches_the_gui() {
     let s = setup("key");
     s.post("/api/upload/enable", json!({}));

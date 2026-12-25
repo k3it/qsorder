@@ -11,6 +11,7 @@ pub mod files;
 pub mod hotkey;
 pub mod http;
 pub mod live;
+pub mod logger;
 pub mod n1mm;
 pub mod ring;
 pub mod update;

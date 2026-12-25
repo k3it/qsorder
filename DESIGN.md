@@ -13,6 +13,7 @@ opt-in uploader to qsorder.hamradiomap.com.
 | Sample rate | capture at the device rate (any sample format converted to i16); LAME resamples to `-R` (11025) | no resampler code, 2.x file sizes |
 | N1MM packets | `roxmltree`; a contact needs call, my call, band, mode and a timestamp (as in 2.x). Edits (`contactreplace`) only rename a recording. Deletes, lookups, scores, spots and contacts relayed by another networked computer (`IsOriginal` false) are ignored | only new QSOs logged at this station trigger; TR4W-style look-alikes work |
 | GUI | local web page (polling JSON) on 127.0.0.1, Host check + `X-Qsorder` header on POSTs; `gui_lan` binds 0.0.0.0. Other computers (or anything relayed by a local proxy) need the secret key (`?key=`, then a cookie), may only GET a short list of paths, and never POST | no GUI toolkit; any OS browser; the Tauri app (`src-tauri/`) shows the same page in its own window |
+| Logger light | a dot beside the UDP port (`src/logger.rs`): nothing heard, heard but no QSO yet, QSOs come in, none for 30 min, port not usable. Its tooltip says what to check in N1MM | a logger that is set up wrong must not look like one with nothing to tell yet |
 | Web server | our own (`src/http.rs`, on std and `httparse`): a thread per connection, at most 100 for this computer and 100 for others; limits on the size and the time of a request, and on the time a client takes nothing; goes on after an accept error | it runs in the recorder's process and may face the internet, so a flood, a stalled client or a lack of file handles must not stop the recording or lock out the local GUI |
 | Live listening | `src/live.rs`: Opus (libopus via `opusic-c`, 24/32 kbps, 20 ms) in a WebM stream written straight to the socket; the page plays it with Media Source Extensions, which work on plain HTTP (WebCodecs needs HTTPS); about 0.3 s behind; 10 listeners at most; ends after 5 s without audio, so that a listener who left is noticed | any current browser plays it, and a slow link is enough |
 | Bugs | a panic unwinds and is caught at the edge of each part (`src/crash.rs`): the listener, the audio input, the continuous recording, the uploader and the GUI start again; a clip, a request or an upload fails alone. A hook writes it to `qsorder-errors.txt` next to the settings | one bad index must not end a contest recording, and the desktop app has no console to show it |
@@ -180,6 +181,7 @@ src/app.rs      startup shared by the CLI and the desktop app
 src-tauri/      desktop app: window, tray, first-start folder and port dialogs, installers
 src/ring.rs     frame ring + clock anchor
 src/n1mm.rs     packet + timestamp parsing
+src/logger.rs   the light that shows whether the logger is heard
 src/audio.rs    cpal capture, device listing, reconnect
 src/encode.rs   MP3 writer (+ channel selection), tags, renaming
 src/engine.rs   QSO filters and scheduling, hotkey/record-now, continuous writer, shutdown

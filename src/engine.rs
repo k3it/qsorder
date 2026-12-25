@@ -4,6 +4,7 @@ use crate::{
     config::Config,
     console, crash,
     encode::{self, Channels, DEFAULT_ARTIST, Mp3, Tags, write_clip},
+    logger::{self, Heard},
     n1mm::{self, Contact, Correction, Dedup, Packet},
     ring::{Frame, Ring, peak_db},
 };
@@ -161,6 +162,7 @@ pub struct Engine {
     alerts: Mutex<Alerts>,
     /// When the last QSO came that was recorded.
     last_qso: Mutex<Option<Instant>>,
+    heard: Mutex<Heard>,
 }
 
 /// The clips that wait for the end of their audio, or are being written.
@@ -234,6 +236,7 @@ impl Engine {
             on_alert: OnceLock::new(),
             alerts: Mutex::default(),
             last_qso: Mutex::default(),
+            heard: Mutex::default(),
         })
     }
 
@@ -306,6 +309,12 @@ impl Engine {
         *lock(&self.last_qso)
     }
 
+    /// Whether the logger is heard, for the GUI.
+    pub fn logger(&self) -> logger::Status {
+        let port = lock(&self.cfg).port;
+        lock(&self.heard).status(port, Instant::now())
+    }
+
     /// Clips that are still waiting for their audio or being written.
     pub fn pending(&self) -> usize {
         lock(&self.clips).waiting.len()
@@ -347,7 +356,11 @@ impl Engine {
     /// Handles one UDP datagram from the logger.
     pub fn on_packet(self: &Arc<Self>, data: &[u8], now: DateTime<Utc>) {
         let text = String::from_utf8_lossy(data);
-        match n1mm::read(&text, now) {
+        let packet = n1mm::read(&text, now);
+        if let Some(p) = &packet {
+            lock(&self.heard).packet(p, Instant::now());
+        }
+        match packet {
             Some(Packet::New(c)) if lock(&self.dedup).is_new(data) => self.on_contact(c, now),
             // The same one twice does no harm, and a QSO may be changed back and forth.
             Some(Packet::Corrected(c)) => self.on_correction(c),
@@ -698,18 +711,20 @@ impl Engine {
             let port = self.cfg().port;
             match UdpSocket::bind(("0.0.0.0", port)) {
                 Ok(sock) => {
+                    lock(&self.heard).port(port, true);
                     if failed.take().is_some() {
                         self.log(Level::Info, format!("listening on UDP port {port}"), None);
                     }
                     self.listen(&sock, Some(port));
                 }
                 Err(e) => {
+                    lock(&self.heard).port(port, false);
                     if failed != Some(port) {
                         let text = format!("UDP port {port}: {e} (is another qsorder or N1MM plugin running?)");
                         self.alert(Alert::Port, Level::Error, text);
                         failed = Some(port);
                     }
-                    thread::sleep(Duration::from_secs(2));
+                    thread::sleep(SECOND * 2);
                 }
             }
         }
@@ -1023,6 +1038,26 @@ mod tests {
         assert!(seen.iter().all(|p| p.is_file()));
         let hotkeys = std::fs::read_dir(dir.join(format!("AUDIO_{}", now.year()))).unwrap().count();
         assert_eq!(hotkeys, 2, "the hotkey clips were written but not passed on");
+    }
+
+    #[test]
+    fn a_port_in_use_shows_and_is_tried_again() {
+        let other = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = other.local_addr().unwrap().port();
+        let e = Engine::new(Config { port, ..Config::default() }, Arc::new(Mutex::new(Ring::new(8000, 60))));
+        assert_eq!(e.logger().light, logger::Light::Off);
+        let (me, wait) = (Arc::clone(&e), SECOND * 2);
+        thread::spawn(move || me.serve_udp());
+        run_until(&e, "the port in use", || e.logger().light == logger::Light::Stopped);
+        thread::sleep(wait * 3);
+        drop(other);
+        run_until(&e, "the port", || e.logger().light == logger::Light::Off);
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(b"<AppInfo><app>N1MM</app></AppInfo>", ("127.0.0.1", port)).unwrap();
+        run_until(&e, "the logger", || e.logger().light == logger::Light::On);
+        let log = texts(&e);
+        assert_eq!(log.len(), 2, "told once: {log:?}");
+        assert!(log[0].contains("is another qsorder") && log[1].starts_with("listening on UDP port"), "{log:?}");
     }
 
     /// N1MM's packet about a QSO that was `old` and is `new` now.

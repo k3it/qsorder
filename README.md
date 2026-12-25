@@ -111,6 +111,10 @@ properly. Set `--gui-port 0` to turn the GUI off.
 - The main view: a waterfall of the input (time runs left to right, pitch bottom to top,
   up to half the sampling rate rate).  This is mostly a for monitoring the recording level but sometimes CW can be read by eye, the input device, **Snap buffer**,
   a player for this session's recordings, and the log. Recordings that look silent are flagged.
+- The light beside the UDP port in the top bar shows whether the logger is heard: gray while nothing
+  has come, blue when N1MM is heard but there was no QSO yet, green when QSOs come in (dark green
+  after half an hour without one), and red when the port cannot be used. Hold the mouse over it to see
+  what to check.
 - **Config** (the gear in the top bar): every setting. Most apply as soon as they are saved; the
   hotkey, GUI port, remote access and debug log need a restart, which the GUI offers. It waits for
   unfinished clips first; a QSO logged meanwhile is saved with the audio recorded by then.
@@ -269,6 +273,8 @@ DestinationIPs=127.0.0.1
 DestinationPort=12060
 IsBroadcastContact=True
 ```
+
+The light beside the UDP port in qsorder's top bar turns green with the first QSO.
 
 If prompted by the Windows Firewall, allow local network communication. For playback from the N1MM+
 log window, recordings must be in `…\Documents\N1MM Logger+\QsoRecording`, which is the default

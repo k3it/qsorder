@@ -56,6 +56,8 @@ button, input, select { font: inherit; color: inherit; }
 .brand { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; font-weight: 800; }
 .brand img { width: 28px; height: 28px; }
 #conn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Whether the logger is heard on the port: the same lights as for sharing. */
+#logger { display: flex; margin-left: -8px; padding: 4px; }
 #lan { display: inline-flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
 #lan #url { overflow: hidden; text-overflow: ellipsis; min-width: 6ch; }
 #lan .btn { flex: none; }
@@ -202,13 +204,13 @@ legend { padding: 0 5px; font-weight: 700; color: var(--accent); }
 /* The sharing light in the top bar: opens Share; on other computers, just the light. */
 #share { flex: 0 1 auto; min-width: 0; max-width: 48vw; padding-inline: 8px; }
 #share > span { overflow: hidden; text-overflow: ellipsis; }
-#share .dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--dim); border: 1px solid var(--lo-2); }
-#share[data-light="on"] .dot { background: var(--accent); }
-#share[data-light="live"] .dot { background: var(--ok); }
-#share[data-light="quiet"] .dot { background: #0d4019; }
-:root[data-theme="dark"] #share[data-light="quiet"] .dot { background: #1a5530; }
-#share[data-light="waiting"] .dot { background: var(--focus); }
-#share[data-light="stopped"] .dot { background: var(--danger); }
+.dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--dim); border: 1px solid var(--lo-2); }
+[data-light="on"] .dot { background: var(--accent); }
+[data-light="live"] .dot { background: var(--ok); }
+[data-light="quiet"] .dot { background: #0d4019; }
+:root[data-theme="dark"] [data-light="quiet"] .dot { background: #1a5530; }
+[data-light="waiting"] .dot { background: var(--focus); }
+[data-light="stopped"] .dot { background: var(--danger); }
 #share-count { font-weight: 400; color: var(--dim); }
 .remote #share { border-color: transparent; box-shadow: none; background: none; cursor: default; }
 @media (max-width: 760px) { #share-count { display: none; } }
@@ -239,6 +241,7 @@ systemDark.onchange = applyTheme;
   </h1>
   <span id="remote" hidden></span>
   <span id="conn" class="dim" role="status"></span>
+  <span id="logger" role="img" data-light="off" hidden><span class="dot"></span></span>
   <span id="lan" class="dim" hidden>· Remote GUI (read only): <a id="url" class="mono" target="_blank" rel="noopener" title="The address without its key. Copy link gives the full secret link to pass on."></a><button id="copy" class="btn" type="button" title="Copy the secret link: anyone who has it can watch and listen">Copy link</button></span>
   <a id="update" class="local-only" target="_blank" rel="noopener" title="Opens the download page. Nothing is installed by itself; Config turns this notice off." hidden></a>
   <button id="listen" class="btn remote-only" type="button" title="Listen to the station's audio as it happens"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12"/></svg><span>Listen live</span></button>
@@ -817,8 +820,13 @@ async function pollStatus() {
       $('conn').textContent = s.exiting ? 'Quitting as soon as queued QSOs are saved…'
         : s.restarting ? 'Restarting as soon as queued QSOs are saved…'
         : `v${s.version} · UDP port ${config.port}`;
+      const logger = $('logger');
+      logger.hidden = s.exiting || s.restarting;
+      logger.dataset.light = s.logger.light;
+      if (logger.title !== s.logger.text) logger.title = logger.ariaLabel = s.logger.text;
     } catch {
       $('conn').className = 'bad';
+      $('logger').hidden = true;
       $('lan').hidden = true;
       $('conn').textContent = 'Not connected: qsorder is not running';
     }

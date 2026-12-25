@@ -162,6 +162,7 @@ impl Gui {
                     "host": self.host,
                     "device": *lock(&self.capture.device),
                     "level_db": level_db,
+                    "logger": self.engine.logger(),
                     "update": (!remote).then(|| self.newer_version()).flatten(),
                     "pending": self.engine.pending(),
                     "restarting": self.restarting.load(Ordering::SeqCst),
