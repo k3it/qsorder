@@ -20,7 +20,7 @@ use anyhow::Context;
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use client::{Account, Client, Fail, Grant, Left, Me, Redeemed};
 use credentials::Credentials;
-use queue::{Content, Contents, Job, Queue, Scanned, Site, State};
+use queue::{Content, Contents, Job, New, Queue, Scanned, Site, State};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -35,6 +35,8 @@ use std::{
 
 /// When this many files in a row fail, the trouble is not the files.
 const MANY: usize = 3;
+/// Names removed from the site at a time, so that uploads do not wait long.
+const REMOVE: usize = 10;
 
 /// How long the uploader waits for things. Tests shorten all of it.
 #[derive(Clone, Debug)]
@@ -141,6 +143,8 @@ struct Inner {
     failing: HashSet<u64>,
     last_error: Option<String>,
     purchase_until: Option<Instant>,
+    /// Failed tries to remove names from the site, and when to try again.
+    removal: Option<(usize, Instant)>,
     /// When to ask `/v1/me` again because metering starts or a new year begins.
     switch_at: Option<Instant>,
     announced: bool,
@@ -422,38 +426,62 @@ impl Uploader {
         self.engine.log(level, text, None);
     }
 
-    /// Queues a clip just recorded, unless there is no sound in it.
+    /// Queues a clip just recorded, unless there is no sound in it, and follows new names.
     pub fn on_clip(&self, news: ClipNews) {
-        let ClipNews::Saved { path, silent } = news;
-        if !silent {
-            return self.enqueue(path, true);
+        match news {
+            ClipNews::Saved { path, silent: false } => self.enqueue(path, true),
+            // Noted with uploads off too, so it is not found as an older recording later.
+            ClipNews::Saved { path, silent: true } => {
+                match std::path::absolute(path).and_then(|p| Ok((queue::read_file(&p)?, p))) {
+                    Ok((file, p)) => self.pass_over(&p, &file, Content::Silent),
+                    Err(e) => log::warn!("upload: reading {}: {e}", path.display()),
+                }
+                if self.engine.cfg().upload {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    self.log(Level::Info, format!("{name} not uploaded: it is silent"));
+                }
+            }
+            ClipNews::Renamed { from, to } => {
+                if let Err(e) = self.renamed(from, to) {
+                    self.log(Level::Warn, format!("upload: {} has a new name: {e:#}", from.display()));
+                }
+            }
         }
-        // Noted with uploads off too, so it is not found as an older recording later.
-        match std::path::absolute(path).and_then(|p| Ok((queue::read_file(&p)?, p))) {
-            Ok((file, p)) => self.pass_over(&p, &file, Content::Silent),
-            Err(e) => log::warn!("upload: reading {}: {e}", path.display()),
+    }
+
+    /// A clip has another name because its QSO was corrected in the log. The site gets it under that
+    /// name; a copy that it has under the old one is removed there.
+    fn renamed(&self, from: &Path, to: &Path) -> anyhow::Result<()> {
+        let (from, path) = (std::path::absolute(from)?, std::path::absolute(to)?);
+        let file = queue::read_file(&path)?;
+        if self.queue.scanned(&from).is_some_and(|s| s.content == Some(Content::Silent)) {
+            self.pass_over(&path, &file, Content::Silent);
         }
-        if self.engine.cfg().upload {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            self.log(Level::Info, format!("{name} not uploaded: it is silent"));
+        let basename = names::site_name(&path).context("the file has no usable name")?;
+        // Found by the last search for older recordings.
+        for f in lock(&self.older).found.iter_mut().filter(|f| f.path == from) {
+            (f.path, f.basename) = (path.clone(), basename.clone());
+            (f.md5, f.size) = (file.md5.clone(), file.size);
         }
+        // Only what was in the queue goes there under the new name.
+        if self.queue.state_of(&from).is_some() {
+            let again = self.takes_name(&path) && self.takes_audio(&path, &file.head);
+            let new = New { path, basename, md5: file.md5, size: file.size, live: true };
+            self.queue.renamed(&from, new, again, Utc::now())?;
+            self.poke();
+        }
+        Ok(())
     }
 
     /// Queues a clip, if uploads are on and its name and contents are ones the site takes.
     pub fn enqueue(&self, path: &Path, live: bool) {
-        if !self.engine.cfg().upload {
-            return;
-        }
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if let Err(skip) = names::upload_check(path) {
-            self.log(Level::Info, format!("{name} not uploaded: {skip}"));
+        if !self.takes_name(path) {
             return;
         }
         let add = || -> anyhow::Result<()> {
             let path = std::path::absolute(path)?;
             let c = queue::read_file(&path).with_context(|| format!("reading {}", path.display()))?;
-            if let Err(skip) = names::audio_check(&path, &c.head) {
-                self.log(Level::Warn, format!("{name} not uploaded: {skip}"));
+            if !self.takes_audio(&path, &c.head) {
                 return Ok(());
             }
             let basename = names::site_name(&path).context("the file has no usable name")?;
@@ -463,8 +491,35 @@ impl Uploader {
             Ok(())
         };
         if let Err(e) = add() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
             self.log(Level::Warn, format!("upload: could not queue {name}: {e:#}"));
         }
+    }
+
+    /// Whether uploads are on, and the site takes this file name. The log tells if it does not.
+    fn takes_name(&self, path: &Path) -> bool {
+        if !self.engine.cfg().upload {
+            return false;
+        }
+        let skip = names::upload_check(path).err();
+        if let Some(skip) = &skip {
+            self.not_taken(Level::Info, path, skip);
+        }
+        skip.is_none()
+    }
+
+    /// Whether the site takes a file that begins with `head`. The log tells if it does not.
+    fn takes_audio(&self, path: &Path, head: &[u8]) -> bool {
+        let skip = names::audio_check(path, head).err();
+        if let Some(skip) = &skip {
+            self.not_taken(Level::Warn, path, skip);
+        }
+        skip.is_none()
+    }
+
+    fn not_taken(&self, level: Level, path: &Path, skip: &names::Skip) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        self.log(level, format!("{name} not uploaded: {skip}"));
     }
 
     fn run(self: &Arc<Self>) {
@@ -553,7 +608,11 @@ impl Uploader {
                 }
             }
         }
-        if lock(&self.st).blocked.is_some() {
+        let blocked = lock(&self.st).blocked;
+        if !matches!(blocked, Some(Blocked::Reconnect | Blocked::Disabled)) {
+            self.remove_old_names(&client);
+        }
+        if blocked.is_some() {
             return idle;
         }
         // Each stream sends one job and wakes this thread when it is done.
@@ -582,6 +641,35 @@ impl Uploader {
             }
         }
         idle
+    }
+
+    /// Removes the copies from the site that have an old name, because the QSOs were corrected in the
+    /// log.
+    fn remove_old_names(&self, client: &Client) {
+        let mut last = lock(&self.st).removal;
+        if last.is_some_and(|(_, at)| at > Instant::now()) {
+            return;
+        }
+        for name in self.queue.removals(REMOVE) {
+            match client.remove(&name) {
+                Ok(true) => self.log(Level::Info, format!("upload: {name} removed from the site, it was corrected")),
+                Ok(false) => log::debug!("upload: the site does not have {name}"),
+                // Later; the uploads do not wait for this.
+                Err(f) => {
+                    log::debug!("upload: {name} not removed: {f}");
+                    let waits = &self.timing.file_backoff;
+                    let step = last.map_or(0, |(s, _)| (s + 1).min(waits.len() - 1));
+                    lock(&self.st).removal = Some((step, Instant::now() + waits[step]));
+                    return;
+                }
+            }
+            last = None;
+            lock(&self.st).removal = last;
+            if let Err(e) = self.queue.removed(&name) {
+                self.log(Level::Error, format!("upload: {e:#}"));
+                return;
+            }
+        }
     }
 
     /// Puts a job back that could not be sent because of a problem on this computer, for a later
@@ -760,6 +848,9 @@ impl Uploader {
         };
         let max = self.max_bytes();
         let Ok(file) = queue::read_file(&job.path) else {
+            if self.queue.to_be_removed(&job.basename) {
+                return set(&job, State::Replaced, None); // it goes under its new name
+            }
             set(&job, State::Rejected, Some(queue::FILE_MISSING.into()));
             self.log(Level::Warn, format!("{name} not uploaded: the file is gone"));
             return;

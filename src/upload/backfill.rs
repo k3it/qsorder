@@ -233,7 +233,7 @@ impl Uploader {
                 }
                 Err(_) => continue, // not a QSO clip
             }
-            if matches!(self.queue.state_of(path), Some(s) if s != State::Rejected) {
+            if self.queue.state_of(path).is_some_and(|s| !matches!(s, State::Rejected | State::Replaced)) {
                 sum.present += 1;
                 continue;
             }

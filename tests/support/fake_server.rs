@@ -47,7 +47,7 @@ impl Answer {
 #[derive(Clone, Debug)]
 pub struct Seen {
     pub method: String,
-    /// `installs`, `me`, `put`, `check`, `assess`, `redeem`, `buy`, `revoke` or `other`.
+    /// `installs`, `me`, `put`, `delete`, `check`, `assess`, `redeem`, `buy`, `revoke` or `other`.
     pub route: &'static str,
     pub path: String,
     /// Lower-case names.
@@ -130,6 +130,7 @@ fn route(method: &str, path: &str) -> &'static str {
         ("POST", "/v1/recordings/check") => "check",
         ("POST", "/v1/backfill/assess") => "assess",
         ("PUT", p) if p.starts_with("/v1/recordings/") => "put",
+        ("DELETE", p) if p.starts_with("/v1/recordings/") => "delete",
         ("POST", "/v1/redeem") => "redeem",
         ("POST", "/v1/buy-link") => "buy",
         ("DELETE", "/v1/keys/self") => "revoke",
@@ -314,6 +315,10 @@ fn default_answer(
                 ),
             }
         }
+        "delete" => match s.files.remove(&path["/v1/recordings/".len()..]) {
+            Some(_) => Answer::new(204, Value::Null),
+            None => Answer::error(404, "not-found"),
+        },
         "check" => {
             // Present only with the same contents; another file under the name is in no list.
             let v: Value = serde_json::from_slice(body).unwrap_or_default();

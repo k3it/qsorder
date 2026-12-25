@@ -37,6 +37,9 @@ pub struct Tags<'a> {
 /// Artist of recordings that are not of a logged contact.
 pub const DEFAULT_ARTIST: &str = "QSO Audio";
 
+/// In the comment of each recording that we make.
+const OURS: &str = "Qsorder by K3IT";
+
 pub struct Mp3 {
     enc: Encoder,
     file: File,
@@ -44,35 +47,40 @@ pub struct Mp3 {
     buf: Vec<u8>,
 }
 
+fn encoder(rate: u32, out_rate: u32, ch: Channels, tags: &Tags) -> Result<Encoder> {
+    let err = |e| anyhow!("mp3 encoder: {e:?}");
+    let mut b = Builder::new().ok_or_else(|| anyhow!("mp3 encoder unavailable"))?;
+    b.set_sample_rate(rate).map_err(err)?;
+    b.set_num_channels(if ch == Channels::Stereo { 2 } else { 1 }).map_err(err)?;
+    b.set_mode(if ch == Channels::Stereo { Mode::JointStereo } else { Mode::Mono }).map_err(err)?;
+    b.set_output_sample_rate(NonZeroU32::new(out_rate)).map_err(err)?;
+    b.set_brate(Bitrate::Kbps32).map_err(err)?;
+    b.set_to_write_vbr_tag(false).map_err(err)?; // CBR, playable even if never finished
+    let comment = match tags.run {
+        Some(true) => format!("Running, {OURS}"),
+        Some(false) => format!("S&P, {OURS}"),
+        None => OURS.into(),
+    };
+    b.set_id3_tag(Id3Tag {
+        title: tags.title.as_bytes(),
+        artist: tags.artist.as_bytes(),
+        album: tags.album.as_bytes(),
+        album_art: b"",
+        year: tags.year.as_bytes(),
+        comment: comment.as_bytes(),
+    })
+    .map_err(|e| anyhow!("id3: {e:?}"))?;
+    b.build().map_err(err)
+}
+
 impl Mp3 {
     /// `rate` is the input rate; LAME resamples to `out_rate` (11025 Hz keeps 2.x file sizes).
     pub fn create(path: &Path, rate: u32, out_rate: u32, ch: Channels, tags: &Tags) -> Result<Self> {
-        let err = |e| anyhow!("mp3 encoder: {e:?}");
-        let mut b = Builder::new().ok_or_else(|| anyhow!("mp3 encoder unavailable"))?;
-        b.set_sample_rate(rate).map_err(err)?;
-        b.set_num_channels(if ch == Channels::Stereo { 2 } else { 1 }).map_err(err)?;
-        b.set_mode(if ch == Channels::Stereo { Mode::JointStereo } else { Mode::Mono }).map_err(err)?;
-        b.set_output_sample_rate(NonZeroU32::new(out_rate)).map_err(err)?;
-        b.set_brate(Bitrate::Kbps32).map_err(err)?;
-        b.set_to_write_vbr_tag(false).map_err(err)?; // CBR, playable even if never finished
-        let comment = match tags.run {
-            Some(true) => "Running, Qsorder by K3IT",
-            Some(false) => "S&P, Qsorder by K3IT",
-            None => "Qsorder by K3IT",
-        };
-        b.set_id3_tag(Id3Tag {
-            title: tags.title.as_bytes(),
-            artist: tags.artist.as_bytes(),
-            album: tags.album.as_bytes(),
-            album_art: b"",
-            year: tags.year.as_bytes(),
-            comment: comment.as_bytes(),
-        })
-        .map_err(|e| anyhow!("id3: {e:?}"))?;
+        let enc = encoder(rate, out_rate, ch, tags)?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        Ok(Self { enc: b.build().map_err(err)?, file: File::create(path)?, ch, buf: Vec::new() })
+        Ok(Self { enc, file: File::create(path)?, ch, buf: Vec::new() })
     }
 
     pub fn write(&mut self, frames: &[Frame]) -> Result<()> {
@@ -115,6 +123,69 @@ pub fn write_clip(path: &Path, rate: u32, out_rate: u32, ch: Channels, frames: &
     files::rename(&part, path).with_context(|| format!("the recording is in {}", part.display()))
 }
 
+/// The length of the ID3v2 tag that a file starts with; 0 without one.
+fn tag_len(file: &[u8]) -> usize {
+    match file {
+        [b'I', b'D', b'3', _, _, _, a, b, c, d, ..] => {
+            10 + [a, b, c, d].into_iter().fold(0, |n, b| n << 7 | (b & 0x7F) as usize)
+        }
+        _ => 0,
+    }
+}
+
+/// Copies a recording of ours to `to`, with other tags around the same audio. False: `from` was not
+/// made by qsorder, or has no tags.
+fn copy_with_tags(from: &Path, to: &Path, tags: &Tags) -> Result<bool> {
+    let old = std::fs::read(from)?;
+    let Some(audio) = old.get(tag_len(&old)..) else { return Ok(false) };
+    if !old[..old.len() - audio.len()].windows(OURS.len()).any(|w| w == OURS.as_bytes()) {
+        return Ok(false);
+    }
+    // The encoder's output begins with the tags, whatever is encoded. (LAME complains about nothing.)
+    let mut new = vec![];
+    let mut enc = encoder(8000, 8000, Channels::Left, tags)?;
+    let silence = [0; 1152];
+    new.reserve(mp3lame_encoder::max_required_buffer_size(silence.len()));
+    enc.encode_to_vec(MonoPcm(&silence), &mut new).map_err(|e| anyhow!("mp3 encode: {e:?}"))?;
+    new.reserve(7200);
+    enc.flush_to_vec::<FlushNoGap>(&mut new).map_err(|e| anyhow!("mp3 flush: {e:?}"))?;
+    new.truncate(tag_len(&new));
+    new.extend(audio);
+    let part = to.with_extension("mp3.part");
+    let write = || {
+        let mut f = File::create(&part)?;
+        f.write_all(&new)?;
+        // It stays where it was in a list by date.
+        f.set_modified(std::fs::metadata(from)?.modified()?)?;
+        f.sync_all()
+    };
+    if let Err(e) = write().and_then(|()| files::rename(&part, to)) {
+        std::fs::remove_file(&part).ok();
+        return Err(e.into());
+    }
+    Ok(true)
+}
+
+/// Gives a recording another name, and the tags that go with it. One without tags of ours only gets
+/// the name.
+pub fn rename_clip(from: &Path, to: &Path, tags: &Tags) -> Result<()> {
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    match copy_with_tags(from, to, tags) {
+        Ok(true) => {
+            if let Err(e) = files::remove(from) {
+                std::fs::remove_file(to).ok(); // one name for one recording
+                return Err(e.into());
+            }
+            return Ok(());
+        }
+        Ok(false) => {}
+        Err(e) => log::warn!("{}: no new tags: {e:#}", from.display()),
+    }
+    Ok(files::rename(from, to)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,6 +218,38 @@ mod tests {
             assert!(data.len() > 3000, "{ch:?}: only {} bytes", data.len());
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "nothing else is left");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_renamed_clip_keeps_its_audio_and_gets_new_tags() {
+        let dir = std::env::temp_dir().join(format!("qsorder-enc-rename-{}", std::process::id()));
+        let (from, to) = (dir.join("a").join("W1AW.mp3"), dir.join("b").join("W1AX_de_K3IT.mp3"));
+        let tags = |title| Tags { title, artist: "K3IT", album: "CQWWCW", year: "2026", run: Some(true) };
+        write_clip(&from, 8000, 11025, Channels::Stereo, &tone(8000), &tags("W1AW")).unwrap();
+        let old = std::fs::read(&from).unwrap();
+        let before = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        File::options().write(true).open(&from).unwrap().set_modified(before).unwrap();
+        let date = std::fs::metadata(&from).unwrap().modified().unwrap();
+        rename_clip(&from, &to, &tags("W1AX_de_K3IT")).unwrap();
+        assert!(!from.exists());
+        let new = std::fs::read(&to).unwrap();
+        let has = |s: &str| new.windows(s.len()).any(|w| w == s.as_bytes());
+        assert!(has("W1AX_de_K3IT") && has("CQWWCW") && has("Running, Qsorder by K3IT") && !has("W1AW"));
+        assert!(tag_len(&old) > 0 && new[tag_len(&new)..] == old[tag_len(&old)..], "the same audio");
+        assert_eq!(new[tag_len(&new)], 0xFF, "a frame follows the tags");
+        assert_eq!(std::fs::metadata(&to).unwrap().modified().unwrap(), date);
+
+        // Files that are not ours are not touched inside.
+        for (n, data) in
+            [&b"\xFF\xFB no tags"[..], b"ID3\x03\0\0\0\0\x01\x05 too short", b"", b"ID3"].iter().enumerate()
+        {
+            let to = dir.join(format!("{n}.mp3"));
+            std::fs::write(&from, data).unwrap();
+            rename_clip(&from, &to, &tags("X")).unwrap();
+            assert_eq!((std::fs::read(&to).unwrap(), from.exists()), (data.to_vec(), false));
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 6, "no other files are left");
         std::fs::remove_dir_all(dir).ok();
     }
 

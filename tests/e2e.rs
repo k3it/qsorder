@@ -115,6 +115,18 @@ fn records_qsos_from_udp() {
     assert!(clips.iter().filter(|c| c.secs.is_some()).all(|c| c.path.is_file() && c.secs.unwrap() > 1.0));
     assert_eq!(engine.pending(), 0);
 
+    // A call corrected in the log, as N1MM sends it: the recording gets the right name.
+    let fixed = expect[0].with_file_name(format!("UT0UN_de_K3IT_OKOMDX_DX_CW_{stamp}Z_14MHz.mp3"));
+    let old = format!("<oldtimestamp>{}</oldtimestamp><oldcall>UT0UM</oldcall>", now.format("%Y-%m-%d %H:%M:%S"));
+    send(packet(now, "UT0UM").replace("contactinfo", "contactdelete"));
+    send(packet(now, "UT0UN").replace("</contactinfo>", &format!("{old}</contactinfo>")).replace("info>", "replace>"));
+    let end = Instant::now() + Duration::from_secs(10);
+    while expect[0].exists() && Instant::now() < end {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(fixed.is_file() && expect[1].is_file());
+    assert_eq!(files(year_dir("OKOMDX_DX"), ""), 2, "still one file for each QSO");
+
     // Quitting ends the hourly file cleanly; about 6 s of 32 kbps audio is ~24 kB.
     engine.shutdown(true);
     let hourly: Vec<_> = clips.iter().filter(|c| c.secs.is_none()).map(|c| c.path.clone()).collect();
@@ -128,16 +140,18 @@ fn records_qsos_from_udp() {
     assert!(log.iter().any(|t| t == "continuous: stopped"), "{log:?}");
     assert!(!log.iter().any(|t| t.contains("SILENT") || t.contains("FAILED") || t.contains("lost")), "{log:?}");
 
-    // The two QSO clips reach the site once each; the hotkey clips never do.
+    // The two QSO clips reach the site, one of them again after the correction; the hotkey clips
+    // never do.
+    let lower = |p: &PathBuf| p.file_name().unwrap().to_string_lossy().to_lowercase();
+    let want = [lower(&expect[1]), lower(&fixed)]; // G4XYZ sorts first
     let end = Instant::now() + Duration::from_secs(10);
-    while server.seen("put").len() < 2 && Instant::now() < end {
+    while server.files() != want && Instant::now() < end {
         thread::sleep(Duration::from_millis(20));
     }
     thread::sleep(Duration::from_millis(200));
-    let lower = |p: &PathBuf| p.file_name().unwrap().to_string_lossy().to_lowercase();
-    assert_eq!(server.files(), [lower(&expect[1]), lower(&expect[0])], "G4XYZ sorts first");
+    assert_eq!(server.files(), want);
     let puts = server.seen("put");
-    assert_eq!(puts.len(), 2, "{:?}", puts.iter().map(|p| &p.path).collect::<Vec<_>>());
+    assert_eq!(puts.len(), 3, "{:?}", puts.iter().map(|p| &p.path).collect::<Vec<_>>());
     assert!(puts.iter().all(|p| !p.path.contains("hotkey")));
     uploader.stop();
     std::fs::remove_dir_all(dir).ok();

@@ -77,6 +77,12 @@ callsign (artist), the contest (album) and, if the logger tells, whether you wer
 (default Ctrl+Alt+O) saves the current buffer immediately into `AUDIO_<year>/` — use it whenever
 you hear something interesting, even when N1MM is not running.
 
+**Corrections.** When you correct a QSO in the N1MM log (the call or the time, for example), its
+recording gets the new name and tags as well, during the contest or later, so N1MM still finds it.
+The audio stays as it is. If the recording was uploaded, it goes to the site again under its new
+name, and then the copy with the old name is removed there. Deleting a QSO from the log does not delete
+its recording.
+
 ### Sampling rate
 
 Keep the default 11025 Hz. It records audio up to 5.5 kHz, while the filters usually pass 3 kHz or
@@ -165,7 +171,7 @@ your computer. Silent clips, which usually mean a wrong input device, stay there
 names have characters the site does not accept are skipped and logged: `+`, `&` and accented letters, for
 example, which can come from an N1MM contest name. Spaces and apostrophes in the contest name are
 fine.
-qsorder never moves or deletes your recordings.
+qsorder never deletes your recordings, and renames one only when you correct its QSO in the log.
 
 **Free and paid uploads.** Every callsign gets a number of free uploads each year. They count
 against the home call, so K3IT/P and W1/K3IT use K3IT's. Share QSOs shows how many are

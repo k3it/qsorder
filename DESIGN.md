@@ -11,7 +11,7 @@ opt-in uploader to qsorder.hamradiomap.com.
 | Encoding | `mp3lame-encoder` 0.2 (LAME 3.100 linked in), 32 kbps CBR. A clip is written as `<name>.mp3.part` and gets its name when it is complete | no external lame.exe; keeps .mp3 output for N1MM playback; a full disk or a crash leaves no half recording |
 | Tags | title: the file name; artist: my call; album: contest; comment: "Qsorder by K3IT", with "Running" or "S&P" before it if the logger sends `IsRunQSO` | recordings can be sorted in any player |
 | Sample rate | capture at the device rate (any sample format converted to i16); LAME resamples to `-R` (11025) | no resampler code, 2.x file sizes |
-| N1MM packets | `roxmltree`; a contact needs call, my call, band, mode and a timestamp (as in 2.x). Edits, deletes, lookups, scores, spots and contacts relayed by another networked computer (`IsOriginal` false) are ignored | only new QSOs logged at this station trigger; TR4W-style look-alikes work |
+| N1MM packets | `roxmltree`; a contact needs call, my call, band, mode and a timestamp (as in 2.x). Edits (`contactreplace`) only rename a recording. Deletes, lookups, scores, spots and contacts relayed by another networked computer (`IsOriginal` false) are ignored | only new QSOs logged at this station trigger; TR4W-style look-alikes work |
 | GUI | local web page (polling JSON) on 127.0.0.1, Host check + `X-Qsorder` header on POSTs; `gui_lan` binds 0.0.0.0. Other computers (or anything relayed by a local proxy) need the secret key (`?key=`, then a cookie), may only GET a short list of paths, and never POST | no GUI toolkit; any OS browser; the Tauri app (`src-tauri/`) shows the same page in its own window |
 | Web server | our own (`src/http.rs`, on std and `httparse`): a thread per connection, at most 100 for this computer and 100 for others; limits on the size and the time of a request, and on the time a client takes nothing; goes on after an accept error | it runs in the recorder's process and may face the internet, so a flood, a stalled client or a lack of file handles must not stop the recording or lock out the local GUI |
 | Live listening | `src/live.rs`: Opus (libopus via `opusic-c`, 24/32 kbps, 20 ms) in a WebM stream written straight to the socket; the page plays it with Media Source Extensions, which work on plain HTTP (WebCodecs needs HTTPS); about 0.3 s behind; 10 listeners at most; ends after 5 s without audio, so that a listener who left is noticed | any current browser plays it, and a slow link is enough |
@@ -56,6 +56,20 @@ opt-in uploader to qsorder.hamradiomap.com.
   hourly files. If it falls behind by more than the ring length, the gap is logged.
 - Two clips in the same second (two hotkey presses) get separate files: the second gets `_2`.
 
+## Corrections in the log
+- N1MM sends an edit as a `contactdelete`, then a `contactreplace` with all fields as they are now, the
+  contact's `ID`, and the call and time from before (`oldcall`, `oldtimestamp`). Without the last two it
+  is ignored, and so is a delete, also one that no `contactreplace` follows.
+- A clip that still waits for its audio is found by the `ID`, or by the old call and time, and gets the
+  right name from the start. The audio stays the span around the time first logged.
+- A clip on disk is found by its name: `<oldcall>_de_<mycall>_…_<oldtimestamp>Z_…`, among this session's
+  clips, else in the contest's folder. It is renamed only if there is exactly one.
+- One thread does the renaming, in the order of the edits: a QSO may be corrected more than once, and
+  a rescored log may send thousands. Exit waits for it.
+- A renamed MP3 also gets new tags, if it has ours. LAME makes the tag block, and the MP3 frames after
+  it are copied as they are. It goes through a `.part` file and keeps its modification time.
+- The page is told with an event of its own (`corrected`), and changes the recording in its list.
+
 ## Shutting down
 - Exit and Restart in the GUI (and Exit in the tray menu) wait for the clips that wait at that
   moment. QSOs logged meanwhile are still taken; when the wait is over, their clips are saved with
@@ -80,7 +94,7 @@ opt-in uploader to qsorder.hamradiomap.com.
   hash, before queueing, in a scan and again before sending. A valid start with damage later on is
   not noticed.
 - The hook hashes the clip (MD5, which the site matches on) and adds a job to the queue. Jobs: `pending`, `uploading`,
-  `done`, `conflict`, `rejected`. A job left `uploading` by a crash is `pending` at the next start.
+  `done`, `conflict`, `rejected`, `replaced`. A job left `uploading` by a crash is `pending` at the next start.
   A file that changed since it was queued is queued again under its new hash. A job saved
   without an MD5 (earlier test builds kept a SHA-256) takes the MD5 of the file when it is sent. Pending jobs never
   expire, and finished ones are kept: they stop a clip from going twice, and count the QSOs this
@@ -95,6 +109,12 @@ opt-in uploader to qsorder.hamradiomap.com.
 - The number of streams follows the line: one more after an upload that took less than 5 s while
   others wait, one less after one that took more than 12 s, half after one that ran out of time. An
   upload may take 30 s, plus the time its file needs at 4 kB/s.
+- A clip renamed after a correction in the log keeps its place in the queue if it is `pending`, under
+  its new name. One that was sent, or is being sent, becomes `replaced`: it is queued again under
+  its new name, and the old name goes into the `removals` table, in one transaction. Once the site
+  has the new one (or will not get it), the old one is removed there (`DELETE /v1/recordings/<name>`;
+  404 means it is not there, or not ours), at most ten at a time between uploads. A failure puts off
+  the removals only, never the uploads. A name that comes back into the queue leaves `removals`.
 - Each answer is mapped by its `error` code only: success → `done`; refusals and 409 → final;
   hash/length mismatch → retried twice; 401, 403 `account-disabled` and 402 block the queue until
   `/v1/me` shows the problem is gone; 429/503 wait for `Retry-After`.
@@ -161,7 +181,7 @@ src-tauri/      desktop app: window, tray, first-start folder and port dialogs, 
 src/ring.rs     frame ring + clock anchor
 src/n1mm.rs     packet + timestamp parsing
 src/audio.rs    cpal capture, device listing, reconnect
-src/encode.rs   MP3 writer (+ channel selection)
+src/encode.rs   MP3 writer (+ channel selection), tags, renaming
 src/engine.rs   QSO filters and scheduling, hotkey/record-now, continuous writer, shutdown
 src/config.rs   settings: defaults < config file < command line
 src/console.rs  what goes to the console, by a thread of its own

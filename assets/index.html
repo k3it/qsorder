@@ -677,27 +677,46 @@ let clips = [], current = null, boot = null, lastEvent = 0; // clips: newest fir
 const clock = s => Number.isFinite(s) ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}` : '0:00';
 const callOf = c => NAMES[c.call] ?? c.call;
 
+/** What a clip's card says; again after its QSO was corrected in the log. */
+function label(clip) {
+  const badges = [];
+  if (clip.peak_db !== null && clip.peak_db < -60) badges.push(el('span', { className: 'badge warn', title: 'Check the input device' }, 'silent?'));
+  if (!(clip.call in NAMES)) badges.push(...[`${clip.band} MHz`, clip.mode, clip.contest].map(t => el('span', { className: 'badge' }, t)));
+  clip.name.textContent = callOf(clip);
+  clip.badges.replaceChildren(...badges);
+  clip.up = null; // showUpload adds it
+}
+
+function correctClip({ id, clip }) {
+  const c = clips.find(c => c.id === id);
+  if (!c) return;
+  label(Object.assign(c, clip));
+  if (c === current) showNow();
+}
+
 function addClip(e) {
-  const c = e.clip, manual = c.call in NAMES;
-  const badges = el('span', { className: 'badges grow' });
-  if (c.peak_db !== null && c.peak_db < -60) badges.append(el('span', { className: 'badge warn', title: 'Check the input device' }, 'silent?'));
-  if (!manual) badges.append(...[`${c.band} MHz`, c.mode, c.contest].map(t => el('span', { className: 'badge' }, t)));
-  const disc = el('span', { className: 'disc' });
-  const card = el('button', { className: 'card', type: 'button' }, disc, el('b', {}, callOf(c)), badges,
-    el('span', { className: 'len mono' }, c.secs === null ? 'hourly file' : `${Math.round(c.secs)} s`),
+  const badges = el('span', { className: 'badges grow' }), name = el('b'), disc = el('span', { className: 'disc' });
+  const card = el('button', { className: 'card', type: 'button' }, disc, name, badges,
+    el('span', { className: 'len mono' }, e.clip.secs === null ? 'hourly file' : `${Math.round(e.clip.secs)} s`),
     el('time', { className: 'mono' }, e.time.slice(6) + 'Z'));
-  const clip = { ...c, id: e.id, card, disc, badges };
+  const clip = { ...e.clip, id: e.id, card, disc, name, badges };
+  label(clip);
   card.onclick = () => current === clip ? toggle() : play(clip);
   clips.unshift(clip);
   $('clips').prepend(el('li', {}, card));
   if (clips.length > 500) { clips.pop(); $('clips').lastChild.remove(); }
 }
 
+function showNow() {
+  const { band, mode } = current;
+  $('now').replaceChildren(el('b', {}, callOf(current)), [band !== '0' && band && `${band} MHz`, mode !== 'RF' && mode].filter(Boolean).map(t => ` · ${t}`).join(''));
+}
+
 function play(clip) {
   current = clip;
   audio.src = `/clip/${clip.id}?b=${boot}`;
   $('player').hidden = false;
-  $('now').replaceChildren(el('b', {}, callOf(clip)), [clip.band !== '0' && clip.band && `${clip.band} MHz`, clip.mode !== 'RF' && clip.mode].filter(Boolean).map(t => ` · ${t}`).join(''));
+  showNow();
   $('seek').value = 0;
   audio.play().catch(() => {});
   showPlayer();
@@ -774,6 +793,7 @@ async function pollStatus() {
         log.append(el('li', { className: e.level }, `${e.time} ${e.text}`));
         if (log.childElementCount > 300) log.firstChild.remove();
         if (e.clip) addClip(e);
+        if (e.corrected) correctClip(e.corrected);
       }
       if (s.events.length) { if (atEnd) log.scrollTop = log.scrollHeight; showPlayer(); }
       showUpload(s.upload, s.upload_states ?? {});

@@ -3,14 +3,14 @@
 use crate::{
     config::Config,
     console, crash,
-    encode::{Channels, DEFAULT_ARTIST, Mp3, Tags, write_clip},
-    n1mm::{self, Contact, Dedup},
+    encode::{self, Channels, DEFAULT_ARTIST, Mp3, Tags, write_clip},
+    n1mm::{self, Contact, Correction, Dedup, Packet},
     ring::{Frame, Ring, peak_db},
 };
 use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::Serialize;
 use std::{
-    collections::{BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     io::ErrorKind,
     net::UdpSocket,
     path::{Path, PathBuf},
@@ -52,9 +52,21 @@ pub struct Event {
     pub level: Level,
     pub text: String,
     pub clip: Option<Clip>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corrected: Option<Corrected>,
+}
+
+/// A recording listed before that has another name now.
+#[derive(Clone, Serialize)]
+pub struct Corrected {
+    /// The event that announced it.
+    pub id: u64,
+    pub clip: Clip,
 }
 
 const MAX_EVENTS: usize = 500;
+/// Rescoring a contest may send an edit of each QSO.
+const MAX_CORRECTIONS: usize = 20_000;
 /// N1MM timestamps are whole seconds, so a QSO may look up to a second older than it is. Also
 /// allows for small clock differences between networked PCs.
 const CLOCK_SLACK: i64 = 2;
@@ -73,6 +85,8 @@ const MINUTE: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 60_00
 pub enum ClipNews<'a> {
     /// It is written. `silent`: there is no sound in it.
     Saved { path: &'a Path, silent: bool },
+    /// Its QSO was corrected in the log, so it has another name now.
+    Renamed { from: &'a Path, to: &'a Path },
 }
 
 /// What is done about QSO clips.
@@ -134,6 +148,8 @@ pub struct Engine {
     closed: Condvar,
     /// Files being written, so two clips never share a name.
     writing: Mutex<HashSet<PathBuf>>,
+    /// Edits of QSOs whose recordings are written. The first is being dealt with.
+    corrections: Mutex<VecDeque<Correction>>,
     /// Continuous recording is asked to end its file and pause, and confirms with `paused`.
     hold: AtomicBool,
     paused: AtomicBool,
@@ -150,7 +166,7 @@ pub struct Engine {
 /// The clips that wait for the end of their audio, or are being written.
 #[derive(Default)]
 struct Clips {
-    waiting: BTreeSet<u64>,
+    waiting: BTreeMap<u64, Contact>,
     last_id: u64,
     /// When quitting: no new ones, and those waiting are saved at once with the audio so far.
     closed: bool,
@@ -179,7 +195,6 @@ fn sanitize(s: &str) -> String {
 /// `<contest>_<year>/<call>_de_<mycall>_<contest>_<mode>_<YYYYMMDD_HHMMSS>Z_<band>MHz.mp3`,
 /// the 2.x naming that N1MM's log playback expects.
 pub fn clip_path(c: &Contact) -> PathBuf {
-    let dir = sanitize(&format!("{}_{}", c.contest, c.time.year()));
     let name = format!(
         "{}_de_{}_{}_{}_{}Z_{}MHz.mp3",
         c.call,
@@ -189,7 +204,16 @@ pub fn clip_path(c: &Contact) -> PathBuf {
         c.time.format("%Y%m%d_%H%M%S"),
         c.band
     );
-    Path::new(&dir).join(sanitize(&name))
+    contest_dir(&c.contest, c.time).join(sanitize(&name))
+}
+
+fn contest_dir(contest: &str, time: DateTime<Utc>) -> PathBuf {
+    sanitize(&format!("{contest}_{}", time.year())).into()
+}
+
+/// The tags of a logged contact's recording: it is filed under the operator's call and the contest.
+fn tags_of<'a>(c: &'a Contact, title: &'a str, year: &'a str) -> Tags<'a> {
+    Tags { title, artist: &c.mycall, album: &c.contest, year, run: c.run }
 }
 
 impl Engine {
@@ -202,6 +226,7 @@ impl Engine {
             clips: Mutex::default(),
             closed: Condvar::new(),
             writing: Mutex::default(),
+            corrections: Mutex::default(),
             hold: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             continuous_running: AtomicBool::new(false),
@@ -288,6 +313,10 @@ impl Engine {
 
     /// Prints a console line and keeps it for the GUI.
     pub fn log(&self, level: Level, text: String, clip: Option<Clip>) {
+        self.add_event(level, text, clip, None);
+    }
+
+    fn add_event(&self, level: Level, text: String, clip: Option<Clip>, corrected: Option<Corrected>) {
         let time = Utc::now().format("%m-%d %H:%M:%S").to_string();
         console::line(format!("{time} {text}"));
         let mut ev = lock(&self.events);
@@ -295,7 +324,7 @@ impl Engine {
             ev.pop_front();
         }
         let id = ev.back().map_or(1, |e| e.id + 1);
-        ev.push_back(Event { id, time, level, text, clip });
+        ev.push_back(Event { id, time, level, text, clip, corrected });
     }
 
     /// Events newer than `id`, oldest first.
@@ -317,13 +346,16 @@ impl Engine {
 
     /// Handles one UDP datagram from the logger.
     pub fn on_packet(self: &Arc<Self>, data: &[u8], now: DateTime<Utc>) {
-        if !lock(&self.dedup).is_new(data) {
-            return;
+        let text = String::from_utf8_lossy(data);
+        match n1mm::read(&text, now) {
+            Some(Packet::New(c)) if lock(&self.dedup).is_new(data) => self.on_contact(c, now),
+            // The same one twice does no harm, and a QSO may be changed back and forth.
+            Some(Packet::Corrected(c)) => self.on_correction(c),
+            _ => log::debug!("ignored packet: {text}"),
         }
-        let Some(c) = n1mm::parse(&String::from_utf8_lossy(data), now) else {
-            log::debug!("ignored packet: {}", String::from_utf8_lossy(data));
-            return;
-        };
+    }
+
+    fn on_contact(self: &Arc<Self>, c: Contact, now: DateTime<Utc>) {
         let cfg = self.cfg();
         let what = format!("{} {} {}", c.call, c.band, c.mode);
         let age = (now - c.time).num_seconds();
@@ -366,6 +398,7 @@ impl Engine {
             time: now,
             original: true,
             run: None,
+            id: String::new(),
         };
         let start = now - TimeDelta::seconds((cfg.pre + cfg.post) as i64);
         self.clip(start, now, c, Channels::Stereo, false);
@@ -382,16 +415,26 @@ impl Engine {
         }
         clips.last_id += 1;
         let id = clips.last_id;
-        clips.waiting.insert(id);
+        let failed = format!("FAILED {} {} {}", c.call, c.band, c.mode);
+        clips.waiting.insert(id, c);
         drop(clips);
         let me = Arc::clone(self);
-        let failed = format!("FAILED {} {} {}", c.call, c.band, c.mode);
         let text = failed.clone();
         let started = thread::Builder::new().name("clip".into()).spawn(move || {
-            if let Err(e) = crash::catch(|| me.write(start, end, c, ch, qso)) {
-                me.alert(Alert::Clip, Level::Error, format!("{text}: {e:#}"));
+            let written = crash::catch(|| me.write(start, end, id, ch, qso));
+            let mut clips = lock(&me.clips);
+            let last = clips.waiting.remove(&id);
+            match (written, last) {
+                // Corrected in the log while it was being written.
+                (Ok(Some(old)), Some(contact)) if clip_path(&old) != clip_path(&contact) => {
+                    me.correct(Correction { contact, old_call: old.call, old_time: old.time });
+                }
+                (Err(e), _) => {
+                    drop(clips);
+                    me.alert(Alert::Clip, Level::Error, format!("{text}: {e:#}"));
+                }
+                _ => {}
             }
-            lock(&me.clips).waiting.remove(&id);
         });
         if let Err(e) = started {
             lock(&self.clips).waiting.remove(&id);
@@ -399,10 +442,12 @@ impl Engine {
         }
     }
 
-    /// Waits for `end`, then writes the clip.
-    fn write(&self, start: DateTime<Utc>, end: DateTime<Utc>, c: Contact, ch: Channels, qso: bool) {
+    /// Waits for `end`, then writes the clip that waits as `id`. Returns its contact as it was then,
+    /// if there is a file.
+    fn write(&self, start: DateTime<Utc>, end: DateTime<Utc>, id: u64, ch: Channels, qso: bool) -> Option<Contact> {
         // Half a second of margin so the capture callback has delivered `end`.
         self.nap((end + TimeDelta::milliseconds(500) - Utc::now()).to_std().unwrap_or_default());
+        let c = lock(&self.clips).waiting.get(&id)?.clone();
         let rel = clip_path(&c);
         let (frames, rate) = self.read_span(start, end);
         let secs = frames.len() as f32 / rate as f32;
@@ -417,10 +462,11 @@ impl Engine {
         let res = if frames.is_empty() {
             Err(anyhow::anyhow!("no audio captured"))
         } else {
-            // Logged contacts are filed under the operator's call and the contest.
-            let (artist, album) = if qso { (c.mycall.as_str(), c.contest.as_str()) } else { (DEFAULT_ARTIST, "") };
             let year = end.year().to_string();
-            let tags = Tags { title: &title, artist, album, year: &year, run: c.run };
+            let mut tags = tags_of(&c, &title, &year);
+            if !qso {
+                (tags.artist, tags.album) = (DEFAULT_ARTIST, "");
+            }
             write_clip(&path, rate, cfg.rate, ch, &frames, &tags)
         };
         lock(&self.writing).remove(&path);
@@ -434,7 +480,7 @@ impl Engine {
                         &format!("the recording of {} is silent, check the input device", c.call),
                     );
                 }
-                let (call, band, mode, contest) = (c.call, c.band, c.mode, c.contest);
+                let (call, band, mode, contest) = (c.call.clone(), c.band.clone(), c.mode.clone(), c.contest.clone());
                 let clip = Clip { call, band, mode, contest, secs: Some(secs), peak_db: Some(db), path };
                 let hook = qso.then(|| self.on_qso_clip.get()).flatten();
                 let file = hook.is_some().then(|| clip.path.clone());
@@ -442,8 +488,120 @@ impl Engine {
                 if let (Some(f), Some(path)) = (hook, &file) {
                     f(ClipNews::Saved { path, silent });
                 }
+                Some(c)
             }
-            Err(e) => self.alert(Alert::Clip, Level::Error, format!("FAILED {shown}: {e:#}")),
+            Err(e) => {
+                self.alert(Alert::Clip, Level::Error, format!("FAILED {shown}: {e:#}"));
+                None
+            }
+        }
+    }
+
+    /// Handles an edit in the log. A recording that is not written yet gets the right name from the
+    /// start.
+    fn on_correction(self: &Arc<Self>, fix: Correction) {
+        let mut clips = lock(&self.clips);
+        let Some(c) = clips.waiting.values_mut().find(|c| fix.is_about(c)) else {
+            drop(clips);
+            return self.correct(fix);
+        };
+        let old = std::mem::replace(c, fix.contact);
+        if clip_path(&old) != clip_path(c) {
+            let text = format!("QSO {} {} {}: corrected in the log, was {}", c.call, c.band, c.mode, old.call);
+            drop(clips);
+            self.log(Level::Info, text, None);
+        }
+    }
+
+    /// Puts an edit in the queue for recordings that are written. They are dealt with one after the
+    /// other, on a thread of their own: a QSO may be corrected more than once.
+    fn correct(self: &Arc<Self>, fix: Correction) {
+        let mut queue = lock(&self.corrections);
+        if queue.len() == MAX_CORRECTIONS {
+            log::warn!("too many corrections at once: {} left out", fix.contact.call);
+            return;
+        }
+        queue.push_back(fix);
+        if queue.len() > 1 {
+            return; // the thread is at work
+        }
+        let me = Arc::clone(self);
+        let started = thread::Builder::new().name("corrections".into()).spawn(move || {
+            loop {
+                let Some(fix) = lock(&me.corrections).front().cloned() else { return };
+                if let Err(e) = crash::catch(|| me.rename(&fix)) {
+                    me.log(Level::Error, format!("correcting {}: {e:#}", fix.old_call), None);
+                }
+                let mut queue = lock(&me.corrections);
+                queue.pop_front();
+                if queue.is_empty() {
+                    return;
+                }
+            }
+        });
+        if let Err(e) = started {
+            queue.clear();
+            log::error!("corrections: {e}");
+        }
+    }
+
+    /// Gives the recording of a QSO that was corrected in the log the name and tags it should have.
+    /// Only if it is certain which one it is.
+    fn rename(&self, fix: &Correction) {
+        let (c, dir) = (&fix.contact, self.cfg().dir);
+        let to = dir.join(clip_path(c));
+        if c.call == fix.old_call && c.time == fix.old_time && to.exists() {
+            return; // something else was edited
+        }
+        let start = sanitize(&format!("{}_de_{}_", fix.old_call, c.mycall));
+        let time = format!("_{}Z_", fix.old_time.format("%Y%m%d_%H%M%S"));
+        let is_it = |p: &PathBuf| {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            name.starts_with(&start) && name.contains(&time) && name.ends_with(".mp3")
+        };
+        // One of this session, or else in the contest's folder.
+        let mut found: Vec<PathBuf> = self.qso_clips().into_iter().map(|(_, p)| p).filter(is_it).collect();
+        found.retain(|p| p.is_file());
+        if found.is_empty() {
+            let folder = dir.join(contest_dir(&c.contest, fix.old_time));
+            let files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path());
+            found = files.filter(is_it).collect();
+        }
+        let what = format!("{} corrected in the log", fix.old_call);
+        let from = match &found[..] {
+            [] => return log::debug!("{what}: no recording of it"),
+            [one] => one,
+            _ => return self.log(Level::Info, format!("{what}: it has {} recordings, not renamed", found.len()), None),
+        };
+        let stem = |p: &Path| p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let title = stem(&to);
+        if stem(from).starts_with(&title) {
+            return;
+        }
+        let path = self.claim(to);
+        let year = c.time.year().to_string();
+        let renamed = encode::rename_clip(from, &path, &tags_of(c, &title, &year));
+        lock(&self.writing).remove(&path);
+        let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if let Err(e) = renamed {
+            let text = format!("{what}, but {} could not be renamed to {}: {e:#}", name(from), name(&path));
+            return self.log(Level::Warn, text, None);
+        }
+        let mut corrected = None;
+        for e in lock(&self.events).iter_mut() {
+            if let Some(clip) = e.clip.as_mut().filter(|clip| clip.path == *from) {
+                clip.path.clone_from(&path);
+                clip.call.clone_from(&c.call);
+                clip.band.clone_from(&c.band);
+                clip.mode.clone_from(&c.mode);
+                clip.contest.clone_from(&c.contest);
+                corrected = Some(Corrected { id: e.id, clip: clip.clone() });
+            }
+        }
+        let shown = path.strip_prefix(&dir).unwrap_or(&path).display();
+        self.add_event(Level::Info, format!("{what}: {} is now {shown}", name(from)), None, corrected);
+        if let Some(f) = self.on_qso_clip.get() {
+            f(ClipNews::Renamed { from, to: &path });
         }
     }
 
@@ -508,11 +666,13 @@ impl Engine {
         };
         if !quick {
             let now = lock(&self.clips).waiting.clone();
-            wait(Duration::from_secs(self.cfg().post as u64) + SLOW_DISK, &|c| c.waiting.is_disjoint(&now));
+            let done = |c: &Clips| now.keys().all(|id| !c.waiting.contains_key(id));
+            wait(Duration::from_secs(self.cfg().post as u64) + SLOW_DISK, &done);
         }
         lock(&self.clips).closed = true;
         self.closed.notify_all();
-        wait(if quick { QUICK_EXIT } else { SLOW_DISK }, &|c| c.waiting.is_empty());
+        let done = |c: &Clips| c.waiting.is_empty() && lock(&self.corrections).is_empty();
+        wait(if quick { QUICK_EXIT } else { SLOW_DISK }, &done);
         self.hold.store(true, Ordering::SeqCst);
         let until = Instant::now() + QUICK_EXIT;
         while self.continuous_running.load(Ordering::SeqCst)
@@ -844,9 +1004,9 @@ mod tests {
         let e = Engine::new(cfg, ring);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s = Arc::clone(&seen);
-        e.set_on_qso_clip(move |ClipNews::Saved { path, silent }| {
-            assert!(!silent);
-            lock(&s).push(path.to_owned())
+        e.set_on_qso_clip(move |news| match news {
+            ClipNews::Saved { path, silent: false } => lock(&s).push(path.to_owned()),
+            _ => panic!(),
         });
 
         e.on_packet(packet(now, "UT0UM").as_bytes(), now);
@@ -865,6 +1025,124 @@ mod tests {
         assert_eq!(hotkeys, 2, "the hotkey clips were written but not passed on");
     }
 
+    /// N1MM's packet about a QSO that was `old` and is `new` now.
+    fn edit(old: (DateTime<Utc>, &str), new: (DateTime<Utc>, &str)) -> String {
+        let old_time = old.0.format("%Y-%m-%d %H:%M:%S");
+        let before = format!("<oldtimestamp>{old_time}</oldtimestamp><oldcall>{}</oldcall></contactreplace>", old.1);
+        packet(new.0, new.1).replace("<contactinfo>", "<contactreplace>").replace("</contactinfo>", &before)
+    }
+
+    /// An engine with two seconds of audio that saves clips of one second at once.
+    fn quick_engine(tmp: &Tmp, now: DateTime<Utc>) -> Arc<Engine> {
+        let cfg = Config { pre: 1, post: 0, dir: tmp.0.clone(), ..Config::default() };
+        let ring = Arc::new(Mutex::new(Ring::new(8000, 60)));
+        lock(&ring).push((0..3 * 8000).map(|n| [((n % 20) * 1000) as i16; 2]), now);
+        Engine::new(cfg, ring)
+    }
+
+    fn corrected(e: &Engine) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !lock(&e.corrections).is_empty() {
+            assert!(Instant::now() < until, "{:?}", texts(e));
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_qso_corrected_before_it_is_saved_gets_the_right_name() {
+        let tmp = Tmp::new("corrected-early");
+        let cfg = Config { pre: 1, post: 2, dir: tmp.0.clone(), ..Config::default() };
+        let e = Engine::new(cfg, Arc::new(Mutex::new(Ring::new(8000, 60))));
+        let now = Utc::now();
+        run_until(&e, "some audio", || lock(&e.ring).written() > 1000);
+        e.on_packet(packet(now, "W1AW").as_bytes(), now);
+        e.on_packet(packet(now, "G4XYZ").as_bytes(), now);
+        e.on_packet(edit((now, "W1AW"), (now, "W1AX")).as_bytes(), now);
+        e.on_packet(edit((now, "W1AX"), (now, "W1AY")).as_bytes(), now);
+        run_until(&e, "the clips", || e.pending() == 0);
+        corrected(&e);
+        let mut names: Vec<String> =
+            e.qso_clips().iter().map(|(_, p)| p.file_name().unwrap().to_string_lossy()[..5].to_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["G4XYZ", "W1AY_"], "{:?}", texts(&e));
+        assert!(e.qso_clips().iter().all(|(_, p)| p.is_file()));
+        let log = texts(&e);
+        assert!(log.iter().any(|t| t == "QSO W1AY 14 CW: corrected in the log, was W1AX"), "{log:?}");
+    }
+
+    #[test]
+    fn a_saved_recording_follows_the_log() {
+        let tmp = Tmp::new("corrected");
+        let now = Utc::now();
+        let e = quick_engine(&tmp, now);
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t = Arc::clone(&told);
+        e.set_on_qso_clip(move |news| {
+            if let ClipNews::Renamed { from, to } = news {
+                assert!(!from.exists() && to.is_file());
+                lock(&t).push((from.to_owned(), to.to_owned()));
+            }
+        });
+        let year = tmp.0.join(format!("OKOMDX_DX_{}", now.year()));
+        let file = |time: DateTime<Utc>, call: &str| {
+            year.join(format!("{call}_de_K3IT_OKOMDX_DX_CW_{}Z_14MHz.mp3", time.format("%Y%m%d_%H%M%S")))
+        };
+        let files = || {
+            let mut f: Vec<_> = std::fs::read_dir(&year).unwrap().map(|f| f.unwrap().path()).collect();
+            f.sort();
+            f
+        };
+        let fix = |e: &Arc<Engine>, xml: String| {
+            e.on_packet(xml.as_bytes(), now);
+            corrected(e);
+        };
+        e.on_packet(packet(now, "UT0UM").as_bytes(), now);
+        settle(&e);
+        assert_eq!(files(), [file(now, "UT0UM")], "{:?}", texts(&e));
+
+        // The same packet twice, as N1MM may send it to two addresses.
+        let id = e.qso_clips()[0].0;
+        for _ in 0..2 {
+            fix(&e, edit((now, "UT0UM"), (now, "UT0UN")));
+        }
+        assert_eq!(files(), [file(now, "UT0UN")], "{:?}", texts(&e));
+        assert_eq!(*lock(&told), [(file(now, "UT0UM"), file(now, "UT0UN"))]);
+        // The list shows it in the same place.
+        assert_eq!(e.qso_clips(), [(id, file(now, "UT0UN"))]);
+        let news: Vec<Corrected> = e.events_since(id).into_iter().filter_map(|e| e.corrected).collect();
+        assert_eq!((news.len(), news[0].id, news[0].clip.call.as_str()), (1, id, "UT0UN"));
+        let mp3 = std::fs::read(file(now, "UT0UN")).unwrap();
+        let has = |s: &str| mp3.windows(s.len()).any(|w| w == s.as_bytes());
+        assert!(has("UT0UN_de_K3IT") && !has("UT0UM"), "the title too");
+
+        // Another time, back again, and something that is not in the name.
+        let later = now + TimeDelta::minutes(1);
+        fix(&e, edit((now, "UT0UN"), (later, "UT0UN")));
+        assert_eq!(files(), [file(later, "UT0UN")]);
+        fix(&e, edit((later, "UT0UN"), (now, "UT0UM")));
+        fix(&e, edit((now, "UT0UM"), (now, "UT0UM")));
+        fix(&e, edit((now, "NEVER"), (now, "HEARD")));
+        assert_eq!(files(), [file(now, "UT0UM")], "{:?}", texts(&e));
+        assert_eq!(lock(&told).len(), 3);
+
+        // After a restart, there is only the file.
+        let e = quick_engine(&tmp, now);
+        fix(&e, edit((now, "UT0UM"), (now, "UT0UN")));
+        assert_eq!(files(), [file(now, "UT0UN")], "{:?}", texts(&e));
+        assert!(e.qso_clips().is_empty(), "nothing is recorded");
+
+        // Which of two is it?
+        e.on_packet(packet(now, "UT0UN").as_bytes(), now);
+        settle(&e);
+        assert_eq!(files().len(), 2);
+        std::fs::rename(&e.qso_clips()[0].1, year.join("away")).unwrap();
+        std::fs::copy(file(now, "UT0UN"), file(now, "UT0UN").to_string_lossy().replace("14MHz", "7MHz")).unwrap();
+        let before = files();
+        fix(&e, edit((now, "UT0UN"), (now, "UT0UO")));
+        assert_eq!(files(), before);
+        assert!(texts(&e).iter().any(|t| t == "UT0UN corrected in the log: it has 2 recordings, not renamed"));
+    }
+
     #[test]
     fn a_dead_so2r_channel_is_silent() {
         let tmp = Tmp::new("so2r");
@@ -876,8 +1154,11 @@ mod tests {
         let e = Engine::new(cfg, ring);
         let told = Arc::new(Mutex::new(Vec::new()));
         let t = Arc::clone(&told);
-        e.set_on_qso_clip(move |ClipNews::Saved { path, silent }| {
-            lock(&t).push((path.file_name().unwrap().to_string_lossy()[..6].to_owned(), silent))
+        e.set_on_qso_clip(move |news| match news {
+            ClipNews::Saved { path, silent } => {
+                lock(&t).push((path.file_name().unwrap().to_string_lossy()[..6].to_owned(), silent))
+            }
+            _ => panic!(),
         });
         e.on_packet(packet(now, "RADIO1").as_bytes(), now);
         e.on_packet(packet(now, "RADIO2").replace("<radionr>1", "<radionr>2").as_bytes(), now);

@@ -24,6 +24,10 @@ pub fn patiently<T>(f: impl Fn() -> Result<T>) -> Result<T> {
     }
 }
 
+pub fn remove(path: &Path) -> Result<()> {
+    patiently(|| std::fs::remove_file(path))
+}
+
 /// Renames a file, replacing `to` if it exists.
 pub fn rename(from: &Path, to: &Path) -> Result<()> {
     patiently(|| std::fs::rename(from, to))

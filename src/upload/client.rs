@@ -401,6 +401,16 @@ impl Client {
         Ok(serde_json::from_value(v["left"].clone()).ok())
     }
 
+    /// Removes a recording that this computer (or its account) uploaded. False if there is none.
+    pub fn remove(&self, basename: &str) -> Result<bool, Fail> {
+        let url = format!("{}/v1/recordings/{}", self.server, encode(basename));
+        match finish(self.with_auth(self.agent.delete(url)).call()) {
+            Ok(_) => Ok(true),
+            Err(Fail::Offline(e)) if e.starts_with("HTTP 404") => Ok(false),
+            Err(f) => Err(f),
+        }
+    }
+
     /// Asks which of these `(basename, md5)` the site already has (500 at most).
     pub fn check(&self, items: &[(String, String)]) -> Result<Checked, Fail> {
         let items: Vec<Value> = items.iter().map(|(b, h)| json!({ "basename": b, "md5": h })).collect();

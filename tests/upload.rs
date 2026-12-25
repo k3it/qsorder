@@ -630,6 +630,143 @@ fn log_qso(s: &Station) {
     s.engine.on_packet(packet.as_bytes(), now);
 }
 
+/// Gives a clip the name (and new tags) that its QSO has after a correction in the log.
+fn correct(u: &Uploader, from: &Path, call: &str) -> PathBuf {
+    let name = from.file_name().unwrap().to_string_lossy().into_owned();
+    let to = from.with_file_name(format!("{call}{}", &name[name.find('_').unwrap()..]));
+    let mut body = std::fs::read(from).unwrap();
+    body.extend(call.bytes());
+    std::fs::write(&to, body).unwrap();
+    std::fs::remove_file(from).unwrap();
+    u.on_clip(ClipNews::Renamed { from, to: &to });
+    to
+}
+
+#[test]
+fn corrections_in_the_log_reach_the_site() {
+    let s = Station::new("corrected");
+    let u = s.uploader_with(Some(1));
+    let sent = s.clip("W1AW");
+    u.enqueue(&sent, true);
+    until("the upload", || done(&u, &sent));
+
+    // One more is on its way, and one waits.
+    s.server.state().put_delay = Duration::from_millis(300);
+    let (going, waiting) = (s.clip("G3AAA"), s.clip("OK1ABC"));
+    u.enqueue(&going, true);
+    until("the next upload", || u.state_of(&going) == Some(State::Uploading));
+    u.enqueue(&waiting, true);
+    let fixed = [correct(&u, &sent, "W1AX"), correct(&u, &going, "G3AAB"), correct(&u, &waiting, "OK1ABD")];
+    until("the new names", || fixed.iter().all(|c| done(&u, c)));
+    let name = |call: &str| format!("{call}_de_k3it_test_cw_20261215_101010z_14mhz.mp3");
+    until("the old ones are gone", || s.server.files() == ["g3aab", "ok1abd", "w1ax"].map(name));
+    let puts: Vec<String> = s.server.seen("put").iter().map(|p| p.path["/v1/recordings/".len()..].into()).collect();
+    assert!(!puts.contains(&name("ok1abc")), "it never went under its old name: {puts:?}");
+    // The one on its way may or may not have been read when it got its new name.
+    let old = puts.iter().filter(|p| [name("w1aw"), name("g3aaa")].contains(p)).count();
+    assert_eq!((puts.len(), s.log_has("removed from the site, it was corrected")), (3 + old, old), "{puts:?}");
+    until("both answers", || s.server.seen("delete").len() == 2);
+    assert_eq!((status(&u).shared, status(&u).queued, status(&u).rejected), (3, 0, 0));
+    assert_eq!(s.log_has("the file is gone"), 0);
+
+    // And back again.
+    let sent = correct(&u, &fixed[0], "W1AW");
+    until("the first name", || done(&u, &sent));
+    until("the other is gone", || s.server.files() == ["g3aab", "ok1abd", "w1aw"].map(name));
+    u.stop();
+}
+
+#[test]
+fn the_old_name_stays_on_the_site_until_the_new_one_is_there() {
+    let s = Station::new("corrected-order");
+    let u = s.uploader();
+    let sent: Vec<PathBuf> = (0..25).map(|n| s.clip(&format!("OLD{n}"))).collect();
+    for c in &sent {
+        u.enqueue(c, true);
+    }
+    until("the uploads", || sent.iter().all(|c| done(&u, c)));
+
+    // No uploads left: what is there stays.
+    s.server.state().me = me(true, unix_now() - 10, json!({ "k3it": 0 }), serde_json::Value::Null);
+    let left = json!({ "error": "no-credits", "left": { "call": "k3it", "free": 0, "paid": 0 } });
+    s.server.script("put", (0..4).map(|_| Answer::new(402, left.clone())));
+    let fixed: Vec<PathBuf> = (0..25).map(|n| correct(&u, &sent[n], &format!("NEW{n}"))).collect();
+    until("the block", || status(&u).blocked == Some(Blocked::NoCredits));
+    thread::sleep(Duration::from_millis(300));
+    let have = |what: &str| s.server.files().iter().filter(|f| f.starts_with(what)).count();
+    assert_eq!((have("old"), have("new")), (25, 0));
+    assert_eq!(status(&u).queued, 25);
+
+    s.server.state().me = me(true, unix_now() - 10, json!({ "k3it": 0 }), json!({ "paid": 100, "packs": [] }));
+    until("the new names", || fixed.iter().all(|c| done(&u, c)));
+    until("the old ones are gone", || have("old") == 0);
+    assert_eq!((have("new"), status(&u).shared), (25, 25));
+    let at =
+        |route: &str, name: &str| s.server.seen(route).iter().filter(|r| r.path.contains(name)).map(|r| r.at).max();
+    for n in 0..25 {
+        assert!(at("delete", &format!("old{n}_")) > at("put", &format!("new{n}_")), "{n}");
+    }
+    u.stop();
+}
+
+#[test]
+fn a_name_that_cannot_be_removed_holds_up_nothing() {
+    let s = Station::new("corrected-late");
+    let u = s.uploader();
+    let sent = s.clip("W1AW");
+    u.enqueue(&sent, true);
+    until("the upload", || done(&u, &sent));
+    s.server.script("delete", (0..4).map(|_| Answer::error(500, "internal")));
+    let fixed = correct(&u, &sent, "W1AX");
+    let more = ["A1", "B2", "C3"].map(|c| s.clip(c));
+    for c in &more {
+        u.enqueue(c, true);
+    }
+    until("the uploads", || more.iter().chain([&fixed]).all(|c| done(&u, c)));
+    assert_eq!((status(&u).retry_secs, s.log_has("offline"), s.log_has("fail")), (None, 0, 0));
+    until("the fifth try", || s.server.files().len() == 4);
+    assert_eq!(s.server.seen("delete").len(), 5);
+
+    // One that the site does not have, or that another station sent, is left alone.
+    let gone = correct(&u, &fixed, "W1AY");
+    s.server.state().files.remove("w1ax_de_k3it_test_cw_20261215_101010z_14mhz.mp3");
+    until("the upload", || done(&u, &gone));
+    until("the question", || s.server.seen("delete").len() == 6);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(s.server.seen("delete").len(), 6, "asked once");
+    u.stop();
+}
+
+#[test]
+fn corrections_queue_nothing_that_was_not_queued() {
+    let s = Station::new("corrected-off");
+    let set = |upload: bool| {
+        let cfg = Config { upload, ..s.engine.cfg() };
+        s.engine.set_cfg(cfg);
+    };
+    set(false);
+    let u = s.uploader();
+    let clip = s.write("CQWW_2025", &clip_name("W1AW"), b"ID3 recorded with uploads off");
+    u.on_clip(ClipNews::Saved { path: &clip, silent: false });
+    let silent = s.write("CQWW_2025", &clip_name("SILENT"), b"ID3 silent");
+    u.on_clip(ClipNews::Saved { path: &silent, silent: true });
+    set(true);
+    let o = scan(&u, false);
+    assert_eq!((o.missing, s.asked()), (1, vec![clip_name("W1AW").to_lowercase()]));
+    let clip = correct(&u, &clip, "W1AX");
+    correct(&u, &silent, "SILENCE");
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(status(&u).queued, 0);
+    assert!(s.server.seen("put").is_empty() && s.server.seen("delete").is_empty());
+
+    // What the search found is uploaded under its new name.
+    u.queue_older().unwrap();
+    until("the upload", || done(&u, &clip));
+    assert_eq!(s.server.files(), [clip_name("W1AX").to_lowercase()]);
+    assert_eq!(scan(&u, false).missing, 0, "the silent one is still known as silent");
+    u.stop();
+}
+
 /// Files named like QSO clips that hold no usable audio.
 const DAMAGED: [(&str, &[u8]); 4] = [
     ("EMPTY_de_K3IT_CQWW_CW_20251129_101010Z_14MHz.mp3", b""),
