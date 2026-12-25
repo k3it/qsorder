@@ -155,6 +155,12 @@ impl Inner {
     fn all_fail(&self) -> bool {
         self.failing.len() >= MANY
     }
+
+    /// Nothing may be sent now.
+    fn must_wait(&self) -> bool {
+        let until = self.paused.as_ref().map(|p| p.0).into_iter().chain(self.backoff.map(|b| b.1)).max();
+        self.blocked.is_some() || until.is_some_and(|t| t > Instant::now())
+    }
 }
 
 /// The sharing light in the GUI's top bar.
@@ -616,11 +622,20 @@ impl Uploader {
             return idle;
         }
         // Each stream sends one job and wakes this thread when it is done.
-        let one = self.engine.cfg().upload_max_kbps.is_some() || lock(&self.st).all_fail();
-        let streams = if one { 1 } else { *lock(&self.at_once) };
+        let capped = self.engine.cfg().upload_max_kbps.is_some();
         let mut workers = lock(&self.workers);
         workers.retain(|w| !w.is_finished());
-        while self.in_flight.load(Ordering::SeqCst) < streams {
+        loop {
+            // In this order: a stream that is done has noted before what stops the next ones.
+            let going = self.in_flight.load(Ordering::SeqCst);
+            let (stop, all_fail) = {
+                let st = lock(&self.st);
+                (st.must_wait(), st.all_fail())
+            };
+            let most = if capped || all_fail { 1 } else { *lock(&self.at_once) };
+            if stop || going >= most {
+                break;
+            }
             let Some(job) = self.queue.claim(Utc::now(), live_only) else { break };
             self.in_flight.fetch_add(1, Ordering::SeqCst);
             let (me, client, back) = (Arc::clone(self), client.clone(), job.clone());
