@@ -84,8 +84,10 @@ where
     // If this panics, `crash::keep_running` starts the server again.
     let runtime = runtime::Builder::new_current_thread().enable_all().build().expect("no web server");
     runtime.block_on(async {
-        listener.set_nonblocking(true).expect("no web server");
-        let listener = listener.try_clone().and_then(tokio::net::TcpListener::from_std);
+        let listener = listener.try_clone().and_then(|l| {
+            l.set_nonblocking(true)?; // on the copy: on Windows, it does not take this over
+            tokio::net::TcpListener::from_std(l)
+        });
         accept(listener.expect("no web server"), Arc::new(handle)).await
     })
 }
