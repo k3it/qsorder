@@ -56,6 +56,9 @@ button, input, select { font: inherit; color: inherit; }
 .brand { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; font-weight: 800; }
 .brand img { width: 28px; height: 28px; }
 #conn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#clock.warn { font-weight: 700; cursor: help; }
+/* Whether the logger is heard on the port: the same lights as for sharing. */
+#logger { display: flex; margin-left: -8px; padding: 4px; }
 #lan { display: inline-flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
 #lan #url { overflow: hidden; text-overflow: ellipsis; min-width: 6ch; }
 #lan .btn { flex: none; }
@@ -202,23 +205,23 @@ legend { padding: 0 5px; font-weight: 700; color: var(--accent); }
 /* The sharing light in the top bar: opens Share; on other computers, just the light. */
 #share { flex: 0 1 auto; min-width: 0; max-width: 48vw; padding-inline: 8px; }
 #share > span { overflow: hidden; text-overflow: ellipsis; }
-#share .dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--dim); border: 1px solid var(--lo-2); }
-#share[data-light="on"] .dot { background: var(--accent); }
-#share[data-light="live"] .dot { background: var(--ok); }
-#share[data-light="quiet"] .dot { background: #0d4019; }
-:root[data-theme="dark"] #share[data-light="quiet"] .dot { background: #1a5530; }
-#share[data-light="waiting"] .dot { background: var(--focus); }
-#share[data-light="stopped"] .dot { background: var(--danger); }
+.dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--dim); border: 1px solid var(--lo-2); }
+[data-light="on"] .dot { background: var(--accent); }
+[data-light="live"] .dot { background: var(--ok); }
+[data-light="quiet"] .dot { background: #0d4019; }
+:root[data-theme="dark"] [data-light="quiet"] .dot { background: #1a5530; }
+[data-light="waiting"] .dot { background: var(--focus); }
+[data-light="stopped"] .dot { background: var(--danger); }
 #share-count { font-weight: 400; color: var(--dim); }
 .remote #share { border-color: transparent; box-shadow: none; background: none; cursor: default; }
 @media (max-width: 760px) { #share-count { display: none; } }
 .badge.up { background: none; border: 1px solid var(--lo); }
 .badge.up.done { border-color: var(--ok); color: var(--ok); }
 .badge.up.failed { border-color: var(--warn); color: var(--warn); }
-#consent { max-width: min(440px, calc(100vw - 20px)); padding: 0; color: var(--text); }
-#consent::backdrop { background: rgba(0,0,0,.35); }
-#consent p { margin: 4px 2px 8px; }
-#consent .row { justify-content: flex-end; }
+#ask { max-width: min(440px, calc(100vw - 20px)); padding: 0; color: var(--text); }
+#ask::backdrop { background: rgba(0,0,0,.35); }
+#ask p { margin: 4px 2px 8px; }
+#ask .row { justify-content: flex-end; }
 </style>
 <script>
 // Before first paint, so the theme never flashes.
@@ -239,6 +242,7 @@ systemDark.onchange = applyTheme;
   </h1>
   <span id="remote" hidden></span>
   <span id="conn" class="dim" role="status"></span>
+  <span id="logger" role="img" data-light="off" hidden><span class="dot"></span></span>
   <span id="lan" class="dim" hidden>· Remote GUI (read only): <a id="url" class="mono" target="_blank" rel="noopener" title="The address without its key. Copy link gives the full secret link to pass on."></a><button id="copy" class="btn" type="button" title="Copy the secret link: anyone who has it can watch and listen">Copy link</button></span>
   <a id="update" class="local-only" target="_blank" rel="noopener" title="Opens the download page. Nothing is installed by itself; Config turns this notice off." hidden></a>
   <button id="listen" class="btn remote-only" type="button" title="Listen to the station's audio as it happens"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12"/></svg><span>Listen live</span></button>
@@ -341,12 +345,13 @@ systemDark.onchange = applyTheme;
     </div>
 </section>
 
-<dialog id="consent" class="win out" aria-labelledby="consent-title">
+<dialog id="ask" class="win out" aria-labelledby="ask-title" aria-describedby="ask-text">
   <form method="dialog">
-    <div class="title"><h2 id="consent-title">Share QSOs</h2></div>
+    <div class="title"><h2 id="ask-title"></h2></div>
     <div class="body">
-      <p>QSO audio will be public: searchable by the DX callsign on qsorder.hamradiomap.com. Hotkey, Snap buffer and continuous recordings never leave this computer.</p>
-      <div class="row"><button class="btn primary" value="on">Turn on</button><button class="btn" value="cancel">Cancel</button></div>
+      <p id="ask-text"></p>
+      <input id="ask-value" class="input mono" aria-labelledby="ask-text" readonly>
+      <div class="row"><button id="ask-yes" class="btn primary" value="yes"></button><button id="ask-no" class="btn" value="no">Cancel</button></div>
     </div>
   </form>
 </dialog>
@@ -385,10 +390,28 @@ for (const [win, [button, close]] of Object.entries(WINDOWS)) {
   $(close).onclick = () => { showWindow(win, false); $(button).focus(); };
 }
 addEventListener('keydown', e => {
-  if (e.key !== 'Escape' || $('consent').open) return;
+  if (e.key !== 'Escape' || $('ask').open) return;
   const open = Object.keys(WINDOWS).find(win => !$(win).hidden);
   if (open) $(WINDOWS[open][1]).click();
 });
+
+/** Asks a question in the page: true for `yes`. The browser's own confirm() and prompt() do
+    nothing in the desktop app on macOS. With `value`, shows a text to copy instead. */
+function ask(title, text, yes, value) {
+  const d = $('ask');
+  $('ask-title').textContent = title;
+  $('ask-text').textContent = text;
+  $('ask-value').hidden = value === undefined;
+  $('ask-value').value = value ?? '';
+  $('ask-yes').textContent = yes;
+  $('ask-no').hidden = value !== undefined;
+  return new Promise(done => {
+    d.returnValue = '';
+    d.addEventListener('close', () => done(d.returnValue === 'yes'), { once: true });
+    d.showModal();
+    if (value !== undefined) $('ask-value').select();
+  });
+}
 
 // In the desktop app (which loads the page with ?app): open the full GUI in the default browser.
 // The app sends its window to the tray when it sees this.
@@ -404,7 +427,7 @@ $('copy').onclick = async () => {
     $('copy').textContent = 'Copied';
     setTimeout(() => $('copy').textContent = 'Copy link', 1500);
   } catch {
-    prompt('Secret link (anyone who has it can watch and listen):', secretLink);
+    ask('Secret link', 'Copy this link. Anyone who has it can watch and listen.', 'Close', secretLink);
   }
 };
 
@@ -484,10 +507,15 @@ $('theme').onclick = () => {
   applyTheme();
 };
 $('exit').onclick = async () => {
-  if (!confirm('Quit qsorder? Recording will stop.')) return;
+  if (!await ask('Quit qsorder', 'Quit qsorder? Recording will stop.', 'Quit')) return;
   try { await post('/api/exit'); } catch { /* the connection just drops */ }
 };
-const tick = () => { $('clock').textContent = new Date().toISOString().slice(11, 19) + 'Z'; };
+let clockTrouble = null; // what is wrong with the clocks, if anything
+const tick = () => {
+  $('clock').textContent = (clockTrouble ? '\u26A0\uFE0E ' : '') + new Date().toISOString().slice(11, 19) + 'Z';
+  $('clock').classList.toggle('warn', !!clockTrouble);
+  $('clock').title = clockTrouble ?? '';
+};
 setInterval(tick, 1000);
 tick();
 
@@ -658,27 +686,46 @@ let clips = [], current = null, boot = null, lastEvent = 0; // clips: newest fir
 const clock = s => Number.isFinite(s) ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}` : '0:00';
 const callOf = c => NAMES[c.call] ?? c.call;
 
+/** What a clip's card says; again after its QSO was corrected in the log. */
+function label(clip) {
+  const badges = [];
+  if (clip.peak_db !== null && clip.peak_db < -60) badges.push(el('span', { className: 'badge warn', title: 'Check the input device' }, 'silent?'));
+  if (!(clip.call in NAMES)) badges.push(...[`${clip.band} MHz`, clip.mode, clip.contest].map(t => el('span', { className: 'badge' }, t)));
+  clip.name.textContent = callOf(clip);
+  clip.badges.replaceChildren(...badges);
+  clip.up = null; // showUpload adds it
+}
+
+function correctClip({ id, clip }) {
+  const c = clips.find(c => c.id === id);
+  if (!c) return;
+  label(Object.assign(c, clip));
+  if (c === current) showNow();
+}
+
 function addClip(e) {
-  const c = e.clip, manual = c.call in NAMES;
-  const badges = el('span', { className: 'badges grow' });
-  if (c.peak_db !== null && c.peak_db < -60) badges.append(el('span', { className: 'badge warn', title: 'Check the input device' }, 'silent?'));
-  if (!manual) badges.append(...[`${c.band} MHz`, c.mode, c.contest].map(t => el('span', { className: 'badge' }, t)));
-  const disc = el('span', { className: 'disc' });
-  const card = el('button', { className: 'card', type: 'button' }, disc, el('b', {}, callOf(c)), badges,
-    el('span', { className: 'len mono' }, c.secs === null ? 'hourly file' : `${Math.round(c.secs)} s`),
+  const badges = el('span', { className: 'badges grow' }), name = el('b'), disc = el('span', { className: 'disc' });
+  const card = el('button', { className: 'card', type: 'button' }, disc, name, badges,
+    el('span', { className: 'len mono' }, e.clip.secs === null ? 'hourly file' : `${Math.round(e.clip.secs)} s`),
     el('time', { className: 'mono' }, e.time.slice(6) + 'Z'));
-  const clip = { ...c, id: e.id, card, disc, badges };
+  const clip = { ...e.clip, id: e.id, card, disc, name, badges };
+  label(clip);
   card.onclick = () => current === clip ? toggle() : play(clip);
   clips.unshift(clip);
   $('clips').prepend(el('li', {}, card));
   if (clips.length > 500) { clips.pop(); $('clips').lastChild.remove(); }
 }
 
+function showNow() {
+  const { band, mode } = current;
+  $('now').replaceChildren(el('b', {}, callOf(current)), [band !== '0' && band && `${band} MHz`, mode !== 'RF' && mode].filter(Boolean).map(t => ` · ${t}`).join(''));
+}
+
 function play(clip) {
   current = clip;
   audio.src = `/clip/${clip.id}?b=${boot}`;
   $('player').hidden = false;
-  $('now').replaceChildren(el('b', {}, callOf(clip)), [clip.band !== '0' && clip.band && `${clip.band} MHz`, clip.mode !== 'RF' && clip.mode].filter(Boolean).map(t => ` · ${t}`).join(''));
+  showNow();
   $('seek').value = 0;
   audio.play().catch(() => {});
   showPlayer();
@@ -755,6 +802,7 @@ async function pollStatus() {
         log.append(el('li', { className: e.level }, `${e.time} ${e.text}`));
         if (log.childElementCount > 300) log.firstChild.remove();
         if (e.clip) addClip(e);
+        if (e.corrected) correctClip(e.corrected);
       }
       if (s.events.length) { if (atEnd) log.scrollTop = log.scrollHeight; showPlayer(); }
       showUpload(s.upload, s.upload_states ?? {});
@@ -778,8 +826,14 @@ async function pollStatus() {
       $('conn').textContent = s.exiting ? 'Quitting as soon as queued QSOs are saved…'
         : s.restarting ? 'Restarting as soon as queued QSOs are saved…'
         : `v${s.version} · UDP port ${config.port}`;
+      const logger = $('logger');
+      logger.hidden = s.exiting || s.restarting;
+      logger.dataset.light = s.logger.light;
+      if (logger.title !== s.logger.text) logger.title = logger.ariaLabel = s.logger.text;
+      if (clockTrouble !== s.clock) { clockTrouble = s.clock; tick(); }
     } catch {
       $('conn').className = 'bad';
+      $('logger').hidden = true;
       $('lan').hidden = true;
       $('conn').textContent = 'Not connected: qsorder is not running';
     }
@@ -970,7 +1024,7 @@ async function browse(f, pick) {
 $('form').addEventListener('change', autosave);
 $('form').onsubmit = e => { e.preventDefault(); autosave(); }; // Enter inside a field
 $('defaults').onclick = async () => {
-  if (!confirm('Restore every setting to its default value?')) return;
+  if (!await ask('Config', 'Restore every setting to its default value?', 'Restore defaults')) return;
   const patch = Object.fromEntries(FIELDS.filter(f => !f.input.disabled).map(f => [f.name, info.defaults[f.name]]));
   if (await save(patch)) flash('Settings restored to defaults.');
 };
@@ -1038,7 +1092,7 @@ function showUpload(u, states) {
   $('up-detail').textContent = u?.limits_detail ? `· ${u.limits_detail}` : '';
   $('up-off').hidden = !!u;
   // Only a problem gets a line here: when all is well, the queue line says it.
-  const trouble = on && (u.blocked || u.paused_secs != null || u.retry_secs != null);
+  const trouble = on && (u.blocked || u.paused_secs != null || u.retry_secs != null || u.rest_secs != null);
   $('up-state').hidden = !trouble;
   $('up-state').textContent = trouble ? u.state : '';
   $('up-more').hidden = !u;
@@ -1050,6 +1104,7 @@ function showUpload(u, states) {
     const failed = u.conflict + u.rejected;
     $('up-queue').textContent = [
       u.queued ? `${count(u.queued)} waiting to upload` + (u.queued_live ? `, ${count(u.queued_live)} of them new` : '') : on ? 'Nothing waiting to upload' : '',
+      on && u.older_wait ? 'older recordings go on when you stop logging QSOs' : '',
       failed ? `${count(failed)} not uploaded, see the log` : '',
     ].filter(Boolean).join(' · ');
     $('up-disconnect').hidden = !u.has_key;
@@ -1090,14 +1145,7 @@ function showCodes(u) {
   $('up-codes').replaceChildren(...items.map(t => el('li', {}, t)));
 }
 
-function askConsent() {
-  return new Promise(done => {
-    const d = $('consent');
-    d.returnValue = '';
-    d.addEventListener('close', () => done(d.returnValue === 'on'), { once: true });
-    d.showModal();
-  });
-}
+const askConsent = () => ask('Share QSOs', 'QSO audio will be public: searchable by the DX callsign on qsorder.hamradiomap.com. Hotkey, Snap buffer and continuous recordings never leave this computer.', 'Turn on');
 
 async function uploadAction(action, body = {}) {
   const r = await post(`/api/upload/${action}`, JSON.stringify(body));
@@ -1152,7 +1200,7 @@ $('up-connect').onclick = async () => {
       r = await uploadAction('connect', { code });
     } catch (err) {
       if (err.status !== 409) throw err;
-      if (!confirm('This PC is connected to another account. Switch to the new one? Its paid uploads stop applying to this PC.')) return;
+      if (!await ask('Account and codes', 'This PC is connected to another account. Switch to the new one? Its paid uploads stop applying to this PC.', 'Switch')) return;
       r = await uploadAction('connect', { code, switch: true });
     }
     $('up-code').value = '';
@@ -1167,8 +1215,8 @@ $('up-connect').onclick = async () => {
 };
 $('up-code').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('up-connect').click(); } });
 
-async function newKey(question) {
-  if (!confirm(question)) return;
+async function newKey(question, yes) {
+  if (!await ask('Account and codes', question, yes)) return;
   try {
     await uploadAction('disconnect');
     upMsg('Disconnected. A new key is made at the next upload.');
@@ -1190,9 +1238,10 @@ function showFolders() {
 
 async function setFolders(dirs) {
   upMsg();
+  const added = dirs.length > (config.upload_folders ?? []).length;
   try {
-    await save({ upload_folders: dirs });
-    await uploadAction('rescan');
+    await save({ upload_folders: dirs }); // qsorder looks again by itself, but not during a contest
+    if (added) await uploadAction('rescan');
   } catch (err) {
     upMsg(err.message, true);
   }
@@ -1210,6 +1259,7 @@ function showOlder(u, on) {
   const o = u.older ?? {}, plural = n => n === 1 ? 'recording is' : 'recordings are';
   let text = '';
   if (!on) text = 'Turn uploads on to look for older QSO recordings.';
+  else if (o.waiting) text = 'qsorder looks for previous QSO recordings when you stop logging QSOs. Rescan looks now.';
   else if (o.scanning) text = `Looking for previous QSO recordings: ${o.progress ?? ''}…`;
   else if (o.error) text = `Could not finish looking: ${o.error}`;
   else if (o.done && o.missing) {
@@ -1235,7 +1285,7 @@ function showOlder(u, on) {
   }
   $('up-queue-older').hidden = !(on && o.done && o.missing && !o.scanning);
   $('up-contact').hidden = !(on && o.contact_needed && o.missing && !o.scanning);
-  $('up-rescan').disabled = !on || !!o.scanning;
+  $('up-rescan').disabled = !on || !!(o.scanning && !o.waiting);
   $('up-queue-older').dataset.over = o.over ?? 0;
 }
 
@@ -1246,7 +1296,7 @@ $('up-rescan').onclick = async () => {
 
 $('up-queue-older').onclick = async () => {
   const over = Number($('up-queue-older').dataset.over);
-  if (over && !confirm(`${count(over)} of these are more than this PC can upload now. They wait in the queue until more uploads are available. Queue them all?`)) return;
+  if (over && !await ask('Older recordings', `${count(over)} of these are more than this PC can upload now. They wait in the queue until more uploads are available. Queue them all?`, 'Queue them all')) return;
   $('up-queue-older').disabled = true;
   upMsg();
   try {
@@ -1269,8 +1319,8 @@ $('up-contact').onclick = async () => {
     upMsg(err.message, true);
   }
 };
-$('up-disconnect').onclick = () => newKey('Disconnect this PC from its account? QSOs still upload, as a PC without an account. Connecting again needs a registration code, and backfill codes entered on this PC must be entered again.');
-$('up-reconnect').onclick = () => newKey("This PC's upload key is no longer valid. Make a new one? If this PC was connected to an account, connect it again with a registration code.");
+$('up-disconnect').onclick = () => newKey('Disconnect this PC from its account? QSOs still upload, as a PC without an account. Connecting again needs a registration code, and backfill codes entered on this PC must be entered again.', 'Disconnect');
+$('up-reconnect').onclick = () => newKey("This PC's upload key is no longer valid. Make a new one? If this PC was connected to an account, connect it again with a registration code.", 'Make a new key');
 
 pollStatus();
 pollWaterfall();

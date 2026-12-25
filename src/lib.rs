@@ -2,11 +2,17 @@
 
 pub mod app;
 pub mod audio;
+pub mod clock;
 pub mod config;
+pub mod console;
+pub mod crash;
 pub mod encode;
 pub mod engine;
+pub mod files;
 pub mod hotkey;
+pub mod http;
 pub mod live;
+pub mod logger;
 pub mod n1mm;
 pub mod ring;
 pub mod update;

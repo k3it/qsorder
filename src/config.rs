@@ -1,12 +1,18 @@
 //! Settings: defaults, overlaid by the config file, overlaid by command-line flags.
 
+use crate::files;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
+    fs::File,
+    io::Write,
     net::{TcpListener, UdpSocket},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// Output rates LAME supports.
@@ -160,20 +166,26 @@ pub struct Store {
     pub file: PathBuf,
     pub overrides: Map<String, Value>,
     saved: Mutex<Config>,
+    /// The file is there but could not be read, so `saved` holds defaults. It is read again before
+    /// anything is saved, and never replaced while it cannot be read.
+    unread: AtomicBool,
 }
 
 impl Store {
-    /// Also returns a warning when the file was unusable and defaults were taken instead.
+    /// Also returns a warning when the file, or some settings in it, could not be used.
     pub fn load(file: PathBuf, overrides: Map<String, Value>) -> (Self, Option<String>) {
-        let (saved, warning) = match read(&file) {
-            Ok(c) => (c, None),
+        let (saved, warning, unread) = match read(&file) {
+            Ok((c, None)) => (c, None, false),
+            Ok((c, Some(problem))) => {
+                let kept = keep_bad(&file, &c);
+                (c, Some(format!("settings: {problem} ({kept})")), false)
+            }
             Err(e) => {
-                let bad = file.with_extension("json.bad");
-                std::fs::rename(&file, &bad).ok();
-                (Config::default(), Some(format!("settings reset to defaults, old file is {}: {e:#}", bad.display())))
+                let text = format!("settings: {} could not be read, so the defaults are used: {e}", file.display());
+                (Config::default(), Some(text), true)
             }
         };
-        (Self { file, overrides, saved: Mutex::new(saved) }, warning)
+        (Self { file, overrides, saved: Mutex::new(saved), unread: AtomicBool::new(unread) }, warning)
     }
 
     /// The settings this run should use.
@@ -189,6 +201,15 @@ impl Store {
             bail!("{k} is set on the command line for this run");
         }
         let mut saved = crate::engine::lock(&self.saved);
+        if self.unread.load(Ordering::SeqCst) {
+            let (c, problem) = read(&self.file)
+                .with_context(|| format!("{} cannot be read, and is not overwritten", self.file.display()))?;
+            if problem.is_some() {
+                keep_bad(&self.file, &c);
+            }
+            *saved = c;
+            self.unread.store(false, Ordering::SeqCst);
+        }
         let old = saved.with(&self.overrides)?;
         let next = saved.with(patch)?;
         let new = next.with(&self.overrides)?;
@@ -206,24 +227,54 @@ impl Store {
     }
 }
 
-fn read(file: &Path) -> Result<Config> {
-    let text = match std::fs::read_to_string(file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+/// The settings in `file`, and what is wrong with it, if anything: settings that cannot be used
+/// are at their defaults. An error means that the file could not be read at all.
+fn read(file: &Path) -> std::io::Result<(Config, Option<String>)> {
+    let bytes = match files::patiently(|| std::fs::read(file)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Config::default(), None)),
         r => r?,
     };
-    let c: Config = serde_json::from_str(&text)?;
-    c.validate()?;
-    Ok(c)
+    // Edited by hand, it may start with a byte order mark (Notepad).
+    let text = String::from_utf8_lossy(&bytes);
+    let map: Map<String, Value> = match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+        Ok(map) => map,
+        Err(e) => return Ok((Config::default(), Some(format!("the file is damaged, back to the defaults: {e}")))),
+    };
+    let (mut c, mut bad) = (Config::default(), vec![]);
+    // One by one, so that one bad value costs only itself. `upload` last: it needs the consent.
+    let (last, first): (Vec<_>, Vec<_>) = map.into_iter().partition(|(k, _)| k == "upload");
+    for (k, v) in first.into_iter().chain(last) {
+        match c.with(&Map::from_iter([(k.clone(), v)])).and_then(|c| c.validate().map(|()| c)) {
+            Ok(next) => c = next,
+            Err(_) => bad.push(k),
+        }
+    }
+    let problem = (!bad.is_empty()).then(|| format!("{} not usable, back to the default", bad.join(", ")));
+    Ok((c, problem))
 }
 
-/// Writes a temporary file first so a crash never leaves half a config.
+/// Keeps a copy of a settings file with problems, and puts the usable settings in its place.
+/// Says where the copy is.
+fn keep_bad(file: &Path, usable: &Config) -> String {
+    let bad = file.with_extension("json.bad");
+    match std::fs::copy(file, &bad).map_err(anyhow::Error::from).and_then(|_| write(file, usable)) {
+        Ok(()) => format!("the old file is {}", bad.display()),
+        Err(e) => format!("the file stays as it is: {e:#}"),
+    }
+}
+
+/// Writes a temporary file first, all the way to the disk, so that neither a crash nor a power cut
+/// leaves half a config.
 fn write(file: &Path, c: &Config) -> Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = file.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(c)?)?;
-    Ok(std::fs::rename(tmp, file)?)
+    let mut f = File::create(&tmp)?;
+    f.write_all(&serde_json::to_vec_pretty(c)?)?;
+    f.sync_all()?;
+    drop(f);
+    Ok(files::rename(&tmp, file)?)
 }
 
 #[cfg(test)]
@@ -274,8 +325,52 @@ mod tests {
         assert_eq!((c.pre, c.post, c.station), (25, 5, None));
 
         std::fs::write(&file, "{ nope").unwrap();
+        let (s, warn) = Store::load(file.clone(), Map::new());
+        assert!(warn.unwrap().contains("damaged") && s.effective().unwrap() == Config::default());
+        assert_eq!(std::fs::read_to_string(dir.join("config.json.bad")).unwrap(), "{ nope");
+        assert!(Store::load(file, Map::new()).1.is_none(), "warned once");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_bad_value_costs_only_itself() {
+        let dir = std::env::temp_dir().join(format!("qsorder-cfg-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        let text = json!({ "rate": 44000, "port": "abc", "device": "USB Audio", "pre": 30, "upload": true,
+            "upload_consent": "2026-12-15T10:00:00Z", "from_a_newer_version": 1 });
+        // As Notepad saves it.
+        std::fs::write(&file, format!("\u{feff}{text}")).unwrap();
+        let (s, warn) = Store::load(file.clone(), Map::new());
+        let warn = warn.unwrap();
+        assert!(warn.starts_with("settings: port, rate not usable, back to the default (the old file is "), "{warn}");
+        let c = s.effective().unwrap();
+        assert_eq!((c.rate, c.port, c.device.as_deref(), c.pre, c.upload), (11025, 12060, Some("USB Audio"), 30, true));
+        // The good ones are saved, so the next start has nothing to complain about.
         let (s, warn) = Store::load(file, Map::new());
-        assert!(warn.is_some() && s.effective().unwrap() == Config::default());
+        assert!(warn.is_none() && s.effective().unwrap() == c);
+        assert!(std::fs::read_to_string(dir.join("config.json.bad")).unwrap().contains("44000"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("qsorder-cfg-unread-{}", std::process::id()));
+        let file = dir.join("config.json");
+        // A folder in its place: it is there, but reading it fails, on every system.
+        std::fs::create_dir_all(&file).unwrap();
+        let (s, warn) = Store::load(file.clone(), Map::new());
+        assert!(warn.unwrap().contains("could not be read, so the defaults are used"));
+        let change = map(json!({ "post": 5, "dir": dir.join("out") }));
+        let e = format!("{:#}", s.update(&change).unwrap_err());
+        assert!(e.contains("cannot be read, and is not overwritten"), "{e}");
+        assert!(file.is_dir());
+
+        // Readable again: the change goes on top of what it says.
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, r#"{ "pre": 33, "device": "USB" }"#).unwrap();
+        let c = s.update(&change).unwrap();
+        assert_eq!((c.pre, c.post, c.device.as_deref()), (33, 5, Some("USB")));
         std::fs::remove_dir_all(dir).ok();
     }
 

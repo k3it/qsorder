@@ -1,10 +1,10 @@
-//! Uploading QSO clips to qsorder.hamradiomap.com, where anyone can find them by either callsign.
+//! Uploading QSO clips to qsorder.hamradiomap.com, where anyone can find them by the DX callsign.
 //!
 //! Each QSO clip goes into a durable queue first (`queue`). One background thread watches the
-//! settings and the site, and hands jobs to upload streams: one stream per logical CPU, or one
-//! when the upload speed is capped. New clips go before older recordings. Offline, jobs wait
-//! (across restarts too) and go out when the network returns. Limits are whatever the site reports; nothing about them is fixed
-//! here.
+//! settings and the site, and hands jobs to upload streams: as many as the line is quick enough
+//! for, or one when the upload speed is capped. New clips go before older recordings. Offline, jobs
+//! wait (across restarts too) and go out when the network returns. Limits are whatever the site
+//! reports; nothing about them is fixed here.
 
 pub mod backfill;
 pub mod client;
@@ -12,29 +12,39 @@ pub mod credentials;
 pub mod names;
 pub mod queue;
 
-use crate::engine::{Engine, Level, lock};
+use crate::{
+    crash,
+    engine::{ClipNews, Engine, Level, lock},
+};
 use anyhow::Context;
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use client::{Account, Client, Fail, Grant, Left, Me, Redeemed};
 use credentials::Credentials;
-use queue::{Content, Contents, Job, Queue, Scanned, Site, State};
+use queue::{Content, Contents, Job, New, Queue, Scanned, Site, State};
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
+/// When this many files in a row fail, the trouble is not the files.
+const MANY: usize = 3;
+/// Names removed from the site at a time, so that uploads do not wait long.
+const REMOVE: usize = 10;
+
 /// How long the uploader waits for things. Tests shorten all of it.
 #[derive(Clone, Debug)]
 pub struct Timing {
-    /// Waits after network errors, timeouts and server faults; the last one repeats.
+    /// Waits of all uploads while the site cannot be reached; the last one repeats.
     pub backoff: Vec<Duration>,
+    /// Waits of one file whose upload fails while the site can be reached.
+    pub file_backoff: Vec<Duration>,
     /// Longest sleep between looks at the settings and the queue.
     pub idle: Duration,
     /// How often to ask the site again while uploads are blocked (no uploads left, say).
@@ -50,6 +60,14 @@ pub struct Timing {
     /// Least time between two questions to the site about older recordings, to stay below its
     /// rate limit.
     pub check_every: Duration,
+    /// Older recordings wait until no QSO has been logged for this long.
+    pub contest: Duration,
+    /// How long the site may take to answer an upload, besides the time for sending the file.
+    pub answer: Duration,
+    /// One more upload may go at once after one that took less than this,
+    pub quick: Duration,
+    /// and one less after one that took longer than this.
+    pub slow: Duration,
 }
 
 impl Default for Timing {
@@ -57,6 +75,7 @@ impl Default for Timing {
         let min = |m: u64| Duration::from_secs(m * 60);
         Timing {
             backoff: vec![Duration::from_secs(30), min(1), min(2), min(5), min(10), min(15)],
+            file_backoff: vec![Duration::from_secs(30), min(2), min(10), min(60)],
             idle: Duration::from_secs(3),
             blocked_check: min(60),
             purchase_every: min(2),
@@ -64,6 +83,10 @@ impl Default for Timing {
             switch_jitter: min(10),
             live_for: min(30),
             check_every: Duration::from_millis(2100),
+            contest: min(10),
+            answer: Duration::from_secs(30),
+            quick: Duration::from_secs(5),
+            slow: Duration::from_secs(12),
         }
     }
 }
@@ -74,7 +97,7 @@ pub struct Options {
     pub timing: Timing,
     /// How long to wait for the queue while another qsorder (one restarting) still has it.
     pub queue_wait: Duration,
-    /// Most uploads at once when the speed is not capped; `None`: one per logical CPU.
+    /// Most uploads at once, on a quick line and without a speed cap; `None`: one per logical CPU.
     pub streams: Option<usize>,
 }
 
@@ -115,11 +138,29 @@ struct Inner {
     paused: Option<(Instant, String)>,
     /// Step in `Timing::backoff`, and until when.
     backoff: Option<(usize, Instant)>,
+    /// Jobs that failed since an upload last worked, while the site could be reached. `MANY` of
+    /// them, and all uploads wait as if offline; then one goes at a time until one works.
+    failing: HashSet<u64>,
     last_error: Option<String>,
     purchase_until: Option<Instant>,
+    /// Failed tries to remove names from the site, and when to try again.
+    removal: Option<(usize, Instant)>,
     /// When to ask `/v1/me` again because metering starts or a new year begins.
     switch_at: Option<Instant>,
     announced: bool,
+}
+
+impl Inner {
+    /// The site can be reached but does not take uploads.
+    fn all_fail(&self) -> bool {
+        self.failing.len() >= MANY
+    }
+
+    /// Nothing may be sent now.
+    fn must_wait(&self) -> bool {
+        let until = self.paused.as_ref().map(|p| p.0).into_iter().chain(self.backoff.map(|b| b.1)).max();
+        self.blocked.is_some() || until.is_some_and(|t| t > Instant::now())
+    }
 }
 
 /// The sharing light in the GUI's top bar.
@@ -160,6 +201,10 @@ pub struct Status {
     pub paused_secs: Option<u64>,
     pub paused_code: Option<String>,
     pub retry_secs: Option<u64>,
+    /// Everything queued has failed before and waits for its next try.
+    pub rest_secs: Option<u64>,
+    /// The older recordings in the queue wait because QSOs are being logged.
+    pub older_wait: bool,
     pub last_error: Option<String>,
     /// Whether uploads count against limits now, by the site's clock.
     pub metering_on: Option<bool>,
@@ -201,12 +246,17 @@ pub struct Uploader {
     wake: Condvar,
     stop: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
-    /// Upload streams: at most this many at once, with no speed cap.
+    /// Most uploads at once,
     streams: usize,
+    /// how many the line is quick enough for, by the last uploads,
+    at_once: Mutex<usize>,
+    /// and how many are going now.
     in_flight: AtomicUsize,
     workers: Mutex<Vec<JoinHandle<()>>>,
     backfilling: AtomicBool,
     older: Mutex<backfill::Older>,
+    /// Number of the last scan for older recordings that was started; earlier ones stop.
+    scan_no: AtomicU64,
     /// When the site was last asked about older recordings.
     last_check: Mutex<Option<Instant>>,
 }
@@ -249,6 +299,20 @@ fn span(d: Duration) -> String {
         90..5400 => format!("{} min", s.div_ceil(60)),
         _ => format!("{} h", s.div_ceil(3600)),
     }
+}
+
+/// How many uploads may go at once after one that took `took` (`None`: it ran out of time), when
+/// `now` were allowed and `most` is the limit. `waiting`: more are waiting to be sent. On a slow line
+/// it goes down to one: split among many, the line would be too slow for any of them to get through
+/// in time.
+fn next_at_once(now: usize, most: usize, took: Option<Duration>, waiting: bool, t: &Timing) -> usize {
+    let n = match took {
+        None => now / 2,
+        Some(d) if d > t.slow => now.saturating_sub(1),
+        Some(d) if d < t.quick && waiting => now + 1,
+        Some(_) => now,
+    };
+    n.clamp(1, most)
 }
 
 /// What the site has said, for the limits lines.
@@ -318,6 +382,7 @@ impl Uploader {
             }
         };
         let st = Inner { has_key: creds.is_some(), me_wanted: true, ..Inner::default() };
+        let streams = opts.streams.unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get())).max(1);
         let me = Arc::new(Uploader {
             engine,
             queue,
@@ -331,15 +396,17 @@ impl Uploader {
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
             thread: Mutex::new(None),
-            streams: opts.streams.unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get())).max(1),
+            streams,
+            at_once: Mutex::new(streams.min(2)),
             in_flight: AtomicUsize::new(0),
             workers: Mutex::new(vec![]),
             backfilling: AtomicBool::new(false),
             older: Mutex::default(),
+            scan_no: AtomicU64::new(0),
             last_check: Mutex::new(None),
         });
         let u = Arc::clone(&me);
-        *lock(&me.thread) = Some(thread::spawn(move || u.run()));
+        *lock(&me.thread) = Some(crash::keep_running(&me.engine, "uploading", move || u.run()));
         if me.engine.cfg().upload {
             me.start_scan(false).ok();
         }
@@ -368,21 +435,62 @@ impl Uploader {
         self.engine.log(level, text, None);
     }
 
+    /// Queues a clip just recorded, unless there is no sound in it, and follows new names.
+    pub fn on_clip(&self, news: ClipNews) {
+        match news {
+            ClipNews::Saved { path, silent: false } => self.enqueue(path, true),
+            // Noted with uploads off too, so it is not found as an older recording later.
+            ClipNews::Saved { path, silent: true } => {
+                match std::path::absolute(path).and_then(|p| Ok((queue::read_file(&p)?, p))) {
+                    Ok((file, p)) => self.pass_over(&p, &file, Content::Silent),
+                    Err(e) => log::warn!("upload: reading {}: {e}", path.display()),
+                }
+                if self.engine.cfg().upload {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    self.log(Level::Info, format!("{name} not uploaded: it is silent"));
+                }
+            }
+            ClipNews::Renamed { from, to } => {
+                if let Err(e) = self.renamed(from, to) {
+                    self.log(Level::Warn, format!("upload: {} has a new name: {e:#}", from.display()));
+                }
+            }
+        }
+    }
+
+    /// A clip has another name because its QSO was corrected in the log. The site gets it under that
+    /// name; a copy that it has under the old one is removed there.
+    fn renamed(&self, from: &Path, to: &Path) -> anyhow::Result<()> {
+        let (from, path) = (std::path::absolute(from)?, std::path::absolute(to)?);
+        let file = queue::read_file(&path)?;
+        if self.queue.scanned(&from).is_some_and(|s| s.content == Some(Content::Silent)) {
+            self.pass_over(&path, &file, Content::Silent);
+        }
+        let basename = names::site_name(&path).context("the file has no usable name")?;
+        // Found by the last search for older recordings.
+        for f in lock(&self.older).found.iter_mut().filter(|f| f.path == from) {
+            (f.path, f.basename) = (path.clone(), basename.clone());
+            (f.md5, f.size) = (file.md5.clone(), file.size);
+        }
+        // Only what was in the queue goes there under the new name.
+        if self.queue.state_of(&from).is_some() {
+            let again = self.takes_name(&path) && self.takes_audio(&path, &file.head);
+            let new = New { path, basename, md5: file.md5, size: file.size, live: true };
+            self.queue.renamed(&from, new, again, Utc::now())?;
+            self.poke();
+        }
+        Ok(())
+    }
+
     /// Queues a clip, if uploads are on and its name and contents are ones the site takes.
     pub fn enqueue(&self, path: &Path, live: bool) {
-        if !self.engine.cfg().upload {
-            return;
-        }
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if let Err(skip) = names::upload_check(path) {
-            self.log(Level::Info, format!("{name} not uploaded: {skip}"));
+        if !self.takes_name(path) {
             return;
         }
         let add = || -> anyhow::Result<()> {
             let path = std::path::absolute(path)?;
             let c = queue::read_file(&path).with_context(|| format!("reading {}", path.display()))?;
-            if let Err(skip) = names::audio_check(&path, &c.head) {
-                self.log(Level::Warn, format!("{name} not uploaded: {skip}"));
+            if !self.takes_audio(&path, &c.head) {
                 return Ok(());
             }
             let basename = names::site_name(&path).context("the file has no usable name")?;
@@ -392,11 +500,38 @@ impl Uploader {
             Ok(())
         };
         if let Err(e) = add() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
             self.log(Level::Warn, format!("upload: could not queue {name}: {e:#}"));
         }
     }
 
-    fn run(self: Arc<Self>) {
+    /// Whether uploads are on, and the site takes this file name. The log tells if it does not.
+    fn takes_name(&self, path: &Path) -> bool {
+        if !self.engine.cfg().upload {
+            return false;
+        }
+        let skip = names::upload_check(path).err();
+        if let Some(skip) = &skip {
+            self.not_taken(Level::Info, path, skip);
+        }
+        skip.is_none()
+    }
+
+    /// Whether the site takes a file that begins with `head`. The log tells if it does not.
+    fn takes_audio(&self, path: &Path, head: &[u8]) -> bool {
+        let skip = names::audio_check(path, head).err();
+        if let Some(skip) = &skip {
+            self.not_taken(Level::Warn, path, skip);
+        }
+        skip.is_none()
+    }
+
+    fn not_taken(&self, level: Level, path: &Path, skip: &names::Skip) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        self.log(level, format!("{name} not uploaded: {skip}"));
+    }
+
+    fn run(self: &Arc<Self>) {
         while !self.stop.load(Ordering::SeqCst) {
             let wait = self.step().min(self.timing.idle);
             let st = lock(&self.st);
@@ -427,6 +562,12 @@ impl Uploader {
         lock(&self.creds).is_some()
     }
 
+    /// Whether only new clips go out now. While QSOs are being logged, older recordings take nothing
+    /// from the internet connection, which may be needed for the contest.
+    fn live_only(&self) -> bool {
+        self.engine.last_qso().is_some_and(|t| t.elapsed() < self.timing.contest)
+    }
+
     /// One look at the settings, the site and the queue. Returns how long to rest.
     fn step(self: &Arc<Self>) -> Duration {
         let idle = self.timing.idle;
@@ -450,7 +591,8 @@ impl Uploader {
                 return until - now;
             }
         }
-        let waiting = self.queue.next(Utc::now()).is_some();
+        let live_only = self.live_only();
+        let waiting = self.queue.next(Utc::now(), live_only).is_some();
         // The key is made when there is something to send, not before.
         if !waiting && !self.has_key() {
             return idle;
@@ -466,7 +608,7 @@ impl Uploader {
             // Cleared before asking, not on the answer: a code connected meanwhile asks again,
             // since this answer may predate it.
             lock(&self.st).me_wanted = false;
-            match client.me() {
+            match self.ask_me(&client) {
                 Ok(me) => self.got_me(me),
                 Err(f) => {
                     lock(&self.st).me_wanted = true;
@@ -475,24 +617,117 @@ impl Uploader {
                 }
             }
         }
-        if lock(&self.st).blocked.is_some() {
+        let blocked = lock(&self.st).blocked;
+        if !matches!(blocked, Some(Blocked::Reconnect | Blocked::Disabled)) {
+            self.remove_old_names(&client);
+        }
+        if blocked.is_some() {
             return idle;
         }
         // Each stream sends one job and wakes this thread when it is done.
-        let streams = if self.engine.cfg().upload_max_kbps.is_some() { 1 } else { self.streams };
+        let capped = self.engine.cfg().upload_max_kbps.is_some();
         let mut workers = lock(&self.workers);
         workers.retain(|w| !w.is_finished());
-        while self.in_flight.load(Ordering::SeqCst) < streams {
-            let Some(job) = self.queue.claim(Utc::now()) else { break };
+        loop {
+            // In this order: a stream that is done has noted before what stops the next ones.
+            let going = self.in_flight.load(Ordering::SeqCst);
+            let (stop, all_fail) = {
+                let st = lock(&self.st);
+                (st.must_wait(), st.all_fail())
+            };
+            let most = if capped || all_fail { 1 } else { *lock(&self.at_once) };
+            if stop || going >= most {
+                break;
+            }
+            let Some(job) = self.queue.claim(Utc::now(), live_only) else { break };
             self.in_flight.fetch_add(1, Ordering::SeqCst);
-            let (me, client) = (Arc::clone(self), client.clone());
-            workers.push(thread::spawn(move || {
-                me.send(&client, job);
+            let (me, client, back) = (Arc::clone(self), client.clone(), job.clone());
+            let started = thread::Builder::new().name("upload".into()).spawn(move || {
+                let again = job.clone();
+                if let Err(e) = crash::catch(|| me.send(&client, job)) {
+                    me.not_sent(again, &format!("{e:#}"));
+                }
                 me.in_flight.fetch_sub(1, Ordering::SeqCst);
                 me.poke();
-            }));
+            });
+            match started {
+                Ok(worker) => workers.push(worker),
+                Err(e) => {
+                    self.not_sent(back, &e.to_string());
+                    self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
         }
         idle
+    }
+
+    /// Removes the copies from the site that have an old name, because the QSOs were corrected in the
+    /// log.
+    fn remove_old_names(&self, client: &Client) {
+        let mut last = lock(&self.st).removal;
+        if last.is_some_and(|(_, at)| at > Instant::now()) {
+            return;
+        }
+        for name in self.queue.removals(REMOVE) {
+            match client.remove(&name) {
+                Ok(true) => self.log(Level::Info, format!("upload: {name} removed from the site, it was corrected")),
+                Ok(false) => log::debug!("upload: the site does not have {name}"),
+                // Later; the uploads do not wait for this.
+                Err(f) => {
+                    log::debug!("upload: {name} not removed: {f}");
+                    let waits = &self.timing.file_backoff;
+                    let step = last.map_or(0, |(s, _)| (s + 1).min(waits.len() - 1));
+                    lock(&self.st).removal = Some((step, Instant::now() + waits[step]));
+                    return;
+                }
+            }
+            last = None;
+            lock(&self.st).removal = last;
+            if let Err(e) = self.queue.removed(&name) {
+                self.log(Level::Error, format!("upload: {e:#}"));
+                return;
+            }
+        }
+    }
+
+    /// Puts a job back that could not be sent because of a problem on this computer, for a later
+    /// try.
+    fn not_sent(&self, mut job: Job, why: &str) {
+        self.log(Level::Error, format!("upload: {} not sent: {why}", job.basename));
+        self.put_off(&mut job);
+        if let Err(e) = self.queue.set(&job, State::Pending, Some(why.into())) {
+            self.log(Level::Error, format!("upload: {e:#}"));
+        }
+    }
+
+    /// Gives a job that failed a wait of its own, longer each time.
+    fn put_off(&self, job: &mut Job) -> Duration {
+        let waits = &self.timing.file_backoff;
+        let wait = waits[(job.fails as usize).min(waits.len() - 1)].mul_f64(0.8 + 0.4 * unit());
+        job.fails += 1;
+        job.next_attempt_at = Some(Utc::now().timestamp_millis() + wait.as_millis() as i64);
+        wait
+    }
+
+    /// An upload failed, but the site can be reached: only this file waits, and the others go on.
+    /// Unless `MANY` in a row fail: then all of them wait.
+    fn file_failed(&self, job: &mut Job, why: &str) {
+        let wait = self.put_off(job);
+        let mut st = lock(&self.st);
+        st.failing.insert(job.id);
+        let all = st.all_fail();
+        drop(st);
+        let name = job.path.file_name().unwrap_or_default().to_string_lossy();
+        if all {
+            self.failed(Fail::Offline(why.into()));
+        } else if job.fails == 1 {
+            self.log(Level::Info, format!("{name} not uploaded yet ({why}), trying again in {}", span(wait)));
+        } else if job.fails == self.timing.file_backoff.len() as u32 {
+            let text = format!("{name} failed {} times ({why}): tried again now and then, the others go on", job.fails);
+            self.log(Level::Warn, text);
+        } else {
+            log::debug!("upload: {name} failed {} times ({why})", job.fails);
+        }
     }
 
     /// Whether to ask `/v1/me` now.
@@ -500,16 +735,26 @@ impl Uploader {
         let st = lock(&self.st);
         let Some(at) = st.me_at else { return true };
         st.me_wanted
-            || st.backoff.is_some() // probing a flaky link with a small request, not a file
+            || st.backoff.is_some_and(|(_, until)| at < until) // probing a flaky link with a small request, not a file
             || (st.blocked.is_some() && now >= at + self.timing.blocked_check)
             || (st.purchase_until.is_some_and(|u| now < u) && now >= at + self.timing.purchase_every)
             || st.switch_at.is_some_and(|t| now >= t)
     }
 
+    /// Asks the site about this computer. Its answer also tells whether the clock is right.
+    fn ask_me(&self, client: &Client) -> Result<Me, Fail> {
+        let asked = Utc::now();
+        let me = client.me()?;
+        if me.server_time > 0 {
+            self.engine.internet_time(me.server_time, asked);
+        }
+        Ok(me)
+    }
+
     fn got_me(&self, me: Me) {
         let now = Instant::now();
         let mut st = lock(&self.st);
-        if st.backoff.take().is_some() {
+        if !st.all_fail() && st.backoff.take().is_some() {
             self.log(Level::Info, "upload: back online".into());
         }
         st.last_error = None;
@@ -530,7 +775,7 @@ impl Uploader {
         };
         st.switch_at = switch.map(|t| {
             let jitter = self.timing.switch_jitter.mul_f64(unit());
-            now + Duration::from_secs((t - me.server_time).max(0) as u64) + jitter
+            now + until(t, me.server_time) + jitter
         });
         match st.blocked {
             Some(Blocked::Reconnect | Blocked::Disabled) => {
@@ -573,7 +818,8 @@ impl Uploader {
                 let base = self.timing.backoff[step];
                 let wait = base.mul_f64(0.8 + 0.4 * unit());
                 if st.backoff.is_none() {
-                    self.log(Level::Warn, format!("upload: offline ({e}), retrying in {}", span(wait)));
+                    let what = if st.all_fail() { "all uploads fail" } else { "offline" };
+                    self.log(Level::Warn, format!("upload: {what} ({e}), retrying in {}", span(wait)));
                 } else {
                     log::debug!("upload: still offline ({e})");
                 }
@@ -630,6 +876,9 @@ impl Uploader {
         };
         let max = self.max_bytes();
         let Ok(file) = queue::read_file(&job.path) else {
+            if self.queue.to_be_removed(&job.basename) {
+                return set(&job, State::Replaced, None); // it goes under its new name
+            }
             set(&job, State::Rejected, Some(queue::FILE_MISSING.into()));
             self.log(Level::Warn, format!("{name} not uploaded: the file is gone"));
             return;
@@ -641,7 +890,7 @@ impl Uploader {
         }
         // Queued by an older version, or damaged since.
         if let Err(skip) = names::audio_check(&job.path, &file.head) {
-            self.remember_refused(&job.path, &file, Content::Damaged);
+            self.pass_over(&job.path, &file, Content::Damaged);
             // With the hash of the file as it is, so it can be queued again once repaired.
             (job.md5, job.size) = (file.md5, file.size);
             set(&job, State::Rejected, Some(skip.to_string()));
@@ -663,15 +912,25 @@ impl Uploader {
             job.md5 = file.md5.clone();
         }
         let kbps = self.engine.cfg().upload_max_kbps;
-        let answer = client.put(&job, kbps);
-        if !matches!(answer, Err(Fail::Offline(_))) {
+        let start = Instant::now();
+        let answer = client.put(&job, kbps, self.timing.answer);
+        if !matches!(answer, Err(Fail::Offline(_) | Fail::Slow)) {
             lock(&self.st).heard = Some(Instant::now());
+        }
+        if kbps.is_none() && matches!(answer, Ok(_) | Err(Fail::Slow)) {
+            let took = answer.is_ok().then(|| start.elapsed());
+            let waiting = self.queue.next(Utc::now(), self.live_only()).is_some();
+            let mut n = lock(&self.at_once);
+            *n = next_at_once(*n, self.streams, took, waiting, &self.timing);
         }
         match answer {
             Ok(left) => {
                 set(&job, State::Done, None);
                 let mut st = lock(&self.st);
-                st.backoff = None;
+                if st.backoff.take().is_some() {
+                    self.log(Level::Info, "upload: uploads work again".into());
+                }
+                st.failing.clear();
                 st.last_error = None;
                 if let Some(l) = left {
                     let said = st.me.as_ref().is_some_and(|m| m.free_per_year.is_some());
@@ -698,9 +957,9 @@ impl Uploader {
                 // Before the job is finished: from then on a scan looks at the file again.
                 match code.as_str() {
                     "bad-magic" | "ext-magic-mismatch" | "too-small" => {
-                        self.remember_refused(&job.path, &file, Content::Damaged)
+                        self.pass_over(&job.path, &file, Content::Damaged)
                     }
-                    "too-large" => self.remember_refused(&job.path, &file, Content::TooLong),
+                    "too-large" => self.pass_over(&job.path, &file, Content::TooLong),
                     _ => {}
                 }
                 set(&job, State::Rejected, Some(code));
@@ -709,22 +968,34 @@ impl Uploader {
                 self.log(Level::Warn, format!("{name} not uploaded: the site has a different file with this name"));
                 set(&job, State::Conflict, Some("conflict".into()));
             }
+            // The wait first, then the job back, with the wait as its retry time: no other stream
+            // may send it again in between.
+            Err(f @ (Fail::Offline(_) | Fail::Slow)) => {
+                let why = if let Fail::Offline(e) = f { e } else { f.to_string() };
+                // Whether the line is down, or only this upload does not work, a small request tells.
+                match self.ask_me(client) {
+                    Ok(me) => {
+                        self.got_me(me);
+                        self.file_failed(&mut job, &why);
+                    }
+                    Err(f) => {
+                        self.failed(f);
+                        job.next_attempt_at = self.resume_ms();
+                    }
+                }
+                set(&job, State::Pending, Some(why));
+            }
             Err(f) => {
-                // The wait first, then the job back, with the wait as its retry time: no other
-                // stream may send it again in between.
-                let err = f.to_string();
+                let why = f.to_string();
                 self.failed(f);
-                job.next_attempt_at = self.resume_at().map(|t| {
-                    let ms = t.saturating_duration_since(Instant::now()).as_millis() as i64;
-                    Utc::now().timestamp_millis() + ms
-                });
-                set(&job, State::Pending, Some(err));
+                job.next_attempt_at = self.resume_ms();
+                set(&job, State::Pending, Some(why));
             }
         }
     }
 
     /// Keeps scans from counting a file as missing from the site while it stays as it is.
-    fn remember_refused(&self, path: &Path, file: &Contents, content: Content) {
+    fn pass_over(&self, path: &Path, file: &Contents, content: Content) {
         let entry = Scanned {
             size: file.size,
             modified: file.modified,
@@ -738,10 +1009,12 @@ impl Uploader {
         }
     }
 
-    /// When a backoff or a pause by the site ends.
-    fn resume_at(&self) -> Option<Instant> {
+    /// When a backoff or a pause by the site ends, Unix ms.
+    fn resume_ms(&self) -> Option<i64> {
         let st = lock(&self.st);
-        st.backoff.map(|(_, u)| u).into_iter().chain(st.paused.as_ref().map(|(u, _)| *u)).max()
+        let until = st.backoff.map(|(_, u)| u).into_iter().chain(st.paused.as_ref().map(|(u, _)| *u)).max()?;
+        let wait = until.saturating_duration_since(Instant::now());
+        Some(Utc::now().timestamp_millis() + wait.as_millis() as i64)
     }
 
     fn limits_of(&self, st: &Inner, now: Instant) -> (Option<String>, Option<String>) {
@@ -768,6 +1041,10 @@ impl Uploader {
         let on = st.me.as_ref().map(|_| metering_on_st(&st, now));
         let paused = st.paused.as_ref().filter(|(u, _)| *u > now);
         let retry = st.backoff.map(|(_, u)| u.saturating_duration_since(now));
+        let rest = self.queue.rest(Utc::now());
+        let live_only = self.live_only();
+        let older_wait = live_only && c.pending > c.live_pending;
+        let sending = self.in_flight.load(Ordering::SeqCst) > 0 || self.queue.next(Utc::now(), live_only).is_some();
         // The station's call: the last upload's, or the only one the site lists.
         let call = st.left.as_ref().map(|l| l.call.clone()).filter(|c| !c.is_empty()).or_else(|| {
             let mut calls = me.into_iter().flat_map(|m| m.free.keys());
@@ -803,7 +1080,12 @@ impl Uploader {
                 format!("The site is busy, retrying in {}", span(*u - now))
             }
         } else if let Some(r) = retry {
-            format!("Offline, retrying in {}", span(r))
+            let what = if st.all_fail() { "The site takes no uploads now" } else { "Offline" };
+            format!("{what}, retrying in {}", span(r))
+        } else if let Some(r) = rest {
+            format!("{} queued, trying again in {}", thousands(c.pending as u64), span(r))
+        } else if older_wait && !sending {
+            format!("{} queued, older recordings wait while QSOs are logged", thousands(c.pending as u64))
         } else if c.pending > 0 {
             format!("Uploading, {} queued", thousands(c.pending as u64))
         } else {
@@ -824,6 +1106,8 @@ impl Uploader {
             paused_secs: paused.map(|(u, _)| (*u - now).as_secs()),
             paused_code: paused.map(|(_, c)| c.clone()),
             retry_secs: retry.map(|r| r.as_secs()),
+            rest_secs: rest.map(|r| r.as_secs()),
+            older_wait,
             last_error: st.last_error.clone(),
             metering_on: on,
             metering_starts_at: me.map(|m| m.metering.starts_at),
@@ -917,7 +1201,7 @@ impl Uploader {
         lock(&self.st).me.as_ref().and_then(|m| m.max_bytes).unwrap_or(client::MAX_BYTES)
     }
 
-    /// Runs `backfill` on a thread of its own, one at a time.
+    /// Runs `backfill` on a thread of its own, after a search that is running (the one at start).
     pub fn start_backfill(self: &Arc<Self>, dir: PathBuf) -> Result<(), String> {
         if !self.engine.cfg().upload {
             return Err("Turn uploads on first.".into());
@@ -925,17 +1209,12 @@ impl Uploader {
         if !dir.is_dir() {
             return Err(format!("{} is not a folder.", dir.display()));
         }
-        if self.backfilling.swap(true, Ordering::SeqCst) {
-            return Err("Older recordings are being checked already.".into());
-        }
-        let me = Arc::clone(self);
-        thread::spawn(move || {
+        let wanted = |me: &Self| !me.stop.load(Ordering::SeqCst);
+        self.search(wanted, move |me| {
             if let Err(e) = me.backfill(&dir) {
                 me.log(Level::Error, format!("backfill: {e:#}"));
             }
-            me.backfilling.store(false, Ordering::SeqCst);
-        });
-        Ok(())
+        })
     }
 
     /// For backfill: the site's answer about these files, with this computer's key.
@@ -944,12 +1223,16 @@ impl Uploader {
     }
 }
 
+/// The time from `now` to `t`, both Unix seconds by the site's clock. Whatever the site says, it is
+/// one that can be added to a clock.
+fn until(t: i64, now: i64) -> Duration {
+    const YEARS: u64 = 10 * 366 * 24 * 3600;
+    Duration::from_secs((t.saturating_sub(now).max(0) as u64).min(YEARS))
+}
+
 /// Metering is on if the site said so, or its start has passed by the site's clock since.
 fn metering_on(me: &Me, me_at: Option<Instant>, now: Instant) -> bool {
-    let passed = me_at.is_some_and(|at| {
-        let to_start = me.metering.starts_at - me.server_time;
-        to_start <= 0 || now >= at + Duration::from_secs(to_start as u64)
-    });
+    let passed = me_at.is_some_and(|at| now >= at + until(me.metering.starts_at, me.server_time));
     me.metering.on || passed
 }
 
@@ -1042,6 +1325,19 @@ mod tests {
     }
 
     #[test]
+    fn a_quick_line_gets_more_uploads_at_once_and_a_slow_one_fewer() {
+        let t = Timing::default();
+        let s = |n| Some(Duration::from_secs(n));
+        assert_eq!(next_at_once(2, 8, s(1), true, &t), 3);
+        assert_eq!(next_at_once(8, 8, s(1), true, &t), 8, "the most");
+        assert_eq!(next_at_once(3, 8, s(1), false, &t), 3, "no more are needed");
+        assert_eq!(next_at_once(3, 8, s(8), true, &t), 3);
+        assert_eq!(next_at_once(3, 8, s(20), true, &t), 2);
+        assert_eq!(next_at_once(8, 8, None, true, &t), 4, "ran out of time");
+        assert_eq!((next_at_once(1, 8, s(20), true, &t), next_at_once(1, 8, None, true, &t)), (1, 1));
+    }
+
+    #[test]
     fn metering_follows_the_site_clock() {
         let m = me(false, &[], None);
         let now = Instant::now();
@@ -1050,6 +1346,9 @@ mod tests {
         // A day later by the site's clock, even though the site's answer still says off.
         assert!(metering_on(&m, Some(now), now + Duration::from_secs(86400)));
         assert!(metering_on(&me(true, &[], None), Some(now), now));
+        // Nonsense from the site is no reason to crash.
+        let never = Me { metering: Metering { on: false, starts_at: i64::MAX }, server_time: i64::MIN, ..m };
+        assert!(!metering_on(&never, Some(now), now));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use qsorder::{
     app,
     config::{self, Store},
-    engine::{Engine, Level},
+    engine::{Alert, Engine},
     web::{RESTARTED, RESTARTED_IN_TRAY, WINDOW_HIDDEN},
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
@@ -91,13 +91,21 @@ fn run() -> Result<()> {
                 .visible(!in_tray)
                 .build()?;
             tray(a.handle(), Arc::clone(&e))?;
-            // The window is usually in the tray or behind the logger, so a lost audio input is
-            // also shown as a system notification, and stays in the tray icon's tooltip.
+            // The window is usually in the tray or behind the logger, so problems that cost
+            // recordings are also shown as system notifications. A lost audio input stays in the
+            // tray icon's tooltip.
             let handle = a.handle().clone();
-            e.set_on_alert(move |level, text| {
-                if let Some(t) = handle.tray_by_id("tray") {
-                    let tip = if level == Level::Error { "qsorder: NOT RECORDING, no audio input" } else { TITLE };
-                    t.set_tooltip(Some(tip)).ok();
+            e.set_on_alert(move |about, text| {
+                let tip = match about {
+                    Alert::InputLost => Some("qsorder: NOT RECORDING, no audio input"),
+                    Alert::InputAway => Some("qsorder: recording from another audio input"),
+                    Alert::InputBack => Some(TITLE),
+                    _ => None,
+                };
+                if tip.is_some()
+                    && let Some(t) = handle.tray_by_id("tray")
+                {
+                    t.set_tooltip(tip).ok();
                 }
                 if let Err(e) = handle.notification().builder().title(TITLE).body(text).show() {
                     log::warn!("no notification: {e}");

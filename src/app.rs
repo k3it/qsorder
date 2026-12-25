@@ -3,7 +3,8 @@
 use crate::{
     audio,
     config::Store,
-    engine::{Engine, Level, lock},
+    console, crash,
+    engine::{Alert, Engine, Level, lock},
     hotkey,
     ring::Ring,
     update::Updates,
@@ -13,13 +14,12 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value};
 use std::{
-    net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::PathBuf,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
-use tiny_http::Server;
 
 /// Upload options given on the command line.
 #[derive(Default)]
@@ -44,11 +44,14 @@ pub struct Started {
 }
 
 /// Sets up logging: warnings to stderr, or with `debug` a debug log next to the settings file.
-/// Returns the log file, or why it could not be made.
+/// Returns the log file, or why it could not be made. Bugs (panics) are always written to a file
+/// there.
 pub fn init_log(store: &Store, debug: bool) -> Result<Option<PathBuf>, String> {
+    crash::write_to(store.file.with_file_name("qsorder-errors.txt"));
     // Next to the config file: the current directory may not be writable (often C:\Windows\System32).
     let file = store.file.with_file_name("qsorder-debug-log.txt");
     let mut log = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"));
+    log.target(env_logger::Target::Pipe(Box::new(console::Stderr)));
     let mut result = Ok(None);
     if debug {
         let dir = file.parent().map_or(Ok(()), std::fs::create_dir_all);
@@ -61,6 +64,8 @@ pub fn init_log(store: &Store, debug: bool) -> Result<Option<PathBuf>, String> {
         }
     }
     log.try_init().ok();
+    // Below that, the HTTP client writes what it sends as it is, with this computer's upload key.
+    log::set_max_level(log::max_level().min(log::LevelFilter::Debug));
     result
 }
 
@@ -95,15 +100,9 @@ pub fn start(
     let dir = std::fs::create_dir_all(&c.dir).with_context(|| format!("output directory {}", c.dir.display()));
     let ring = Arc::new(Mutex::new(Ring::new(c.rate, c.buffer_secs())));
     let engine = Engine::new(c.clone(), Arc::clone(&ring));
-    let e = Arc::clone(&engine);
-    let (capture, opened) = audio::spawn(c.device.clone(), ring, move |n| match n {
-        audio::Notice::Lost(why) => {
-            e.alert(Level::Error, format!("audio input lost, NOT recording: {why}; trying again every 2 s"));
-        }
-        audio::Notice::Back(name) => {
-            e.alert(Level::Warn, format!("audio input was interrupted, recording again from {name}"));
-        }
-    });
+    let (e, l) = (Arc::clone(&engine), Arc::clone(&engine));
+    let logging = move || l.last_qso().is_some();
+    let (capture, opened) = audio::spawn(c.device.clone(), ring, logging, move |n| input_notice(&e, n));
 
     let mut s = vec![
         format!("qsorder {} - QSO recorder for N1MM Logger+", env!("CARGO_PKG_VERSION")),
@@ -146,7 +145,7 @@ pub fn start(
     let uploader = match Uploader::spawn(Arc::clone(&engine), &store.file, opts) {
         Ok(u) => {
             let hook = Arc::clone(&u);
-            engine.set_on_qso_clip(move |path| hook.enqueue(path, true));
+            engine.set_on_qso_clip(move |news| hook.on_clip(news));
             Some(u)
         }
         Err(e) => {
@@ -180,16 +179,17 @@ pub fn start(
     let updates = Updates::spawn(Arc::clone(&engine));
     let mut gui_url = None;
     if gui {
-        let server = bind_gui(c.gui_port, c.gui_lan, restarted)?;
-        let port = server.server_addr().to_ip().map_or(c.gui_port, |a| a.port());
+        let listener = bind_gui(c.gui_port, c.gui_lan, restarted)?;
+        let port = listener.local_addr()?.port();
         let url = format!("http://127.0.0.1:{port}/");
         s.push(format!("  GUI        {url}"));
         if c.gui_lan {
             let ip = web::lan_ip().map_or("<this computer's IP>".into(), |ip| ip.to_string());
             s.push(format!("  remote GUI http://{ip}:{port}/?key={} (watch and listen only)", c.remote_key));
         }
-        for e in [dir.err(), opened.err().map(|e| e.context("audio input"))].into_iter().flatten() {
-            engine.log(Level::Error, format!("{e:#}"), None);
+        // The audio input has told about itself.
+        if let Err(e) = dir {
+            engine.alert(Alert::Clip, Level::Error, format!("{e:#}"));
         }
         if let Err(e) = hotkey {
             engine.log(Level::Warn, format!("hotkey Ctrl+Alt+{key} is off: {e}"), None);
@@ -198,7 +198,7 @@ pub fn start(
         if let Some(u) = updates {
             gui.updates.set(u).ok();
         }
-        thread::spawn(move || gui.serve(server));
+        crash::keep_running(&engine, "the GUI", move || gui.serve(&listener));
         gui_url = Some(url);
     } else {
         dir?;
@@ -208,10 +208,38 @@ pub fn start(
         }
     }
     let e = Arc::clone(&engine);
-    thread::spawn(move || e.continuous());
+    crash::keep_running(&engine, "the continuous recording", move || e.continuous());
     let e = Arc::clone(&engine);
-    thread::spawn(move || e.serve_udp());
+    crash::keep_running(&engine, "listening to the logger", move || e.serve_udp());
     Ok(Started { engine, uploader, gui_url, summary: s })
+}
+
+/// Tells the user what happened to the audio input.
+fn input_notice(engine: &Engine, n: audio::Notice) {
+    use audio::Notice;
+    let (about, level, text) = match n {
+        Notice::Lost(why) => {
+            let text = format!("no audio input, NOT recording: {why}; trying again every 2 s");
+            (Alert::InputLost, Level::Error, text)
+        }
+        Notice::Back(name) => {
+            (Alert::InputBack, Level::Warn, format!("audio input was interrupted, recording again from {name}"))
+        }
+        Notice::Moved(name) => {
+            return engine.log(Level::Info, format!("the default input changed, recording from {name}"), None);
+        }
+        Notice::Stays { default, input } => {
+            let text = format!(
+                "the default input is now {default}; still recording from {input} (choose the input in Config to change it)"
+            );
+            (Alert::DefaultInput, Level::Warn, text)
+        }
+        Notice::Away { from, input } => {
+            let text = format!("audio input {from} is gone, recording from {input} until it is back");
+            (Alert::InputAway, Level::Error, text)
+        }
+    };
+    engine.alert(about, level, text);
 }
 
 /// True if nothing else listens on this UDP port. Binding is exclusive here: std sets no
@@ -240,7 +268,7 @@ pub fn udp_port_free_after(port: u16, restarted: bool) -> bool {
 }
 
 /// Binds the GUI port, or one of the next few if it is taken.
-fn bind_gui(port: u16, lan: bool, restarted: bool) -> Result<Server> {
+fn bind_gui(port: u16, lan: bool, restarted: bool) -> Result<TcpListener> {
     let host = if lan { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
     let bind = |p: u16| {
         // Windows lets 0.0.0.0 and 127.0.0.1 share a port, so a second copy could end up behind
@@ -249,7 +277,7 @@ fn bind_gui(port: u16, lan: bool, restarted: bool) -> Result<Server> {
         if TcpStream::connect_timeout(&local, Duration::from_millis(100)).is_ok() {
             return Err(anyhow!("port {p} is in use"));
         }
-        Server::http((host, p)).map_err(|e| anyhow!(e))
+        Ok(TcpListener::bind((host, p))?)
     };
     let mut last = None;
     // After a restart the previous process may need a moment to let go of the port.
@@ -289,7 +317,7 @@ pub fn open(target: &str) {
     };
     if let Err(e) = cmd {
         log::warn!("could not open {target}: {e}");
-        eprintln!("could not open ({e}), go to {target}");
+        console::line(format!("could not open ({e}), go to {target}"));
     }
 }
 

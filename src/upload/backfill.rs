@@ -2,6 +2,8 @@
 //! site does not have yet. While uploads are on, a scan runs in the background at start, when
 //! uploads are turned on and on Rescan. It only finds and counts: nothing is queued until the
 //! user agrees. `--upload-backfill <folder>` queues a folder's missing clips at once.
+//! While QSOs are being logged, a scan that nobody asked for waits: the disk and the internet
+//! connection are for the contest. A new scan (other folders, Rescan) takes the place of a running one.
 //!
 //! A scan reads each file once: the hash and the site's answer are kept in the queue database
 //! and reused while the file keeps its size and modification time. The site is asked again about
@@ -18,7 +20,10 @@ use super::{
     queue::{Content, New, Scanned, Site, State, modified_ms, read_file, read_head},
     thousands,
 };
-use crate::engine::{Level, lock};
+use crate::{
+    crash,
+    engine::{Level, lock},
+};
 use anyhow::{Result, bail};
 use chrono::Utc;
 use serde::Serialize;
@@ -36,6 +41,8 @@ const BATCH: usize = 500;
 const RECHECK_MS: i64 = 24 * 3600 * 1000;
 /// The most calls the site takes in one assessment.
 const MAX_CALLS: usize = 50;
+/// How often a scan that waits looks whether it may go on.
+const NAP: Duration = Duration::from_millis(100);
 /// MD5 of no bytes.
 const EMPTY_MD5: &str = "d41d8cd98f00b204e9800998ecf8427e";
 
@@ -51,6 +58,8 @@ pub struct Summary {
     pub skipped_other: usize,
     /// Empty, not the MP3 or WAV they are named, or refused by the site for their contents.
     pub damaged: usize,
+    /// Recorded without sound.
+    pub silent: usize,
 }
 
 impl std::fmt::Display for Summary {
@@ -64,6 +73,9 @@ impl std::fmt::Display for Summary {
         }
         if self.damaged > 0 {
             write!(f, ", {} skipped (empty or damaged)", thousands(self.damaged as u64))?;
+        }
+        if self.silent > 0 {
+            write!(f, ", {} skipped (silent)", thousands(self.silent as u64))?;
         }
         Ok(())
     }
@@ -90,7 +102,10 @@ pub(super) struct Older {
     pub found: Vec<Found>,
     pub damaged: usize,
     pub done: bool,
+    /// Of the scan that is running, or about to.
     pub progress: Option<String>,
+    /// It waits because QSOs are being logged.
+    pub waiting: bool,
     pub error: Option<String>,
     pub assessed: Option<Assessed>,
     /// How many the user last sent to the queue.
@@ -101,6 +116,8 @@ pub(super) struct Older {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct OlderView {
     pub scanning: bool,
+    /// The scan waits because QSOs are being logged.
+    pub waiting: bool,
     /// "Reading 1,200 of 40,000 files".
     pub progress: Option<String>,
     /// A scan has finished.
@@ -127,16 +144,37 @@ pub struct OlderView {
     pub queued: Option<usize>,
 }
 
+/// What a scan tells, and asks, on its way.
+struct Look<'a> {
+    progress: &'a dyn Fn(String),
+    /// Whether to go on; an error if not. May wait.
+    go_on: &'a dyn Fn() -> Result<()>,
+}
+
+impl Look<'_> {
+    /// Waits, unless the scan is to stop.
+    fn pause(&self, d: Duration) -> Result<()> {
+        let until = Instant::now() + d;
+        while Instant::now() < until {
+            (self.go_on)()?;
+            thread::sleep(until.saturating_duration_since(Instant::now()).min(NAP));
+        }
+        Ok(())
+    }
+}
+
 /// Every file under `dir`. Symbolic links to folders are not followed.
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+fn walk(dir: &Path, look: &Look, out: &mut Vec<PathBuf>) -> Result<()> {
+    (look.go_on)()?;
+    let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()) };
     for e in entries.flatten() {
         match e.file_type() {
-            Ok(t) if t.is_dir() => walk(&e.path(), out),
+            Ok(t) if t.is_dir() => walk(&e.path(), look, out)?,
             Ok(_) => out.push(e.path()),
             Err(_) => {}
         }
     }
+    Ok(())
 }
 
 /// How many of `found` the backfill codes cover, and how many are beyond the free and paid
@@ -167,30 +205,47 @@ fn now_ms() -> i64 {
 }
 
 impl Uploader {
-    /// Waits, unless the uploader is stopping.
-    fn pause(&self, d: Duration) -> Result<()> {
-        let until = Instant::now() + d;
-        while Instant::now() < until {
-            if self.stop.load(Ordering::SeqCst) {
+    /// Whether the scan with this number is still the one that is wanted.
+    fn wanted(&self, scan: u64) -> bool {
+        !self.stop.load(Ordering::SeqCst) && self.scan_no.load(Ordering::SeqCst) == scan && self.engine.cfg().upload
+    }
+
+    /// An error if the scan is not wanted any more. If nobody `asked` for it, waits while QSOs are
+    /// being logged.
+    fn scan_goes_on(&self, scan: u64, asked: bool) -> Result<()> {
+        let mut waited = false;
+        loop {
+            if !self.wanted(scan) {
                 bail!("stopped");
             }
-            thread::sleep((until - Instant::now()).min(Duration::from_millis(100)));
+            let wait = !asked && self.live_only();
+            if wait != waited {
+                lock(&self.older).waiting = wait;
+                waited = wait;
+            }
+            if !wait {
+                return Ok(());
+            }
+            thread::sleep(NAP);
         }
-        Ok(())
     }
 
     /// Asks the site about files, no faster than it allows, waiting out its "try later".
-    fn check_paced(&self, items: &[(String, String)], progress: &dyn Fn(String)) -> Result<Checked> {
+    fn check_paced(&self, items: &[(String, String)], look: &Look) -> Result<Checked> {
         loop {
             let last = *lock(&self.last_check);
             let wait = last.map(|t| (t + self.timing.check_every).saturating_duration_since(Instant::now()));
-            self.pause(wait.unwrap_or_default())?;
+            look.pause(wait.unwrap_or_default())?;
+            (look.go_on)()?;
             *lock(&self.last_check) = Some(Instant::now());
             match self.check(items) {
                 Ok(c) => return Ok(c),
                 Err(Fail::Wait { secs, .. }) => {
-                    progress(format!("The site asked to wait; going on in {}", super::span(Duration::from_secs(secs))));
-                    self.pause(Duration::from_secs(secs))?;
+                    (look.progress)(format!(
+                        "The site asked to wait; going on in {}",
+                        super::span(Duration::from_secs(secs))
+                    ));
+                    look.pause(Duration::from_secs(secs))?;
                 }
                 Err(Fail::Offline(e)) => bail!("the site could not be reached ({e}), try again later"),
                 Err(f) => bail!("{f}"),
@@ -200,21 +255,19 @@ impl Uploader {
 
     /// Finds the QSO clips under `dirs` that are neither queued nor on the site. `recheck` asks
     /// the site again about every file it lacked.
-    fn scan(&self, dirs: &[PathBuf], recheck: bool, progress: &dyn Fn(String)) -> Result<(Vec<Found>, Summary)> {
+    fn scan(&self, dirs: &[PathBuf], recheck: bool, look: &Look) -> Result<(Vec<Found>, Summary)> {
         let mut files = vec![];
         for d in dirs {
-            walk(d, &mut files);
+            walk(d, look, &mut files)?;
         }
         let files: BTreeSet<PathBuf> = files.into_iter().filter_map(|p| std::path::absolute(p).ok()).collect();
         let (max, now, total) = (self.max_bytes(), now_ms(), thousands(files.len() as u64));
         let mut sum = Summary::default();
         let (mut known, mut ask, mut save) = (vec![], vec![], vec![]);
         for (i, path) in files.iter().enumerate() {
-            if self.stop.load(Ordering::SeqCst) {
-                bail!("stopped");
-            }
+            (look.go_on)()?;
             if i % 200 == 0 {
-                progress(format!("Reading {} of {total} files", thousands(i as u64)));
+                (look.progress)(format!("Reading {} of {total} files", thousands(i as u64)));
             }
             match names::upload_check(path) {
                 Ok(()) => {}
@@ -225,7 +278,7 @@ impl Uploader {
                 }
                 Err(_) => continue, // not a QSO clip
             }
-            if matches!(self.queue.state_of(path), Some(s) if s != State::Rejected) {
+            if self.queue.state_of(path).is_some_and(|s| !matches!(s, State::Rejected | State::Replaced)) {
                 sum.present += 1;
                 continue;
             }
@@ -272,7 +325,8 @@ impl Uploader {
             if entry.content == Some(Content::Damaged) {
                 entry.site = Some(Site::Invalid);
             }
-            if changed && entry.site.is_some() {
+            // Also without the site's answer: a scan that is stopped need not read the file again.
+            if changed {
                 save.push((path.clone(), entry.clone()));
                 if save.len() >= BATCH {
                     self.queue.save_scanned(&std::mem::take(&mut save))?;
@@ -286,6 +340,10 @@ impl Uploader {
                 }
                 Some(Content::TooLong) => {
                     sum.skipped_other += 1;
+                    continue;
+                }
+                Some(Content::Silent) => {
+                    sum.silent += 1;
                     continue;
                 }
                 _ => {}
@@ -305,14 +363,14 @@ impl Uploader {
         }
         let asking = thousands(ask.len() as u64);
         for (n, batch) in ask.chunks_mut(BATCH).enumerate() {
-            progress(format!("Asking the site about {} of {asking} files", thousands((n * BATCH) as u64)));
+            (look.progress)(format!("Asking the site about {} of {asking} files", thousands((n * BATCH) as u64)));
             let items: Vec<(String, String)> = batch.iter().map(|(f, _)| (f.basename.clone(), f.md5.clone())).collect();
-            let answer = self.check_paced(&items, progress)?;
+            let answer = self.check_paced(&items, look)?;
             let now = now_ms();
             for (f, e) in batch.iter_mut() {
-                // Queued and refused for its contents while the site was being asked: that stays.
+                // Found to be of no use while the site was being asked: that stays.
                 let refused = |s: &Scanned| {
-                    matches!(s.content, Some(Content::Damaged | Content::TooLong))
+                    matches!(s.content, Some(Content::Damaged | Content::TooLong | Content::Silent))
                         && (s.size, s.modified) == (e.size, e.modified)
                 };
                 if let Some(s) = self.queue.scanned(&f.path).filter(refused) {
@@ -340,6 +398,7 @@ impl Uploader {
             match e.site {
                 _ if e.content == Some(Content::Damaged) => sum.damaged += 1,
                 _ if e.content == Some(Content::TooLong) => sum.skipped_other += 1,
+                _ if e.content == Some(Content::Silent) => sum.silent += 1,
                 Some(Site::Present) => sum.present += 1,
                 Some(Site::Invalid) => sum.skipped_name += 1,
                 _ => found.push(f),
@@ -371,7 +430,9 @@ impl Uploader {
         }
         self.log(Level::Info, format!("backfill: checking {}", dir.display()));
         let progress = |p: String| log::debug!("backfill: {p}");
-        let (found, mut sum) = self.scan(&[dir.to_owned()], true, &progress)?;
+        let go_on = || if self.stop.load(Ordering::SeqCst) { bail!("stopped") } else { Ok(()) };
+        let look = Look { progress: &progress, go_on: &go_on };
+        let (found, mut sum) = self.scan(&[dir.to_owned()], true, &look)?;
         let count = found.len();
         sum.queued = self.queue_found(found)?;
         sum.present += count - sum.queued;
@@ -380,61 +441,108 @@ impl Uploader {
     }
 
     /// Looks for older recordings in the output folder and the added folders, on a thread of its
-    /// own; one scan at a time.
-    pub fn start_scan(self: &Arc<Self>, recheck: bool) -> Result<(), String> {
+    /// own, in place of a scan that is running. With `asked` the user wants it: it starts at once, and
+    /// asks the site again about every file it lacked. Otherwise it waits while QSOs are being logged.
+    pub fn start_scan(self: &Arc<Self>, asked: bool) -> Result<(), String> {
         let cfg = self.engine.cfg();
         if !cfg.upload {
             return Err("Turn uploads on first.".into());
         }
-        if self.backfilling.swap(true, Ordering::SeqCst) {
-            return Err("Older recordings are being looked for already.".into());
-        }
         let dirs: Vec<PathBuf> = std::iter::once(cfg.dir.clone()).chain(cfg.upload_folders.iter().cloned()).collect();
-        let me = Arc::clone(self);
-        thread::spawn(move || {
-            {
-                let mut o = lock(&me.older);
-                o.progress = Some("Starting".into());
-                o.error = None;
-            }
-            let progress = |p: String| lock(&me.older).progress = Some(p);
-            let result = me.scan(&dirs, recheck, &progress).map(|(found, sum)| {
-                let assessed = me.assess(&found);
-                (found, sum.damaged, assessed)
-            });
-            let mut o = lock(&me.older);
-            o.progress = None;
-            match result {
-                Ok((found, damaged, assessed)) => {
-                    let n = found.len();
-                    o.found = found;
-                    o.damaged = damaged;
-                    o.assessed = assessed;
-                    o.done = true;
-                    drop(o);
-                    if n > 0 {
-                        let what = if n == 1 { "recording is" } else { "recordings are" };
-                        me.log(
-                            Level::Info,
-                            format!("upload: {} older QSO {what} not on the site yet", thousands(n as u64)),
-                        );
+        // What the last one found may be in folders that are not looked through any more.
+        let scan = {
+            let mut o = lock(&self.older);
+            *o = Older { progress: Some("Starting".into()), queued: o.queued, ..Older::default() };
+            self.scan_no.fetch_add(1, Ordering::SeqCst) + 1
+        };
+        let started = self.search(
+            move |me| me.wanted(scan),
+            move |me| {
+                let progress = |p: String| {
+                    let mut o = lock(&me.older);
+                    if me.wanted(scan) {
+                        o.progress = Some(p);
                     }
-                    if damaged > 0 {
-                        let files = if damaged == 1 { "file" } else { "files" };
-                        let n = thousands(damaged as u64);
-                        me.log(Level::Warn, format!("upload: {n} {files} skipped: empty or damaged"));
+                };
+                let go_on = || me.scan_goes_on(scan, asked);
+                let look = Look { progress: &progress, go_on: &go_on };
+                let result = me.scan(&dirs, asked, &look).map(|(found, sum)| {
+                    let assessed = me.assess(&found);
+                    (found, sum.damaged, assessed)
+                });
+                let mut o = lock(&me.older);
+                if me.scan_no.load(Ordering::SeqCst) != scan {
+                    return; // the next one tells about itself
+                }
+                (o.progress, o.waiting) = (None, false);
+                match result {
+                    Ok((found, damaged, assessed)) => {
+                        let n = found.len();
+                        o.found = found;
+                        o.damaged = damaged;
+                        o.assessed = assessed;
+                        o.done = true;
+                        drop(o);
+                        if n > 0 {
+                            let what = if n == 1 { "recording is" } else { "recordings are" };
+                            me.log(
+                                Level::Info,
+                                format!("upload: {} older QSO {what} not on the site yet", thousands(n as u64)),
+                            );
+                        }
+                        if damaged > 0 {
+                            let files = if damaged == 1 { "file" } else { "files" };
+                            let n = thousands(damaged as u64);
+                            me.log(Level::Warn, format!("upload: {n} {files} skipped: empty or damaged"));
+                        }
+                    }
+                    Err(e) if e.to_string() == "stopped" => {}
+                    Err(e) => {
+                        o.error = Some(format!("{e:#}"));
+                        drop(o);
+                        me.log(Level::Warn, format!("upload: looking for older recordings: {e:#}"));
                     }
                 }
-                Err(e) if e.to_string() == "stopped" => {}
-                Err(e) => {
+            },
+        );
+        if started.is_err() {
+            lock(&self.older).progress = None;
+        }
+        started
+    }
+
+    /// Runs `f`, which looks for older recordings, on a thread of its own, after the search that is
+    /// running now; or not at all, if it is not `wanted` any more by then.
+    pub(super) fn search(
+        self: &Arc<Self>,
+        wanted: impl Fn(&Self) -> bool + Send + 'static,
+        f: impl FnOnce(&Self) + Send + 'static,
+    ) -> Result<(), String> {
+        let me = Arc::clone(self);
+        let first = !self.backfilling.swap(true, Ordering::SeqCst);
+        let started = thread::Builder::new().name("older recordings".into()).spawn(move || {
+            while !first && me.backfilling.swap(true, Ordering::SeqCst) {
+                if !wanted(&me) {
+                    return;
+                }
+                thread::sleep(NAP / 5);
+            }
+            if let Err(e) = crash::catch(|| f(&me)) {
+                me.log(Level::Error, format!("upload: looking for older recordings: {e:#}"));
+                if wanted(&me) {
+                    let mut o = lock(&me.older);
+                    (o.progress, o.waiting) = (None, false);
                     o.error = Some(format!("{e:#}"));
-                    drop(o);
-                    me.log(Level::Warn, format!("upload: looking for older recordings: {e:#}"));
                 }
             }
             me.backfilling.store(false, Ordering::SeqCst);
         });
-        Ok(())
+        started.map(drop).map_err(|e| {
+            if first {
+                self.backfilling.store(false, Ordering::SeqCst);
+            }
+            e.to_string()
+        })
     }
 
     /// Tells the site about the backlog; it answers whether to ask for a backfill code.
@@ -467,10 +575,13 @@ impl Uploader {
         if !self.engine.cfg().upload {
             return Err("Turn uploads on first.".into());
         }
-        if self.backfilling.load(Ordering::SeqCst) {
-            return Err("Still looking for older recordings; try again when it is done.".into());
-        }
-        let found = std::mem::take(&mut lock(&self.older).found);
+        let found = {
+            let mut o = lock(&self.older);
+            if o.progress.is_some() || self.backfilling.load(Ordering::SeqCst) {
+                return Err("Still looking for older recordings; try again when it is done.".into());
+            }
+            std::mem::take(&mut o.found)
+        };
         let n = self.queue_found(found).map_err(|e| format!("{e:#}"))?;
         let mut o = lock(&self.older);
         o.queued = Some(n);
@@ -494,7 +605,8 @@ impl Uploader {
         }
         let (covered, over) = me.map(|m| room(&o.found, m, full_free)).unwrap_or_default();
         OlderView {
-            scanning: self.backfilling.load(Ordering::SeqCst),
+            scanning: o.progress.is_some() || self.backfilling.load(Ordering::SeqCst),
+            waiting: o.waiting,
             progress: o.progress.clone(),
             done: o.done,
             missing: o.found.len(),

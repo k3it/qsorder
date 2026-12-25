@@ -13,7 +13,7 @@ use md5::{Digest, Md5};
 use redb::{CompactionMode, Database, DatabaseError, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fs::Metadata,
     io::Read,
     path::{Path, PathBuf},
@@ -27,6 +27,8 @@ const JOBS: TableDefinition<u64, &[u8]> = TableDefinition::new("jobs");
 const PATHS: TableDefinition<&[u8], u64> = TableDefinition::new("paths");
 /// Older recordings looked at: path → `Scanned` as JSON.
 const SCANS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("scans");
+/// Names to remove from the site, because the QSOs were corrected in the log → their new names.
+const REMOVALS: TableDefinition<&str, &str> = TableDefinition::new("removals");
 /// The database's page cache; the file itself may grow larger.
 const CACHE_BYTES: usize = 4 << 20;
 
@@ -41,11 +43,13 @@ pub enum State {
     Conflict,
     /// Refused for good (by the site, or because the file is gone).
     Rejected,
+    /// Was done, but the QSO was corrected in the log: it goes again under its new name.
+    Replaced,
 }
 
 impl State {
     fn finished(self) -> bool {
-        matches!(self, State::Done | State::Conflict | State::Rejected)
+        matches!(self, State::Done | State::Conflict | State::Rejected | State::Replaced)
     }
 }
 
@@ -68,7 +72,11 @@ pub struct Job {
     /// A clip just recorded; `false` for older recordings (backfill), which go after live ones.
     pub live: bool,
     pub state: State,
+    /// Times the file did not arrive as sent.
     pub attempts: u32,
+    /// Times an upload failed though the site could be reached.
+    #[serde(default)]
+    pub fails: u32,
     /// Unix ms; not before this.
     pub next_attempt_at: Option<i64>,
     pub last_error: Option<String>,
@@ -78,11 +86,34 @@ pub struct Job {
 }
 
 impl Job {
-    /// Rejected for something that may have passed (a network drive that was offline, a transfer
-    /// garbled on the way), so the same file may be queued again.
+    fn new(id: u64, n: New, now: i64) -> Job {
+        Job {
+            id,
+            path: n.path,
+            basename: n.basename,
+            md5: n.md5,
+            size: n.size,
+            live: n.live,
+            state: State::Pending,
+            attempts: 0,
+            fails: 0,
+            next_attempt_at: None,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// Whether the same file may be queued again: it was rejected for something that may have passed
+    /// (a network drive that was offline, a transfer garbled on the way), or it had another name for
+    /// a while.
     fn may_try_again(&self) -> bool {
         let passing = [FILE_MISSING, "hash-mismatch", "length-mismatch"];
-        self.state == State::Rejected && self.last_error.as_deref().is_some_and(|e| passing.contains(&e))
+        match self.state {
+            State::Rejected => self.last_error.as_deref().is_some_and(|e| passing.contains(&e)),
+            State::Replaced => true,
+            _ => false,
+        }
     }
 }
 
@@ -113,6 +144,8 @@ pub enum Content {
     Damaged,
     /// Refused by the site as too large.
     TooLong,
+    /// No sound in it, as found when it was recorded.
+    Silent,
 }
 
 /// The site's answer about a file.
@@ -128,6 +161,7 @@ pub enum Site {
 }
 
 /// A clip to add, hashed already.
+#[derive(Clone)]
 pub struct New {
     pub path: PathBuf,
     pub basename: String,
@@ -159,10 +193,23 @@ struct Mem {
     done: usize,
     /// Jobs finished on this UTC day.
     done_on: Option<(NaiveDate, usize)>,
+    /// What is in `REMOVALS`.
+    removals: BTreeMap<String, String>,
 }
 
 impl Mem {
-    /// Takes in a new or changed job. Finished jobs never change again.
+    /// Takes back a finished upload.
+    fn not_done(&mut self, job: &Job) {
+        self.done -= 1;
+        let day = DateTime::from_timestamp_millis(job.updated_at).map(|t| t.date_naive());
+        if let Some((d, n)) = &mut self.done_on
+            && Some(*d) == day
+        {
+            *n -= 1;
+        }
+    }
+
+    /// Takes in a new or changed job. Finished jobs never change again, but for `Replaced`.
     fn put(&mut self, job: Job) {
         self.last_id = self.last_id.max(job.id);
         self.last_ms = self.last_ms.max(job.created_at);
@@ -174,6 +221,7 @@ impl Mem {
         match job.state {
             State::Conflict => self.conflict += 1,
             State::Rejected => self.rejected += 1,
+            State::Replaced => {}
             _ => {
                 self.done += 1;
                 if let Some(day) = DateTime::from_timestamp_millis(job.updated_at).map(|t| t.date_naive()) {
@@ -282,9 +330,14 @@ impl Queue {
         tx.open_table(JOBS)?;
         tx.open_table(PATHS)?;
         tx.open_table(SCANS)?;
+        tx.open_table(REMOVALS)?;
         tx.commit()?;
         let mut mem = Mem::default();
         let tx = db.begin_read()?;
+        for row in tx.open_table(REMOVALS)?.iter()? {
+            let (old, new) = row?;
+            mem.removals.insert(old.value().to_owned(), new.value().to_owned());
+        }
         for row in tx.open_table(JOBS)?.iter()? {
             let (id, bytes) = row?;
             let Some(mut job) = decode(id.value(), bytes.value()) else {
@@ -305,7 +358,8 @@ impl Queue {
     }
 
     /// Adds a clip, hashing it now. Returns false if this file, unchanged, is already queued (in
-    /// any state, unless it was rejected for something that may have passed). A changed file is a new job, and an older pending job for it is dropped.
+    /// any state, unless it was rejected for something that may have passed). A changed file is a
+    /// new job, and an older pending job for it is dropped.
     pub fn enqueue(&self, path: &Path, live: bool) -> Result<bool> {
         let path = std::path::absolute(path)?;
         let basename = super::names::site_name(&path).context("the file has no usable name")?;
@@ -335,6 +389,7 @@ impl Queue {
         {
             let mut jobs = tx.open_table(JOBS)?;
             let mut paths = tx.open_table(PATHS)?;
+            let mut removals = tx.open_table(REMOVALS)?;
             for n in items {
                 let newest_id = paths.get(path_key(&n.path))?.map(|g| g.value());
                 let newest = match newest_id {
@@ -356,20 +411,11 @@ impl Queue {
                 }
                 last_id += 1;
                 last_ms = ms(now).max(last_ms + 1);
-                let job = Job {
-                    id: last_id,
-                    path: n.path,
-                    basename: n.basename,
-                    md5: n.md5,
-                    size: n.size,
-                    live: n.live,
-                    state: State::Pending,
-                    attempts: 0,
-                    next_attempt_at: None,
-                    last_error: None,
-                    created_at: last_ms,
-                    updated_at: last_ms,
-                };
+                let job = Job::new(last_id, n, last_ms);
+                // Corrected back to what it was.
+                if mem.removals.contains_key(&job.basename) {
+                    removals.remove(job.basename.as_str())?;
+                }
                 jobs.insert(job.id, serde_json::to_vec(&job)?.as_slice())?;
                 paths.insert(path_key(&job.path), job.id)?;
                 changed.push(job);
@@ -378,24 +424,121 @@ impl Queue {
         }
         tx.commit().context("saving the upload queue")?;
         for job in changed {
+            if job.state == State::Pending {
+                mem.removals.remove(&job.basename);
+            }
             mem.put(job);
         }
         Ok(added)
     }
 
-    /// The next job to send: live clips newest first, then older recordings oldest first.
-    pub fn next(&self, now: DateTime<Utc>) -> Option<Job> {
+    /// A clip that was in the queue is `new` now, under another name. One still waiting goes out
+    /// under the new name. If the site has it already, or is getting it, the old name is to be removed
+    /// there. `again`: it is to be sent under the new name then (`live` is as before).
+    pub fn renamed(&self, from: &Path, new: New, again: bool, now: DateTime<Utc>) -> Result<()> {
+        let mut mem = lock(&self.mem);
+        let mut removals = mem.removals.clone();
+        let tx = self.db.begin_write()?;
+        let (old, state, job) = {
+            let mut jobs = tx.open_table(JOBS)?;
+            let mut paths = tx.open_table(PATHS)?;
+            let mut table = tx.open_table(REMOVALS)?;
+            let Some(id) = paths.get(path_key(from))?.map(|g| g.value()) else { return Ok(()) };
+            let Some(old) = jobs.get(id)?.and_then(|b| decode(id, b.value())) else { return Ok(()) };
+            // That it is being sent is only known in memory.
+            let state = mem.open.get(&id).map_or(old.state, |j| j.state);
+            let new = New { live: old.live, ..new };
+            // Names that it had before wait for this one now.
+            if matches!(state, State::Uploading | State::Done) && old.basename != new.basename {
+                removals.insert(old.basename.clone(), new.basename.clone());
+            }
+            removals.values_mut().filter(|n| **n == old.basename).for_each(|n| n.clone_from(&new.basename));
+            let job = if state == State::Pending {
+                paths.remove(path_key(from))?;
+                Some(Job { created_at: old.created_at, ..Job::new(id, new, ms(now)) })
+            } else {
+                again.then(|| Job::new(mem.last_id + 1, new, ms(now).max(mem.last_ms + 1)))
+            };
+            if state == State::Done {
+                let replaced = Job { state: State::Replaced, ..old.clone() };
+                jobs.insert(id, serde_json::to_vec(&replaced)?.as_slice())?;
+            }
+            if let Some(job) = &job {
+                removals.remove(&job.basename); // corrected back to what it was
+                jobs.insert(job.id, serde_json::to_vec(job)?.as_slice())?;
+                paths.insert(path_key(&job.path), job.id)?;
+            }
+            table.retain(|name, _| removals.contains_key(name))?;
+            for (name, new) in &removals {
+                if mem.removals.get(name) != Some(new) {
+                    table.insert(name.as_str(), new.as_str())?;
+                }
+            }
+            (old, state, job)
+        };
+        tx.commit().context("saving the upload queue")?;
+        mem.removals = removals;
+        if state == State::Done {
+            mem.not_done(&old);
+        }
+        if let Some(job) = job {
+            mem.put(job);
+        }
+        Ok(())
+    }
+
+    /// Names to remove from the site, at most `most`: those that are not on their way there now,
+    /// and whose clips no longer wait to go there under their new names. So the site always has one.
+    pub fn removals(&self, most: usize) -> Vec<String> {
+        let mem = lock(&self.mem);
+        if mem.removals.is_empty() {
+            return vec![];
+        }
+        let open: HashSet<&str> = mem.open.values().map(|j| j.basename.as_str()).collect();
+        let is_open = |name: &String| open.contains(name.as_str());
+        let ready = mem.removals.iter().filter(|(old, new)| !is_open(old) && !is_open(new));
+        ready.map(|(old, _)| old.clone()).take(most).collect()
+    }
+
+    /// Whether this name is to be removed from the site.
+    pub fn to_be_removed(&self, basename: &str) -> bool {
+        lock(&self.mem).removals.contains_key(basename)
+    }
+
+    /// The site does not have this name any more.
+    pub fn removed(&self, basename: &str) -> Result<()> {
+        let mut mem = lock(&self.mem);
+        let tx = self.db.begin_write()?;
+        tx.open_table(REMOVALS)?.remove(basename)?;
+        tx.commit().context("saving the upload queue")?;
+        mem.removals.remove(basename);
+        Ok(())
+    }
+
+    /// The next job to send: live clips newest first, then (unless `live_only`) older recordings
+    /// oldest first.
+    pub fn next(&self, now: DateTime<Utc>, live_only: bool) -> Option<Job> {
         let mem = lock(&self.mem);
         let due = |j: &&Job| j.state == State::Pending && j.next_attempt_at.is_none_or(|t| t <= ms(now));
         let order = |a: &&Job, b: &&Job| (a.created_at, a.id).cmp(&(b.created_at, b.id));
         let live = mem.open.values().filter(due).filter(|j| j.live).max_by(order);
-        let first = live.or_else(|| mem.open.values().filter(due).min_by(order));
+        let first = live.or_else(|| mem.open.values().filter(|_| !live_only).filter(due).min_by(order));
         first.cloned()
     }
 
+    /// With nothing going out and no job due: how long until one is.
+    pub fn rest(&self, now: DateTime<Utc>) -> Option<Duration> {
+        let mem = lock(&self.mem);
+        let wait = |j: &Job| match j.state {
+            State::Pending => j.next_attempt_at.map_or(0, |t| t - ms(now)),
+            _ => 0,
+        };
+        mem.open.values().map(wait).min().filter(|w| *w > 0).map(|w| Duration::from_millis(w as u64))
+    }
+
     /// Takes the next job to send, marking it uploading, so no other stream takes it too.
-    pub fn claim(&self, now: DateTime<Utc>) -> Option<Job> {
-        let job = self.next(now)?;
+    pub fn claim(&self, now: DateTime<Utc>, live_only: bool) -> Option<Job> {
+        let job = self.next(now, live_only)?;
         let mut mem = lock(&self.mem);
         let open = mem.open.get_mut(&job.id).filter(|j| j.state == State::Pending)?;
         open.state = State::Uploading;
@@ -408,7 +551,9 @@ impl Queue {
         let mut mem = lock(&self.mem);
         anyhow::ensure!(mem.open.contains_key(&job.id), "upload job {} is finished already", job.id);
         let mut job = job.clone();
-        job.state = state;
+        // Corrected in the log while it was on its way.
+        let replaced = state == State::Done && mem.removals.contains_key(&job.basename);
+        job.state = if replaced { State::Replaced } else { state };
         job.last_error = err;
         job.updated_at = ms(Utc::now());
         if state != State::Uploading {
@@ -518,7 +663,7 @@ mod tests {
         let a = t.clip("UT0UM", "one");
         assert!(q.enqueue(&a, true).unwrap());
         assert!(!q.enqueue(&a, true).unwrap(), "same file, same contents");
-        let job = q.next(Utc::now()).unwrap();
+        let job = q.next(Utc::now(), false).unwrap();
         assert_eq!(job.basename, "ut0um_de_k3it_test_cw_20261215_101010z_14mhz.mp3");
         // md5("one")
         assert_eq!(job.md5, "f97c5d29941bfb1b2fdab0874906ab82");
@@ -534,7 +679,7 @@ mod tests {
         assert!(q.enqueue(&a, true).unwrap());
         let c = q.counts();
         assert_eq!((c.pending, c.rejected, c.done_today, c.done), (1, 1, 1, 1), "the stale pending job is dropped");
-        assert_eq!(q.next(Utc::now()).unwrap().size, 5);
+        assert_eq!(q.next(Utc::now(), false).unwrap().size, 5);
     }
 
     #[test]
@@ -548,11 +693,12 @@ mod tests {
         };
         add("OLD1", false, 0);
         add("OLD2", false, 1);
+        let later = now + TimeDelta::minutes(1);
+        assert!(q.next(later, true).is_none() && q.claim(later, true).is_none(), "only older ones");
         add("LIVE1", true, 2);
         add("LIVE2", true, 3);
         let mut order = vec![];
-        let later = now + TimeDelta::minutes(1);
-        while let Some(job) = q.next(later) {
+        while let Some(job) = q.next(later, false) {
             order.push(job.basename[..job.basename.find('_').unwrap()].to_owned());
             q.set(&job, State::Done, None).unwrap();
         }
@@ -560,11 +706,15 @@ mod tests {
 
         // A job waiting for its retry time is not due yet.
         add("WAIT", true, 4);
-        let mut job = q.next(later).unwrap();
+        let mut job = q.next(later, false).unwrap();
         job.next_attempt_at = Some(ms(later + TimeDelta::minutes(5)));
         q.set(&job, State::Pending, Some("hash-mismatch".into())).unwrap();
-        assert!(q.next(later).is_none());
-        assert!(q.next(later + TimeDelta::minutes(5)).is_some());
+        assert!(q.next(later, false).is_none());
+        assert_eq!(q.rest(later), Some(Duration::from_secs(300)));
+        assert!(q.next(later + TimeDelta::minutes(5), false).is_some());
+        assert_eq!(q.rest(later + TimeDelta::minutes(5)), None);
+        add("DUE", true, 5);
+        assert_eq!(q.rest(later), None);
     }
 
     #[test]
@@ -599,6 +749,133 @@ mod tests {
         assert_eq!(serde_json::from_str::<Scanned>(old).unwrap().content, None);
     }
 
+    /// The clip of `from` is one of `to` now. `again`: it is to be sent under that name.
+    fn correct(t: &Tmp, q: &Queue, from: &str, to: &str, again: bool) {
+        let old = t.clip(from, from);
+        std::fs::remove_file(&old).unwrap();
+        q.renamed(&old, new(&t.clip(to, to), true), again, Utc::now()).unwrap();
+    }
+
+    /// Checks the queue now and after a restart.
+    fn twice(t: &Tmp, q: Queue, check: impl Fn(&Queue)) -> Queue {
+        check(&q);
+        drop(q);
+        let q = t.queue();
+        check(&q);
+        q
+    }
+
+    fn site_name(call: &str) -> String {
+        format!("{}_de_k3it_test_cw_20261215_101010z_14mhz.mp3", call.to_lowercase())
+    }
+
+    /// The calls of the clips waiting (in the order they go), and of the names to remove now.
+    fn waiting(q: &Queue) -> (Vec<String>, Vec<String>) {
+        let call = |name: &String| name[..name.find('_').unwrap()].to_uppercase();
+        let mut jobs: Vec<Job> = lock(&q.mem).open.values().cloned().collect();
+        jobs.sort_by_key(|j| (!j.live, j.created_at));
+        (jobs.iter().map(|j| call(&j.basename)).collect(), q.removals(9).iter().map(call).collect())
+    }
+
+    /// The next clip in line is sent.
+    fn send(q: &Queue) {
+        q.set(&q.next(Utc::now() + TimeDelta::minutes(1), false).unwrap(), State::Done, None).unwrap();
+    }
+
+    #[test]
+    fn a_waiting_clip_goes_under_its_new_name() {
+        let t = Tmp::new("renamed-waiting");
+        let q = t.queue();
+        q.add_all(["OLD1", "OLD2"].map(|c| new(&t.clip(c, c), false)).into(), Utc::now()).unwrap();
+        // Also with uploads off meanwhile.
+        for (from, to, again) in [("OLD1", "NEW1", true), ("NEW1", "NEWER1", false), ("NEVER", "HEARD", true)] {
+            correct(&t, &q, from, to, again);
+        }
+        twice(&t, q, |q| {
+            assert_eq!(waiting(q), (vec!["NEWER1".into(), "OLD2".into()], vec![]), "the same place in the line");
+            let job = q.next(Utc::now() + TimeDelta::minutes(1), false).unwrap();
+            assert!(job.path.is_file());
+            assert_eq!((job.id, job.live, job.size, job.basename), (1, false, 6, site_name("NEWER1")));
+            assert_eq!(q.state_of(&t.clip("NEWER1", "NEWER1")), Some(State::Pending));
+            assert_eq!(q.state_of(&t.clip("OLD1", "OLD1")), None);
+        });
+    }
+
+    #[test]
+    fn a_sent_clip_goes_again_and_then_its_old_name_is_removed() {
+        let t = Tmp::new("renamed-sent");
+        let q = t.queue();
+        let names = |calls: &[&str]| -> Vec<String> { calls.iter().map(|c| c.to_string()).collect() };
+        let is = |q: &Queue, jobs: &[&str], remove: &[&str], done: usize| {
+            assert_eq!((waiting(q), q.counts().done), ((names(jobs), names(remove)), done));
+            assert_eq!(q.counts().done_today, done);
+        };
+        q.enqueue(&t.clip("W1AW", "W1AW"), true).unwrap();
+        send(&q);
+        correct(&t, &q, "W1AW", "W1AX", true);
+        let q = twice(&t, q, |q| {
+            is(q, &["W1AX"], &[], 0);
+            assert!(q.to_be_removed(&site_name("W1AW")));
+            assert_eq!(q.state_of(&t.clip("W1AW", "W1AW")), Some(State::Replaced));
+        });
+        // Changed back before it went: the site keeps what it has.
+        correct(&t, &q, "W1AX", "W1AW", true);
+        let q = twice(&t, q, |q| is(q, &["W1AW"], &[], 0));
+        assert!(!q.to_be_removed(&site_name("W1AW")));
+        send(&q);
+
+        // Twice in a row: the first name waits for the last one.
+        correct(&t, &q, "W1AW", "W1AX", true);
+        correct(&t, &q, "W1AX", "W1AY", true);
+        let q = twice(&t, q, |q| is(q, &["W1AY"], &[], 0));
+        send(&q);
+        let q = twice(&t, q, |q| is(q, &[], &["W1AW"], 1));
+        // Again before that one is removed. Then all the way back.
+        correct(&t, &q, "W1AY", "W1AZ", true);
+        is(&q, &["W1AZ"], &[], 0);
+        send(&q);
+        is(&q, &[], &["W1AW", "W1AY"], 1);
+        correct(&t, &q, "W1AZ", "W1AW", true);
+        let q = twice(&t, q, |q| is(q, &["W1AW"], &[], 0));
+        send(&q);
+        let q = twice(&t, q, |q| is(q, &[], &["W1AY", "W1AZ"], 1));
+        for call in ["W1AY", "W1AZ"] {
+            q.removed(&site_name(call)).unwrap();
+        }
+        // A name whose removal is done already.
+        correct(&t, &q, "W1AW", "W1AZ", true);
+        send(&q);
+        let q = twice(&t, q, |q| is(q, &[], &["W1AW"], 1));
+
+        // Not sent again, with uploads off or a name the site does not take: removed all the same.
+        correct(&t, &q, "W1AZ", "W1AX", false);
+        let q = twice(&t, q, |q| is(q, &[], &["W1AW", "W1AZ"], 0));
+        // Later it is uploaded after all, as an older recording.
+        assert!(q.enqueue(&t.clip("W1AX", "W1AX"), false).unwrap());
+        is(&q, &["W1AX"], &[], 0);
+        // A file that had another name meanwhile can be queued again.
+        assert!(q.enqueue(&t.clip("W1AW", "W1AW"), false).unwrap());
+        assert!(!q.to_be_removed(&site_name("W1AW")));
+    }
+
+    #[test]
+    fn a_clip_corrected_while_it_is_sent_is_removed_afterwards() {
+        let t = Tmp::new("renamed-sending");
+        let q = t.queue();
+        q.enqueue(&t.clip("W1AW", "W1AW"), true).unwrap();
+        let job = q.claim(Utc::now() + TimeDelta::minutes(1), false).unwrap();
+        correct(&t, &q, "W1AW", "W1AX", true);
+        assert_eq!(waiting(&q).1, [""; 0]);
+        let next = q.claim(Utc::now() + TimeDelta::minutes(1), false).unwrap();
+        assert_eq!(next.basename, site_name("W1AX"));
+        q.set(&next, State::Done, None).unwrap();
+        assert_eq!(waiting(&q).1, [""; 0], "not while it is on its way");
+        q.set(&job, State::Done, None).unwrap();
+        twice(&t, q, |q| {
+            assert_eq!((waiting(q), q.counts().done), ((vec![], vec!["W1AW".into()]), 1), "it does not count");
+        });
+    }
+
     #[test]
     fn survives_a_restart() {
         let t = Tmp::new("restart");
@@ -609,9 +886,9 @@ mod tests {
         q.enqueue(&a, true).unwrap();
         q.enqueue(&b, false).unwrap();
         q.enqueue(&c, true).unwrap();
-        let job = q.next(Utc::now()).unwrap();
+        let job = q.next(Utc::now(), false).unwrap();
         q.set(&job, State::Done, None).unwrap();
-        let job = q.next(Utc::now()).unwrap();
+        let job = q.next(Utc::now(), false).unwrap();
         q.set(&job, State::Uploading, None).unwrap();
         assert_eq!(q.state_of(&a), Some(State::Uploading));
         let e = Queue::open(q.file(), Duration::from_millis(300)).err().unwrap();
@@ -638,6 +915,6 @@ mod tests {
         // Ids keep growing after a restart.
         let d = t.clip("DL1ABC", "four");
         q.enqueue(&d, true).unwrap();
-        assert_eq!(q.next(Utc::now()).unwrap().id, 4);
+        assert_eq!(q.next(Utc::now(), false).unwrap().id, 4);
     }
 }

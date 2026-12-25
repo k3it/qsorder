@@ -1,4 +1,4 @@
-//! N1MM Logger+ `<contactinfo>` UDP packets.
+//! N1MM Logger+ UDP packets: `<contactinfo>` for a new contact, `<contactreplace>` for an edited one.
 
 use chrono::{DateTime, NaiveDate, Utc};
 use std::path::{Path, PathBuf};
@@ -23,6 +23,8 @@ pub fn is_old_default(dir: &Path) -> bool {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Contact {
+    /// N1MM's own id of the contact; empty from loggers without one.
+    pub id: String,
     pub call: String,
     pub mycall: String,
     pub mode: String,
@@ -33,6 +35,25 @@ pub struct Contact {
     pub time: DateTime<Utc>,
     /// False when another networked N1MM computer relays a contact logged elsewhere.
     pub original: bool,
+    /// Logged while running (calling CQ), or in search and pounce; `None` if the logger does not say.
+    pub run: Option<bool>,
+}
+
+/// A contact that was edited in the log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Correction {
+    /// As it is now,
+    pub contact: Contact,
+    /// and what it had before.
+    pub old_call: String,
+    pub old_time: DateTime<Utc>,
+}
+
+impl Correction {
+    /// Whether this is about `c`, a contact logged earlier.
+    pub fn is_about(&self, c: &Contact) -> bool {
+        (!c.id.is_empty() && c.id == self.contact.id) || (c.call == self.old_call && c.time == self.old_time)
+    }
 }
 
 /// N1MM broadcasts that are not new contacts. Some of them (call lookups, score reports)
@@ -40,29 +61,61 @@ pub struct Contact {
 const NOT_CONTACTS: [&str; 7] =
     ["contactreplace", "contactdelete", "lookupinfo", "dynamicresults", "spot", "radioinfo", "appinfo"];
 
-/// Parses a new-contact packet: N1MM's `<contactinfo>` or a look-alike from another logger.
-/// Edits, deletes, lookups, scores, spots, radio info and junk yield `None`. Like 2.x, a contact
-/// needs a call, my call, band and mode.
-pub fn parse(xml: &str, now: DateTime<Utc>) -> Option<Contact> {
+/// A broadcast of the logger.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Packet {
+    /// A new contact: N1MM's `<contactinfo>` or a look-alike from another logger. Like 2.x, it needs a
+    /// call, my call, band, mode and a timestamp.
+    New(Contact),
+    /// N1MM's `<contactreplace>`, if it has the old call and time: without them there is no telling
+    /// which contact it is about.
+    Corrected(Correction),
+    /// Anything else, with its name: deletes, lookups, scores, spots, radio info...
+    Other(String),
+}
+
+/// Reads a packet; `None` for junk.
+pub fn read(xml: &str, now: DateTime<Utc>) -> Option<Packet> {
     let doc = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}')).ok()?;
     let root = doc.root_element();
-    if NOT_CONTACTS.iter().any(|t| root.tag_name().name().eq_ignore_ascii_case(t)) {
-        return None;
-    }
-    let get = |tag: &str| {
-        root.children()
-            .find(|n| n.has_tag_name(tag))
-            .and_then(|n| n.text())
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_string()
+    let name = root.tag_name().name();
+    let known = if name.eq_ignore_ascii_case("contactreplace") {
+        correction(root, now).map(Packet::Corrected)
+    } else if NOT_CONTACTS.iter().any(|t| name.eq_ignore_ascii_case(t)) {
+        None
+    } else {
+        contact(root, now).map(Packet::New)
     };
+    Some(known.unwrap_or_else(|| Packet::Other(name.into())))
+}
+
+/// The contact in a packet about a new one.
+#[cfg(test)]
+pub fn parse(xml: &str, now: DateTime<Utc>) -> Option<Contact> {
+    if let Packet::New(c) = read(xml, now)? { Some(c) } else { None }
+}
+
+fn correction(packet: roxmltree::Node, now: DateTime<Utc>) -> Option<Correction> {
+    let old_call = Some(text(packet, "oldcall")).filter(|c| !c.is_empty())?;
+    let old_time = parse_time(&text(packet, "oldtimestamp"), now)?;
+    Some(Correction { contact: contact(packet, now)?, old_call, old_time })
+}
+
+/// The text of a field; empty if there is none.
+fn text(packet: roxmltree::Node, tag: &str) -> String {
+    let field = packet.children().find(|n| n.has_tag_name(tag));
+    field.and_then(|n| n.text()).map(str::trim).unwrap_or_default().to_string()
+}
+
+fn contact(packet: roxmltree::Node, now: DateTime<Utc>) -> Option<Contact> {
+    let get = |tag: &str| text(packet, tag);
     let num = |tag: &str| get(tag).parse().unwrap_or(0);
     let (call, mycall, mode, band) = (get("call"), get("mycall"), get("mode"), get("band"));
     if [&call, &mycall, &mode, &band].iter().any(|v| v.is_empty()) {
         return None;
     }
     Some(Contact {
+        id: get("ID"),
         call,
         mycall,
         mode,
@@ -72,6 +125,11 @@ pub fn parse(xml: &str, now: DateTime<Utc>) -> Option<Contact> {
         radio: num("radionr"),
         time: parse_time(&get("timestamp"), now)?,
         original: !get("IsOriginal").eq_ignore_ascii_case("false"),
+        run: match get("IsRunQSO").to_ascii_lowercase().as_str() {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        },
     })
 }
 
@@ -148,6 +206,9 @@ mod tests {
         assert_eq!((c.contest.as_str(), c.station, c.radio), ("OKOMDX_DX", 0, 1));
         assert_eq!(c.time, at("2016-04-15T02:47:45Z"));
         assert!(c.original);
+        assert_eq!(c.run, Some(false));
+        let run = |v: &str| parse(&PACKET.replace("<IsRunQSO>0<", &format!("<IsRunQSO>{v}<")), Utc::now()).unwrap().run;
+        assert_eq!((run("1"), run("True"), run("False"), run("")), (Some(true), Some(true), Some(false), None));
         let relayed = parse(&PACKET.replace("<IsOriginal>True", "<IsOriginal>False"), Utc::now()).unwrap();
         assert!(!relayed.original);
     }
@@ -163,10 +224,39 @@ mod tests {
                      <score>1234</score><timestamp>2016-04-15 02:47:45</timestamp></dynamicresults>";
         assert!(parse(score, now).is_none());
         assert!(parse(&score.replace("dynamicresults", "scorereport"), now).is_none(), "needs mycall, band, mode");
-        assert!(parse("<RadioInfo><Freq>1</Freq></RadioInfo>", now).is_none());
-        assert!(parse("garbage", now).is_none());
+        assert_eq!(read("<RadioInfo><Freq>1</Freq></RadioInfo>", now), Some(Packet::Other("RadioInfo".into())));
+        assert_eq!(read("garbage", now), None);
         assert!(parse(&PACKET.replace("2016-04-15 02:47:45", "blah"), now).is_none());
         assert!(parse(&PACKET.replace("<mycall>K3IT</mycall>", "<mycall></mycall>"), now).is_none());
+    }
+
+    #[test]
+    fn parses_corrections() {
+        let now = at("2016-04-15T02:50:00Z");
+        let was = parse(PACKET, now).unwrap();
+        let edit = |old: &str, id: &str| {
+            let new = PACKET.replace("UT0UM", "UT0UN").replace("02:47:45", "02:48:00");
+            let fields = format!("{old}<ID>{id}</ID></contactreplace>");
+            new.replace("<contactinfo>", "<contactreplace>").replace("</contactinfo>", &fields)
+        };
+        let old = "<oldtimestamp>15.04.2016 02:47:45</oldtimestamp><oldcall>UT0UM</oldcall>";
+        let corrected = |xml: &str| match read(xml, now) {
+            Some(Packet::Corrected(c)) => Some(c),
+            _ => None,
+        };
+        let c = corrected(&edit(old, "ab12")).unwrap();
+        assert_eq!((c.old_call.as_str(), c.old_time), ("UT0UM", was.time));
+        assert_eq!((c.contact.call.as_str(), c.contact.time), ("UT0UN", at("2016-04-15T02:48:00Z")));
+        assert_eq!(c.contact.id, "ab12");
+        assert!(c.is_about(&was), "by the old call and time");
+        assert!(!c.is_about(&Contact { call: "UT0UN".into(), ..was.clone() }));
+        let known = Contact { id: "ab12".into(), call: "UT0UO".into(), ..was.clone() };
+        assert!(c.is_about(&known), "by its id, whatever the call was");
+        assert!(!corrected(&edit(old, "")).unwrap().is_about(&Contact { call: "X".into(), ..was }), "no id");
+
+        assert!(corrected(&edit("", "ab12")).is_none(), "nothing about before");
+        assert!(corrected(&edit("<oldcall>UT0UM</oldcall>", "ab12")).is_none());
+        assert!(corrected(PACKET).is_none(), "a new contact");
     }
 
     #[test]

@@ -124,9 +124,12 @@ impl Ring {
         }
     }
 
-    /// Peak level of the last `frames` frames in dBFS.
-    pub fn level(&self, frames: u64) -> f32 {
-        peak_db(&self.read(self.written.saturating_sub(frames), self.written))
+    /// Peak level of the last `frames` frames in dBFS, or silence if they are old: the input gives
+    /// nothing more.
+    pub fn level(&self, frames: u64, now: DateTime<Utc>) -> f32 {
+        let old = self.anchor.is_none_or(|(at, _)| (now - at).num_milliseconds() > 1000);
+        let from = self.written.saturating_sub(if old { 0 } else { frames });
+        peak_db(self.read(from, self.written).iter().flatten())
     }
 }
 
@@ -137,9 +140,9 @@ fn copy_in(buf: &mut [Frame], at: usize, src: &[Frame]) {
     buf[..tail.len()].copy_from_slice(tail);
 }
 
-/// Peak level in dBFS (-96 for digital silence).
-pub fn peak_db(frames: &[Frame]) -> f32 {
-    let peak = frames.iter().flatten().map(|s| s.unsigned_abs()).max().unwrap_or(0).max(1);
+/// Peak level in dBFS (about -90 for digital silence).
+pub fn peak_db<'a>(samples: impl Iterator<Item = &'a i16>) -> f32 {
+    let peak = samples.map(|s| s.unsigned_abs()).max().unwrap_or(0).max(1);
     20.0 * (peak as f32 / 32768.0).log10()
 }
 
@@ -216,9 +219,10 @@ mod tests {
 
     #[test]
     fn peak_level() {
-        let mut r = Ring::new(100, 1);
-        r.push([[0, 0], [i16::MIN, 5], [0, 0]], Utc::now());
-        assert_eq!(r.level(3), 0.0);
-        assert!(r.level(1) < -90.0);
+        let (mut r, t) = (Ring::new(100, 1), Utc::now());
+        r.push([[0, 0], [i16::MIN, 5], [0, 0]], t);
+        assert_eq!(r.level(3, t), 0.0);
+        assert!(r.level(1, t) < -90.0);
+        assert!(r.level(3, t + TimeDelta::seconds(2)) < -90.0, "the input has stopped");
     }
 }

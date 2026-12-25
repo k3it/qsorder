@@ -124,12 +124,10 @@ fn main() -> anyhow::Result<()> {
     let (tx, _rx) = mpsc::channel();
     let capture = Capture { tx, device: Arc::new(Mutex::new(format!("Demo receiver ({RATE} Hz, 2 ch)"))) };
     let (store, _) = Store::load(file, serde_json::Map::new());
-    let server =
-        tiny_http::Server::http(if lan { "0.0.0.0:8099" } else { "127.0.0.1:8099" }).map_err(|e| anyhow::anyhow!(e))?;
+    let listener = std::net::TcpListener::bind(if lan { "0.0.0.0:8099" } else { "127.0.0.1:8099" })?;
     println!("http://127.0.0.1:8099/");
     if let Some(ip) = lan.then(qsorder::web::lan_ip).flatten() {
         println!("remote: http://{ip}:8099/?key={remote_key}");
     }
-    Gui::new(engine, capture, store, None).serve(server);
-    Ok(())
+    Gui::new(engine, capture, store, None).serve(&listener)
 }

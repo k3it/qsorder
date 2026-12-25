@@ -4,7 +4,7 @@ mod support;
 
 use qsorder::{
     config::Config,
-    engine::Engine,
+    engine::{ClipNews, Engine},
     ring::Ring,
     upload::{
         Blocked, Light, Options, Status, Timing, Uploader,
@@ -44,8 +44,13 @@ impl Station {
     }
 
     fn uploader_with(&self, streams: Option<usize>) -> Arc<Uploader> {
-        let timing = Timing {
+        self.uploader_timed(streams, |_| {})
+    }
+
+    fn uploader_timed(&self, streams: Option<usize>, change: impl Fn(&mut Timing)) -> Arc<Uploader> {
+        let mut timing = Timing {
             backoff: vec![Duration::from_millis(50), Duration::from_millis(100)],
+            file_backoff: vec![Duration::from_millis(50), Duration::from_millis(100), Duration::from_millis(200)],
             idle: Duration::from_millis(20),
             blocked_check: Duration::from_millis(100),
             purchase_every: Duration::from_millis(50),
@@ -53,7 +58,9 @@ impl Station {
             switch_jitter: Duration::from_millis(50),
             live_for: Duration::from_secs(1),
             check_every: Duration::ZERO,
+            ..Timing::default()
         };
+        change(&mut timing);
         let opts = Options { server: self.server.url.clone(), timing, streams, ..Options::default() };
         Uploader::spawn(Arc::clone(&self.engine), &self.dir.join("config.json"), opts).unwrap()
     }
@@ -141,6 +148,53 @@ fn retries_after_a_server_error_probing_first() {
     assert!(puts[1].at - puts[0].at >= Duration::from_millis(40), "waited for the backoff");
     let probe = s.server.seen("me").into_iter().any(|m| m.at > puts[0].at && m.at < puts[1].at);
     assert!(probe, "a small request checks the link before the file is sent again");
+    u.stop();
+}
+
+#[test]
+fn one_file_that_always_fails_does_not_hold_up_the_others() {
+    let s = Station::new("bad-file");
+    s.server.state().broken = Some("bad".into());
+    let long = Duration::from_secs(1);
+    let u = s.uploader_timed(Some(1), |t| {
+        t.file_backoff = vec![Duration::from_millis(50), Duration::from_millis(50), long];
+        t.backoff = vec![long];
+    });
+    let bad = s.clip("BAD");
+    u.enqueue(&bad, true);
+    until("the third failure", || s.server.seen("put").len() == 3);
+    until("the wait", || status(&u).rest_secs.is_some());
+    assert!(status(&u).state.starts_with("1 queued, trying again in "), "{}", status(&u).state);
+    let more = ["A1", "B2", "C3", "D4"].map(|c| s.clip(c));
+    let start = Instant::now();
+    for c in &more {
+        u.enqueue(c, true);
+    }
+    until("the others", || more.iter().all(|c| done(&u, c)));
+    assert!(start.elapsed() < long / 2, "they wait for nothing: {:?}", start.elapsed());
+    assert_eq!(u.state_of(&bad), Some(State::Pending));
+    assert_eq!((s.log_has("offline"), s.log_has("BAD_de_K3IT")), (0, 2), "told at first and when it goes on");
+    s.server.state().broken = None;
+    until("the bad one", || done(&u, &bad));
+    assert_eq!(status(&u).state, "All uploaded");
+    u.stop();
+}
+
+#[test]
+fn when_every_upload_fails_all_of_them_wait() {
+    let s = Station::new("all-fail");
+    s.server.state().broken = Some("_de_".into());
+    let u = s.uploader_timed(Some(4), |t| t.backoff = vec![Duration::from_millis(400)]);
+    let clips: Vec<PathBuf> = (0..10).map(|n| s.clip(&format!("A{n}"))).collect();
+    u.backfill(&s.dir.join("TEST_2026")).unwrap();
+    until("the wait", || status(&u).retry_secs.is_some());
+    assert!(status(&u).state.starts_with("The site takes no uploads now, retrying in "));
+    until("three more tries", || s.server.seen("put").len() >= 6);
+    let at: Vec<Instant> = s.server.seen("put").iter().map(|p| p.at).collect();
+    assert!(at[5] - at[4] >= Duration::from_millis(300), "one at a time: {:?}", at[5] - at[4]);
+    s.server.state().broken = None;
+    until("the uploads", || clips.iter().all(|c| done(&u, c)));
+    assert_eq!((s.log_has("all uploads fail (HTTP 500 internal)"), s.log_has("uploads work again")), (1, 1));
     u.stop();
 }
 
@@ -347,8 +401,8 @@ fn backfill_queues_only_what_the_site_lacks() {
     for name in ["HOTKEY_de_AUDIO_AUDIO_RF_20261215_101010Z_0MHz.mp3", "CONTEST_AUDIO_20261215_1000Z.mp3"] {
         std::fs::write(audio.join(name), b"ID3 never sent").unwrap();
     }
-    let bad = s.dir.join("TEST_2026").join("OK1ABC_de_K3IT_MY CONTEST_CW_20261215_101010Z_14MHz.mp3");
-    std::fs::write(&bad, b"ID3 a space in the name").unwrap();
+    let bad = s.dir.join("TEST_2026").join("OK1ABC_de_K3IT_MY+CONTEST_CW_20261215_101010Z_14MHz.mp3");
+    std::fs::write(&bad, b"ID3 a plus in the name").unwrap();
     std::fs::write(s.dir.join("TEST_2026").join("notes.txt"), b"not audio").unwrap();
 
     let sum = u.backfill(&s.dir.join("TEST_2026")).unwrap();
@@ -369,6 +423,21 @@ fn backfill_queues_only_what_the_site_lacks() {
     assert_eq!((again.queued, again.present), (0, 3), "{again}");
     let log: Vec<String> = s.engine.events_since(0).into_iter().map(|e| e.text).collect();
     assert!(log.iter().any(|t| t == "backfill: queued 2, 1 already on the site, 1 skipped (name)"), "{log:?}");
+    u.stop();
+}
+
+#[test]
+fn a_backfill_asked_for_at_start_waits_for_the_first_search() {
+    let s = Station::new("backfill-start");
+    s.write("CQWW_2025", &clip_name("FOUND"), b"ID3 in the output folder");
+    let old = s.clip("OLD");
+    s.server.script("check", [Answer::error(429, "rate-limited").header("Retry-After", "1")]);
+    let u = s.uploader();
+    until("the search at start", || status(&u).older.scanning);
+    u.start_backfill(s.dir.join("TEST_2026")).unwrap();
+    until("the older one", || done(&u, &old));
+    assert_eq!(status(&u).older.missing, 1, "the search at start came to its end");
+    assert_eq!(s.server.seen("put").len(), 1, "only what was asked for is sent");
     u.stop();
 }
 
@@ -395,6 +464,47 @@ fn backfill_needs_uploads_on_and_keeps_live_clips_first() {
 }
 
 #[test]
+fn older_recordings_wait_while_qsos_are_logged() {
+    let s = Station::new("contest");
+    let quiet = Duration::from_millis(700);
+    let u = s.uploader_timed(Some(4), |t| t.contest = quiet);
+    until("the scan at start", || status(&u).older.done);
+    log_qso(&s);
+    let start = Instant::now();
+    let old = s.clip("OLD");
+    u.backfill(&s.dir.join("TEST_2026")).unwrap();
+    let live = s.clip("LIVE");
+    u.enqueue(&live, true);
+    until("the live clip", || done(&u, &live));
+    assert_eq!(u.state_of(&old), Some(State::Pending));
+    until("the wait", || status(&u).state == "1 queued, older recordings wait while QSOs are logged");
+    assert!(status(&u).older_wait);
+    until("the older one", || done(&u, &old));
+    assert!(start.elapsed() >= quiet, "{:?}", start.elapsed());
+    assert!(!status(&u).older_wait);
+    u.stop();
+}
+
+#[test]
+fn a_scan_pauses_while_qsos_are_logged() {
+    let s = Station::new("scan-pause");
+    let quiet = Duration::from_millis(700);
+    s.write("CQWW_2025", &clip_name("OLD"), b"ID3 an older one");
+    // The site lets it wait a second, and QSOs are logged meanwhile.
+    s.server.script("check", [Answer::error(429, "rate-limited").header("retry-after", "1")]);
+    let u = s.uploader_timed(Some(4), |t| t.contest = quiet * 2);
+    until("the first question", || s.server.seen("check").len() == 1);
+    log_qso(&s);
+    let start = Instant::now();
+    until("the pause", || status(&u).older.waiting);
+    until("the end", || status(&u).older.done);
+    assert!(start.elapsed() >= quiet * 2, "{:?}", start.elapsed());
+    let o = status(&u).older;
+    assert_eq!((o.missing, o.waiting, o.scanning), (1, false, false));
+    u.stop();
+}
+
+#[test]
 fn the_backlog_goes_out_on_several_streams_unless_capped() {
     let s = Station::new("streams");
     let delay = Duration::from_millis(300);
@@ -405,8 +515,9 @@ fn the_backlog_goes_out_on_several_streams_unless_capped() {
     until("the backlog", || clips.iter().all(|c| done(&u, c)));
     let at: Vec<Instant> = s.server.seen("put").iter().map(|p| p.at).collect();
     assert_eq!(at.len(), 8, "each clip once");
-    assert!(at[3] - at[0] < delay / 2, "four at a time: {:?}", at[3] - at[0]);
-    assert!(at[4] - at[0] >= delay - Duration::from_millis(20), "never more than four");
+    assert!(at[2] - at[0] >= delay - Duration::from_millis(20), "two at first: {:?}", at[2] - at[0]);
+    assert!(at[5] - at[2] < delay / 2, "then four: {:?}", at[5] - at[2]);
+    assert!(at[6] - at[2] >= delay - Duration::from_millis(20), "never more than four");
 
     // With a speed cap, one at a time.
     let mut cfg = s.engine.cfg();
@@ -417,6 +528,23 @@ fn the_backlog_goes_out_on_several_streams_unless_capped() {
     until("the rest", || more.iter().all(|c| done(&u, c)));
     let at: Vec<Instant> = s.server.seen("put").iter().skip(8).map(|p| p.at).collect();
     assert!(at.windows(2).all(|w| w[1] - w[0] >= delay - Duration::from_millis(20)), "one at a time");
+    u.stop();
+}
+
+#[test]
+fn an_upload_that_takes_too_long_is_sent_again() {
+    let s = Station::new("slow");
+    // The clips have 3 kB: 0.75 s for sending, and 0.1 s for the answer.
+    s.server.state().put_delay = Duration::from_millis(1500);
+    let u = s.uploader_timed(Some(4), |t| t.answer = Duration::from_millis(100));
+    let clips = ["A1", "B2", "C3"].map(|c| s.clip(c));
+    u.backfill(&s.dir.join("TEST_2026")).unwrap();
+    until("the timeouts", || s.server.seen("put").len() == 2);
+    assert!(s.log_has("the upload took too long") > 0);
+    // The line is quick again.
+    s.server.state().put_delay = Duration::from_millis(100);
+    until("the uploads", || clips.iter().all(|c| done(&u, c)));
+    assert_eq!(s.server.files().len(), 3);
     u.stop();
 }
 
@@ -512,6 +640,151 @@ fn a_job_queued_before_md5_goes_out_with_the_md5_of_the_file() {
 
 const MP3: &[u8] = b"\xff\xfb\x90\x64 a bare frame sync";
 const WAV: &[u8] = b"RIFF\x24\x00\x00\x00WAVEfmt more";
+
+/// Logs a QSO, as N1MM does. (There is no audio, so it leaves no clip.)
+fn log_qso(s: &Station) {
+    let now = chrono::Utc::now();
+    let time = now.format("%Y-%m-%d %H:%M:%S").to_string();
+    let packet = include_str!("udp-test-packet.xml").replace("2016-04-15 02:47:45", &time);
+    s.engine.on_packet(packet.as_bytes(), now);
+}
+
+/// Gives a clip the name (and new tags) that its QSO has after a correction in the log.
+fn correct(u: &Uploader, from: &Path, call: &str) -> PathBuf {
+    let name = from.file_name().unwrap().to_string_lossy().into_owned();
+    let to = from.with_file_name(format!("{call}{}", &name[name.find('_').unwrap()..]));
+    let mut body = std::fs::read(from).unwrap();
+    body.extend(call.bytes());
+    std::fs::write(&to, body).unwrap();
+    std::fs::remove_file(from).unwrap();
+    u.on_clip(ClipNews::Renamed { from, to: &to });
+    to
+}
+
+#[test]
+fn corrections_in_the_log_reach_the_site() {
+    let s = Station::new("corrected");
+    let u = s.uploader_with(Some(1));
+    let sent = s.clip("W1AW");
+    u.enqueue(&sent, true);
+    until("the upload", || done(&u, &sent));
+
+    // One more is on its way, and one waits.
+    s.server.state().put_delay = Duration::from_millis(300);
+    let (going, waiting) = (s.clip("G3AAA"), s.clip("OK1ABC"));
+    u.enqueue(&going, true);
+    until("the next upload", || u.state_of(&going) == Some(State::Uploading));
+    u.enqueue(&waiting, true);
+    let fixed = [correct(&u, &sent, "W1AX"), correct(&u, &going, "G3AAB"), correct(&u, &waiting, "OK1ABD")];
+    until("the new names", || fixed.iter().all(|c| done(&u, c)));
+    let name = |call: &str| format!("{call}_de_k3it_test_cw_20261215_101010z_14mhz.mp3");
+    until("the old ones are gone", || s.server.files() == ["g3aab", "ok1abd", "w1ax"].map(name));
+    let puts: Vec<String> = s.server.seen("put").iter().map(|p| p.path["/v1/recordings/".len()..].into()).collect();
+    assert!(!puts.contains(&name("ok1abc")), "it never went under its old name: {puts:?}");
+    // The one on its way may or may not have been read when it got its new name.
+    let old = puts.iter().filter(|p| [name("w1aw"), name("g3aaa")].contains(p)).count();
+    assert_eq!((puts.len(), s.log_has("removed from the site, it was corrected")), (3 + old, old), "{puts:?}");
+    until("both answers", || s.server.seen("delete").len() == 2);
+    assert_eq!((status(&u).shared, status(&u).queued, status(&u).rejected), (3, 0, 0));
+    assert_eq!(s.log_has("the file is gone"), 0);
+
+    // And back again.
+    let sent = correct(&u, &fixed[0], "W1AW");
+    until("the first name", || done(&u, &sent));
+    until("the other is gone", || s.server.files() == ["g3aab", "ok1abd", "w1aw"].map(name));
+    u.stop();
+}
+
+#[test]
+fn the_old_name_stays_on_the_site_until_the_new_one_is_there() {
+    let s = Station::new("corrected-order");
+    let u = s.uploader();
+    let sent: Vec<PathBuf> = (0..25).map(|n| s.clip(&format!("OLD{n}"))).collect();
+    for c in &sent {
+        u.enqueue(c, true);
+    }
+    until("the uploads", || sent.iter().all(|c| done(&u, c)));
+
+    // No uploads left: what is there stays.
+    s.server.state().me = me(true, unix_now() - 10, json!({ "k3it": 0 }), serde_json::Value::Null);
+    let left = json!({ "error": "no-credits", "left": { "call": "k3it", "free": 0, "paid": 0 } });
+    s.server.script("put", (0..4).map(|_| Answer::new(402, left.clone())));
+    let fixed: Vec<PathBuf> = (0..25).map(|n| correct(&u, &sent[n], &format!("NEW{n}"))).collect();
+    until("the block", || status(&u).blocked == Some(Blocked::NoCredits));
+    thread::sleep(Duration::from_millis(300));
+    let have = |what: &str| s.server.files().iter().filter(|f| f.starts_with(what)).count();
+    assert_eq!((have("old"), have("new")), (25, 0));
+    assert_eq!(status(&u).queued, 25);
+
+    s.server.state().me = me(true, unix_now() - 10, json!({ "k3it": 0 }), json!({ "paid": 100, "packs": [] }));
+    until("the new names", || fixed.iter().all(|c| done(&u, c)));
+    until("the old ones are gone", || have("old") == 0);
+    assert_eq!((have("new"), status(&u).shared), (25, 25));
+    let at =
+        |route: &str, name: &str| s.server.seen(route).iter().filter(|r| r.path.contains(name)).map(|r| r.at).max();
+    for n in 0..25 {
+        assert!(at("delete", &format!("old{n}_")) > at("put", &format!("new{n}_")), "{n}");
+    }
+    u.stop();
+}
+
+#[test]
+fn a_name_that_cannot_be_removed_holds_up_nothing() {
+    let s = Station::new("corrected-late");
+    let u = s.uploader();
+    let sent = s.clip("W1AW");
+    u.enqueue(&sent, true);
+    until("the upload", || done(&u, &sent));
+    s.server.script("delete", (0..4).map(|_| Answer::error(500, "internal")));
+    let fixed = correct(&u, &sent, "W1AX");
+    let more = ["A1", "B2", "C3"].map(|c| s.clip(c));
+    for c in &more {
+        u.enqueue(c, true);
+    }
+    until("the uploads", || more.iter().chain([&fixed]).all(|c| done(&u, c)));
+    assert_eq!((status(&u).retry_secs, s.log_has("offline"), s.log_has("fail")), (None, 0, 0));
+    until("the fifth try", || s.server.files().len() == 4);
+    assert_eq!(s.server.seen("delete").len(), 5);
+
+    // One that the site does not have, or that another station sent, is left alone.
+    let gone = correct(&u, &fixed, "W1AY");
+    s.server.state().files.remove("w1ax_de_k3it_test_cw_20261215_101010z_14mhz.mp3");
+    until("the upload", || done(&u, &gone));
+    until("the question", || s.server.seen("delete").len() == 6);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(s.server.seen("delete").len(), 6, "asked once");
+    u.stop();
+}
+
+#[test]
+fn corrections_queue_nothing_that_was_not_queued() {
+    let s = Station::new("corrected-off");
+    let set = |upload: bool| {
+        let cfg = Config { upload, ..s.engine.cfg() };
+        s.engine.set_cfg(cfg);
+    };
+    set(false);
+    let u = s.uploader();
+    let clip = s.write("CQWW_2025", &clip_name("W1AW"), b"ID3 recorded with uploads off");
+    u.on_clip(ClipNews::Saved { path: &clip, silent: false });
+    let silent = s.write("CQWW_2025", &clip_name("SILENT"), b"ID3 silent");
+    u.on_clip(ClipNews::Saved { path: &silent, silent: true });
+    set(true);
+    let o = scan(&u, false);
+    assert_eq!((o.missing, s.asked()), (1, vec![clip_name("W1AW").to_lowercase()]));
+    let clip = correct(&u, &clip, "W1AX");
+    correct(&u, &silent, "SILENCE");
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(status(&u).queued, 0);
+    assert!(s.server.seen("put").is_empty() && s.server.seen("delete").is_empty());
+
+    // What the search found is uploaded under its new name.
+    u.queue_older().unwrap();
+    until("the upload", || done(&u, &clip));
+    assert_eq!(s.server.files(), [clip_name("W1AX").to_lowercase()]);
+    assert_eq!(scan(&u, false).missing, 0, "the silent one is still known as silent");
+    u.stop();
+}
 
 /// Files named like QSO clips that hold no usable audio.
 const DAMAGED: [(&str, &[u8]); 4] = [
@@ -747,6 +1020,36 @@ fn damaged_live_clips_are_not_queued() {
 }
 
 #[test]
+fn silent_clips_are_not_uploaded() {
+    let s = Station::new("silent");
+    let u = s.uploader();
+    until("the scan at start", || status(&u).older.done);
+    let saved = |call: &str, silent| {
+        let path = s.write("CQWW_2025", &clip_name(call), format!("ID3 {call}").as_bytes());
+        u.on_clip(ClipNews::Saved { path: &path, silent });
+        path
+    };
+    let quiet = saved("QUIET", true);
+    let good = saved("GOOD", false);
+    until("the other one", || done(&u, &good));
+    assert_eq!((u.state_of(&quiet), s.log_has("QUIET_de_K3IT")), (None, 1), "told once");
+
+    // Nor later, as an older recording, also if uploads were off then.
+    let mut cfg = s.engine.cfg();
+    cfg.upload = false;
+    s.engine.set_cfg(cfg.clone());
+    saved("HUSH", true);
+    assert_eq!(s.log_has("HUSH_de_K3IT"), 0);
+    cfg.upload = true;
+    s.engine.set_cfg(cfg);
+    assert_eq!(scan(&u, true).missing, 0);
+    let sum = u.backfill(&s.dir.join("rec")).unwrap();
+    assert_eq!((sum.queued, sum.present, sum.silent), (0, 1, 2), "{sum}");
+    assert_eq!(s.server.seen("put").len(), 1);
+    u.stop();
+}
+
+#[test]
 fn a_damaged_file_queued_by_an_older_version_is_not_sent() {
     let s = Station::new("old-queue");
     let clip = s.write("CQWW_2025", &clip_name("EMPTY"), b"");
@@ -826,6 +1129,38 @@ fn a_decimal_comma_in_the_band_goes_out_as_it_is() {
         [
             "/v1/recordings/uy5ar_de_ly4oo_cqwwssb_lsb_20161030_044115z_3,5mhz.mp3",
             "/v1/recordings/ut0um_de_ly4oo_cqww_cw_20251129_101010z_1,8mhz.mp3"
+        ]
+    );
+    u.stop();
+}
+
+#[test]
+fn spaces_and_apostrophes_in_the_contest_go_out_as_they_are() {
+    let s = Station::new("spaces");
+    // An older recording, and one the site has already.
+    let old = s.write(
+        "Kubok ''Ataman''_2017",
+        "D1WA_de_R9CD_Kubok ''Ataman''_CW_20170317_193559Z_3.516848MHz.mp3",
+        b"ID3 old",
+    );
+    let have = s.write("AFRICA DX_2016", "7R7W_de_PD8DX_AFRICA DX_USB_20160917_184344Z_14MHz.mp3", b"ID3 have");
+    let md5 = qsorder::upload::queue::md5_file(&have).unwrap().0;
+    s.server.state().files.insert("7r7w_de_pd8dx_africa dx_usb_20160917_184344z_14mhz.mp3".into(), md5);
+    let u = s.uploader();
+    let o = scan(&u, false);
+    assert_eq!((o.missing, o.calls["R9CD"]), (1, 1), "{o:?}");
+    assert_eq!(u.queue_older().unwrap(), 1);
+    until("the older one", || done(&u, &old));
+    let live =
+        s.write("CQ WPX Contest_2026", "OM9AA_de_R9CD_CQ WPX Contest_CW_20260530_112333Z_14MHz.mp3", b"ID3 live");
+    u.enqueue(&live, true);
+    until("the live one", || done(&u, &live));
+    let sent: Vec<String> = s.server.seen("put").into_iter().map(|p| p.path).collect();
+    assert_eq!(
+        sent,
+        [
+            "/v1/recordings/d1wa_de_r9cd_kubok%20%27%27ataman%27%27_cw_20170317_193559z_3.516848mhz.mp3",
+            "/v1/recordings/om9aa_de_r9cd_cq%20wpx%20contest_cw_20260530_112333z_14mhz.mp3"
         ]
     );
     u.stop();

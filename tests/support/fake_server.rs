@@ -47,7 +47,7 @@ impl Answer {
 #[derive(Clone, Debug)]
 pub struct Seen {
     pub method: String,
-    /// `installs`, `me`, `put`, `check`, `assess`, `redeem`, `buy`, `revoke` or `other`.
+    /// `installs`, `me`, `put`, `delete`, `check`, `assess`, `redeem`, `buy`, `revoke` or `other`.
     pub route: &'static str,
     pub path: String,
     /// Lower-case names.
@@ -68,6 +68,8 @@ pub struct State {
     pub left: Value,
     /// Wait this long before answering an upload.
     pub put_delay: Duration,
+    /// Uploads of files with this in their name fail with a server error.
+    pub broken: Option<String>,
     pub seen: Vec<Seen>,
     /// Valid keys; clear it to revoke them all.
     pub keys: HashSet<String>,
@@ -80,6 +82,8 @@ pub struct State {
     pub account: Option<String>,
     /// Backlogs larger than this get `contact_needed` (with metering on).
     pub threshold: u64,
+    /// Seconds that the site's clock is ahead.
+    pub clock: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +132,7 @@ fn route(method: &str, path: &str) -> &'static str {
         ("POST", "/v1/recordings/check") => "check",
         ("POST", "/v1/backfill/assess") => "assess",
         ("PUT", p) if p.starts_with("/v1/recordings/") => "put",
+        ("DELETE", p) if p.starts_with("/v1/recordings/") => "delete",
         ("POST", "/v1/redeem") => "redeem",
         ("POST", "/v1/buy-link") => "buy",
         ("DELETE", "/v1/keys/self") => "revoke",
@@ -285,9 +290,16 @@ fn default_answer(
         return Answer::error(401, "invalid-key");
     }
     match route {
-        "me" => Answer::new(200, s.me.clone()),
+        "me" => {
+            let mut me = s.me.clone();
+            me["server_time"] = json!(unix_now() + s.clock);
+            Answer::new(200, me)
+        }
         "put" => {
             let name = path["/v1/recordings/".len()..].to_ascii_lowercase();
+            if s.broken.as_ref().is_some_and(|b| name.contains(b)) {
+                return Answer::error(500, "internal");
+            }
             let md5 = hex(body);
             let want_len: Option<usize> = headers.get("content-length").and_then(|l| l.parse().ok());
             if want_len != Some(body.len()) {
@@ -309,6 +321,10 @@ fn default_answer(
                 ),
             }
         }
+        "delete" => match s.files.remove(&path["/v1/recordings/".len()..]) {
+            Some(_) => Answer::new(204, Value::Null),
+            None => Answer::error(404, "not-found"),
+        },
         "check" => {
             // Present only with the same contents; another file under the name is in no list.
             let v: Value = serde_json::from_slice(body).unwrap_or_default();

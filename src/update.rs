@@ -1,8 +1,12 @@
 //! Looks once a day whether GitHub has a newer release, and tells the user. It only tells:
 //! nothing is downloaded or installed.
 
-use crate::engine::{Engine, Level, lock};
+use crate::{
+    crash,
+    engine::{Engine, Level, lock},
+};
 use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::{
     sync::{Arc, Mutex},
@@ -38,7 +42,7 @@ impl Updates {
         }
         let me = Arc::new(Self::default());
         let updates = Arc::clone(&me);
-        thread::spawn(move || {
+        crash::keep_running(&Arc::clone(&engine), "looking for a newer release", move || {
             let agent = crate::upload::client::agent();
             let mut next = Instant::now() + FIRST;
             loop {
@@ -47,7 +51,7 @@ impl Updates {
                     continue;
                 }
                 next = Instant::now()
-                    + match latest(&agent) {
+                    + match latest(&agent, &engine) {
                         Ok(v) => {
                             updates.found(&engine, this, v);
                             DAILY
@@ -93,10 +97,24 @@ struct Asset {
     name: String,
 }
 
-fn latest(agent: &ureq::Agent) -> Result<Version> {
+/// The latest release. The answer also tells whether this computer's clock is right.
+fn latest(agent: &ureq::Agent, engine: &Engine) -> Result<Version> {
+    let asked = Utc::now();
     let mut r = agent.get(LATEST).header("Accept", "application/vnd.github+json").call()?;
+    if let Some(t) = time_of(r.headers()) {
+        engine.internet_time(t, asked);
+    }
     ensure!(r.status().is_success(), "HTTP {}", r.status());
     version_of(&r.body_mut().read_to_string()?)
+}
+
+/// The server's time in its answer, in Unix seconds. One that a proxy had kept tells an old time.
+fn time_of(headers: &ureq::http::HeaderMap) -> Option<i64> {
+    let get = |name| headers.get(name)?.to_str().ok();
+    if get("age").is_some_and(|a| a != "0") {
+        return None;
+    }
+    DateTime::parse_from_rfc2822(get("date")?).ok().map(|t| t.timestamp())
 }
 
 /// The version of a release: from its installers (`qsorder_4.2.228_x64-setup.exe`), which carry
@@ -153,6 +171,21 @@ mod tests {
         assert_eq!(version_of(r#"{"tag_name":"v4.3.250-beta.1"}"#).unwrap(), [4, 3, 250]);
         assert!(version_of(r#"{"tag_name":"v2.13","assets":[]}"#).is_err());
         assert!(version_of(r#"{"message":"API rate limit exceeded"}"#).is_err());
+    }
+
+    #[test]
+    fn answers_tell_the_time() {
+        let mut h = ureq::http::HeaderMap::new();
+        assert_eq!(time_of(&h), None);
+        h.insert("Date", "Thu, 24 Dec 2026 18:05:09 GMT".parse().unwrap());
+        assert_eq!(time_of(&h), Some(1798135509));
+        h.insert("Age", "0".parse().unwrap());
+        assert!(time_of(&h).is_some());
+        h.insert("Age", "42".parse().unwrap());
+        assert_eq!(time_of(&h), None, "kept by a proxy");
+        h.remove("Age");
+        h.insert("Date", "yesterday".parse().unwrap());
+        assert_eq!(time_of(&h), None);
     }
 
     #[test]

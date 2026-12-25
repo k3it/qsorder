@@ -53,7 +53,7 @@ override them for that run.
 | `-d, --delay` | 20 | seconds after the QSO |
 | `-i, --device` | system default | input index or part of its name |
 | `-q, --query-inputs` | — | list input devices and exit |
-| `-R, --sample-rate` | 11025 | MP3 sample rate (32 kbps CBR); [higher is not better](#sample-rate) |
+| `-R, --sample-rate` | 11025 | MP3 sample rate (32 kbps CBR); [higher is not better](#sampling-rate) |
 | `-S, --so2r` | off | radio 1 = left channel, radio 2 = right channel |
 | `-s / -r` | all | only this network station / radio number |
 | `-C, --continuous` | off | also record hourly files in `AUDIO_<year>/` |
@@ -71,16 +71,49 @@ override them for that run.
 
 How it works: audio goes into a rolling buffer. For each `<contactinfo>` packet the clip
 `[timestamp - pre, timestamp + delay]` is cut and written as MP3 once the delay has passed. The
-delay captures the tail end of a contact after it was entered into the log. Edits, deletions,
-call lookups, score reports and spots never trigger a recording. Pressing the hotkey
+delay captures the tail end of a contact after it was entered into the log. The MP3 tags hold your
+callsign (artist), the contest (album) and, if the logger tells, whether you were running or in S&P
+(comment). Edits, deletions, call lookups, score reports and spots never trigger a recording. Pressing the hotkey
 (default Ctrl+Alt+O) saves the current buffer immediately into `AUDIO_<year>/` — use it whenever
 you hear something interesting, even when N1MM is not running.
+
+**Corrections.** When you correct a QSO in the N1MM log (the call or the time, for example), its
+recording gets the new name and tags as well, during the contest or later, so N1MM still finds it.
+The audio stays as it is. If the recording was uploaded, it goes to the site again under its new
+name, and then the copy with the old name is removed there. Deleting a QSO from the log does not delete
+its recording.
+
+Corrections count only if they come from the computer that sent the QSO, or from the one that qsorder
+runs on. If N1MM runs on another computer, recordings from before qsorder was started can be corrected once it
+has sent a new QSO.
 
 ### Sampling rate
 
 Keep the default 11025 Hz. It records audio up to 5.5 kHz, while the filters usually pass 3 kHz or
 less, and 500 Hz or less on CW. The extra room is for the local operator's voice, which can be a
 little wider than the DX station's. Setting a higher sampling rate will probably only raise the noise floor and make the files bigger.
+
+### Audio input
+
+If the input stops giving audio, qsorder says that it is not recording, and opens the input again
+until audio arrives.
+
+With the system default input on Windows, qsorder follows Windows when another input becomes the
+default, but only until the first QSO is logged: the radio is often switched on later than the
+computer. From then on it stays with the input it has, so a headset or a webcam plugged in during
+the contest changes nothing. Only when that input disappears for more than 10 seconds does it
+record from the default one, until the usual input is back. The log tells about each of these.
+
+### Clocks
+
+Recordings are cut around the time that the logger gives a QSO. If QSO times keep differing from this
+PC's clock by the same few seconds, for example because the logger runs on another PC, qsorder says so
+in the log, and the clock in the top bar of the GUI gets a warning sign: hold the mouse over it for
+the details. A QSO that is off by more than the `--delay` seconds is not recorded at all.
+
+It also tells when this PC's clock is more than 5 seconds off the time on the internet. It takes that
+time from answers it gets anyway: from GitHub when it looks for a new version, and from
+qsorder.hamradiomap.com when sharing is on.
 
 ## Web GUI
 
@@ -91,18 +124,29 @@ the post-roll are then saved with the audio captured so far, and the hourly file
 properly. Set `--gui-port 0` to turn the GUI off.
 
 - The main view: a waterfall of the input (time runs left to right, pitch bottom to top,
-  up to half the sampling rate rate).  This is mostly a for monitoring the recording level but sometimes CW can be read by eye, the input device, **Snap buffer**,
-  a player for this session's recordings, and the log. Recordings that look silent are flagged.
+  up to half the sampling rate), the input device, **Snap buffer**, a player for this session's
+  recordings, and the log. The waterfall is mostly for monitoring the recording level, but sometimes
+  CW can be read by eye. Recordings that look silent are flagged.
+- The light beside the UDP port in the top bar shows whether the logger is heard: gray while nothing
+  has come, blue when N1MM is heard but there was no QSO yet, green when QSOs come in (dark green
+  after half an hour without one), and red when the port cannot be used. Hold the mouse over it to see
+  what to check.
 - **Config** (the gear in the top bar): every setting. Most apply as soon as they are saved; the
   hotkey, GUI port, remote access and debug log need a restart, which the GUI offers. It waits for
-  unfinished clips first.
+  unfinished clips first; a QSO logged meanwhile is saved with the audio recorded by then.
 - **Share QSOs** (the sharing light in the top bar): [uploading](#upload-to-qsorderhamradiomapcom)
   on and off, uploads left, the account and older recordings. The light shows whether sharing is
   off, live (bright green; dark green after half an hour with nothing sent), waiting for the network
   or stopped, with how many QSOs this PC has shared.
 
 Settings are saved in `%APPDATA%\qsorder\config.json` on Windows, `~/.config/qsorder/config.json` on
-Linux and `~/Library/Application Support/qsorder/config.json` on macOS.
+Linux and `~/Library/Application Support/qsorder/config.json` on macOS. A
+value in it that cannot be used goes back to its default, and a damaged file means defaults for
+all. The log says so, and the old file is kept as `config.json.bad`.
+
+If a part of qsorder fails because of a bug, that part starts again and the recording goes on;
+`qsorder-errors.txt` next to the settings says what happened. Please send it along with a bug
+report.
 
 ### Remote listening
 
@@ -128,9 +172,9 @@ the secret link with your public address or DDNS name. Know what that means:
   such as on public Wi-Fi, can see the key and hear the audio.
 - Anyone who has the link can listen, see the log and download this session's recordings. If the
   link leaks, make a new one (**New link** in Config).
-- Without the key, visitors get a "secret link needed" page and nothing else. Even so, the built-in
-  web server is small, and a determined attacker can tie it up with a flood of connections. That
-  could disturb recording on that computer. Turn remote access off when nobody needs it.
+- Without the key, visitors get a "secret link needed" page and nothing else. A determined attacker
+  can still keep other listeners out with a flood of connections. Their number is limited, so
+  recording and the GUI on that computer go on. Turn remote access off when nobody needs it.
 
 To work on the GUI without a radio: `cargo run --example gui_demo`.
 
@@ -147,9 +191,11 @@ light in the top bar), or start with `--upload`.
 **What is shared, and what never is.** Each QSO clip is public as soon as it is uploaded: anyone
 can find it by the DX callsign, the station you worked. A search for your own callsign does not
 list your recordings. Hotkey and Snap buffer clips and continuous recordings never leave
-your computer. Clips whose names have characters the site does not accept are skipped and logged:
-spaces, `+`, `&`, apostrophes and accented letters, which can come from an N1MM contest name.
-qsorder never moves or deletes your recordings.
+your computer. Silent clips, which usually mean a wrong input device, stay there too. Clips whose
+names have characters the site does not accept are skipped and logged: `+`, `&` and accented letters, for
+example, which can come from an N1MM contest name. Spaces and apostrophes in the contest name are
+fine.
+qsorder never deletes your recordings, and renames one only when you correct its QSO in the log.
 
 **Free and paid uploads.** Every callsign gets a number of free uploads each year. They count
 against the home call, so K3IT/P and W1/K3IT use K3IT's. Share QSOs shows how many are
@@ -171,18 +217,21 @@ lists the account and each code with what is left. Codes entered on a PC must be
 after **Disconnect this PC**.
 
 **Offline.** Every QSO clip goes into a queue on disk first, and is sent from there, newest first.
-Several clips go at once (one per CPU core) unless the speed is capped. Without a network,
-clips wait in the queue, across restarts too, and go out by themselves once the network is back;
-recording never waits for uploads. `--upload-max-kbps` caps
-the speed, for a satellite link shared with others, for example.
+On a quick line several clips go at once, on a slow one fewer. Without a network, clips wait in the
+queue, across restarts too, and go out by themselves once the network is back; recording never waits
+for uploads. `--upload-max-kbps` caps the speed, for a satellite link shared with others, for
+example; clips then go one at a time.
 
 **Older recordings.** While sharing is on, qsorder looks through the output folder, and any
 folders you add under **Older recordings** in Share QSOs, for QSO clips the site does not have
 yet: at start, when sharing is turned on, and on **Rescan**. It shows how many it found and
 whether your uploads and backfill codes cover them, and queues nothing until you click **Upload
-them**; they then go after new clips. For a very large archive it suggests asking for a backfill
-code, and **Contact the author** opens an email ready to send. `--upload-backfill <folder>`
-queues a folder's missing clips without asking. Nothing is ever sent twice.
+them**; they then go after new clips. While you are operating, both the search and these uploads
+wait, and go on once no QSO has been logged for 10 minutes, so that the contest has the disk and the
+internet connection for itself. **Rescan** and **Add folder** search at once. For a very
+large archive it suggests asking for a backfill code, and **Contact the author** opens an email
+ready to send. `--upload-backfill <folder>` queues a folder's missing clips without asking.
+Nothing is ever sent twice.
 Files that are empty or not really MP3 or WAV are skipped and counted separately: many of them can
 mean that a copy of the recordings failed.
 
@@ -200,7 +249,9 @@ mean that a copy of the recordings failed.
 The desktop app is the same recorder (built with Tauri 2, in `src-tauri/`). It uses the same web
 GUI, shown in a window of its own, with a tray icon: Show, Snap buffer, Open recordings folder,
 Exit. Closing the window keeps recording. If the audio input is lost, for example because the sound
-card was unplugged, a system notification says so, and another one when recording goes on. On first
+card was unplugged, a system notification says so, and another one when recording goes on.
+Notifications also tell about recordings that are silent or could not be saved, about QSOs that do
+not match the PC clock, and when the logger's port is taken, but not again and again. On first
 start it asks where to save recordings, and the same port check is a dialog. The installers are
 NSIS/MSI on Windows, .dmg on macOS, and .deb/AppImage on Linux. CI builds them for every pull
 request, and attaches them to each release.
@@ -243,6 +294,8 @@ DestinationIPs=127.0.0.1
 DestinationPort=12060
 IsBroadcastContact=True
 ```
+
+The light beside the UDP port in qsorder's top bar turns green with the first QSO.
 
 If prompted by the Windows Firewall, allow local network communication. For playback from the N1MM+
 log window, recordings must be in `…\Documents\N1MM Logger+\QsoRecording`, which is the default
