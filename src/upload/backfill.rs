@@ -390,7 +390,7 @@ impl Uploader {
             return Err("Turn uploads on first.".into());
         }
         let dirs: Vec<PathBuf> = std::iter::once(cfg.dir.clone()).chain(cfg.upload_folders.iter().cloned()).collect();
-        self.search(move |me| {
+        self.search(false, move |me| {
             {
                 let mut o = lock(&me.older);
                 o.progress = Some("Starting".into());
@@ -434,13 +434,19 @@ impl Uploader {
         })
     }
 
-    /// Runs `f`, which looks for older recordings, on a thread of its own; one at a time.
-    pub(super) fn search(self: &Arc<Self>, f: impl FnOnce(&Self) + Send + 'static) -> Result<(), String> {
-        if self.backfilling.swap(true, Ordering::SeqCst) {
+    /// Runs `f`, which looks for older recordings, on a thread of its own; one at a time. With `wait`,
+    /// after the search that is running now.
+    pub(super) fn search(self: &Arc<Self>, wait: bool, f: impl FnOnce(&Self) + Send + 'static) -> Result<(), String> {
+        if !wait && self.backfilling.swap(true, Ordering::SeqCst) {
             return Err("Older recordings are being looked for already.".into());
         }
         let me = Arc::clone(self);
         let started = thread::Builder::new().name("older recordings".into()).spawn(move || {
+            while wait && me.backfilling.swap(true, Ordering::SeqCst) {
+                if me.pause(Duration::from_millis(100)).is_err() {
+                    return;
+                }
+            }
             if let Err(e) = crash::catch(|| f(&me)) {
                 me.log(Level::Error, format!("upload: looking for older recordings: {e:#}"));
                 let mut o = lock(&me.older);
@@ -450,7 +456,9 @@ impl Uploader {
             me.backfilling.store(false, Ordering::SeqCst);
         });
         started.map(drop).map_err(|e| {
-            self.backfilling.store(false, Ordering::SeqCst);
+            if !wait {
+                self.backfilling.store(false, Ordering::SeqCst);
+            }
             e.to_string()
         })
     }

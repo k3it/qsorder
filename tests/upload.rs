@@ -379,6 +379,21 @@ fn backfill_queues_only_what_the_site_lacks() {
 }
 
 #[test]
+fn a_backfill_asked_for_at_start_waits_for_the_first_search() {
+    let s = Station::new("backfill-start");
+    s.write("CQWW_2025", &clip_name("FOUND"), b"ID3 in the output folder");
+    let old = s.clip("OLD");
+    s.server.script("check", [Answer::error(429, "rate-limited").header("Retry-After", "1")]);
+    let u = s.uploader();
+    until("the search at start", || status(&u).older.scanning);
+    u.start_backfill(s.dir.join("TEST_2026")).unwrap();
+    until("the older one", || done(&u, &old));
+    assert_eq!(status(&u).older.missing, 1, "the search at start came to its end");
+    assert_eq!(s.server.seen("put").len(), 1, "only what was asked for is sent");
+    u.stop();
+}
+
+#[test]
 fn backfill_needs_uploads_on_and_keeps_live_clips_first() {
     let s = Station::new("backfill-order");
     let u = s.uploader_with(Some(1));

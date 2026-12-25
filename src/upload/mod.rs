@@ -976,7 +976,7 @@ impl Uploader {
         lock(&self.st).me.as_ref().and_then(|m| m.max_bytes).unwrap_or(client::MAX_BYTES)
     }
 
-    /// Runs `backfill` on a thread of its own, one at a time.
+    /// Runs `backfill` on a thread of its own, after a search that is running (the one at start).
     pub fn start_backfill(self: &Arc<Self>, dir: PathBuf) -> Result<(), String> {
         if !self.engine.cfg().upload {
             return Err("Turn uploads on first.".into());
@@ -984,7 +984,7 @@ impl Uploader {
         if !dir.is_dir() {
             return Err(format!("{} is not a folder.", dir.display()));
         }
-        self.search(move |me| {
+        self.search(true, move |me| {
             if let Err(e) = me.backfill(&dir) {
                 me.log(Level::Error, format!("backfill: {e:#}"));
             }
