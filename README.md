@@ -185,10 +185,10 @@ lists the account and each code with what is left. Codes entered on a PC must be
 after **Disconnect this PC**.
 
 **Offline.** Every QSO clip goes into a queue on disk first, and is sent from there, newest first.
-Several clips go at once (one per CPU core) unless the speed is capped. Without a network,
-clips wait in the queue, across restarts too, and go out by themselves once the network is back;
-recording never waits for uploads. `--upload-max-kbps` caps
-the speed, for a satellite link shared with others, for example.
+On a quick line several clips go at once, on a slow one fewer. Without a network, clips wait in the
+queue, across restarts too, and go out by themselves once the network is back; recording never waits
+for uploads. `--upload-max-kbps` caps the speed, for a satellite link shared with others, for
+example; clips then go one at a time.
 
 **Older recordings.** While sharing is on, qsorder looks through the output folder, and any
 folders you add under **Older recordings** in Share QSOs, for QSO clips the site does not have

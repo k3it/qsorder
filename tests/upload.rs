@@ -44,7 +44,11 @@ impl Station {
     }
 
     fn uploader_with(&self, streams: Option<usize>) -> Arc<Uploader> {
-        let timing = Timing {
+        self.uploader_timed(streams, |_| {})
+    }
+
+    fn uploader_timed(&self, streams: Option<usize>, change: impl Fn(&mut Timing)) -> Arc<Uploader> {
+        let mut timing = Timing {
             backoff: vec![Duration::from_millis(50), Duration::from_millis(100)],
             idle: Duration::from_millis(20),
             blocked_check: Duration::from_millis(100),
@@ -53,7 +57,9 @@ impl Station {
             switch_jitter: Duration::from_millis(50),
             live_for: Duration::from_secs(1),
             check_every: Duration::ZERO,
+            ..Timing::default()
         };
+        change(&mut timing);
         let opts = Options { server: self.server.url.clone(), timing, streams, ..Options::default() };
         Uploader::spawn(Arc::clone(&self.engine), &self.dir.join("config.json"), opts).unwrap()
     }
@@ -405,8 +411,9 @@ fn the_backlog_goes_out_on_several_streams_unless_capped() {
     until("the backlog", || clips.iter().all(|c| done(&u, c)));
     let at: Vec<Instant> = s.server.seen("put").iter().map(|p| p.at).collect();
     assert_eq!(at.len(), 8, "each clip once");
-    assert!(at[3] - at[0] < delay / 2, "four at a time: {:?}", at[3] - at[0]);
-    assert!(at[4] - at[0] >= delay - Duration::from_millis(20), "never more than four");
+    assert!(at[2] - at[0] >= delay - Duration::from_millis(20), "two at first: {:?}", at[2] - at[0]);
+    assert!(at[5] - at[2] < delay / 2, "then four: {:?}", at[5] - at[2]);
+    assert!(at[6] - at[2] >= delay - Duration::from_millis(20), "never more than four");
 
     // With a speed cap, one at a time.
     let mut cfg = s.engine.cfg();
@@ -417,6 +424,23 @@ fn the_backlog_goes_out_on_several_streams_unless_capped() {
     until("the rest", || more.iter().all(|c| done(&u, c)));
     let at: Vec<Instant> = s.server.seen("put").iter().skip(8).map(|p| p.at).collect();
     assert!(at.windows(2).all(|w| w[1] - w[0] >= delay - Duration::from_millis(20)), "one at a time");
+    u.stop();
+}
+
+#[test]
+fn an_upload_that_takes_too_long_is_sent_again() {
+    let s = Station::new("slow");
+    // The clips have 3 kB: 0.75 s for sending, and 0.1 s for the answer.
+    s.server.state().put_delay = Duration::from_millis(1500);
+    let u = s.uploader_timed(Some(4), |t| t.answer = Duration::from_millis(100));
+    let clips = ["A1", "B2", "C3"].map(|c| s.clip(c));
+    u.backfill(&s.dir.join("TEST_2026")).unwrap();
+    until("the timeouts", || s.server.seen("put").len() == 2);
+    assert!(s.log_has("the upload took too long") > 0);
+    // The line is quick again.
+    s.server.state().put_delay = Duration::from_millis(100);
+    until("the uploads", || clips.iter().all(|c| done(&u, c)));
+    assert_eq!(s.server.files().len(), 3);
     u.stop();
 }
 

@@ -20,7 +20,7 @@ opt-in uploader to qsorder.hamradiomap.com.
 | Release | static C runtime on Windows; universal (arm64 + x86_64) macOS binary | runs without the VC++ redistributable, and on Intel Macs |
 | HTTP client | `ureq` 3; on Windows and macOS through the system TLS (SChannel, Secure Transport) and certificate store, elsewhere rustls (aws-lc) with Mozilla's roots | blocking, fits the std-thread design; on Windows and macOS TLS fixes come with OS updates; no OpenSSL on Linux |
 | Upload queue | `redb` (pure Rust, embedded) in `upload-queue.redb` next to the settings: jobs by id, and clip path → newest job; only unfinished jobs and the counts in memory | one file instead of one per clip; crash-safe commits; a first run can find tens of thousands of older recordings; recording folders (often synced to cloud storage) get no extra files; a change of output folder does not lose jobs |
-| Uploader | one thread decides when to send and hands jobs to upload streams: one per logical CPU, or one with a speed cap | a large backlog goes out in hours, not days; a capped link is never shared between streams |
+| Uploader | one thread decides when to send and hands jobs to upload streams: two at first, then as many as the line is quick enough for, up to one per logical CPU; one with a speed cap | a large backlog goes out in hours, not days, and a slow or capped line is not split among streams until none gets through |
 | Upload limits | shown as the server reports them (`GET /v1/me` and each upload's answer) | limits and dates can change without a new release |
 
 ## Audio timing (anchored on the N1MM timestamp)
@@ -89,6 +89,9 @@ opt-in uploader to qsorder.hamradiomap.com.
   first, then backlog oldest first. A stream claims its job (marked `uploading` under the queue's
   lock), so no two streams send the same clip. A failed job gets the backoff's end as its retry
   time, and failures in the same outage step the backoff once.
+- The number of streams follows the line: one more after an upload that took less than 5 s while
+  others wait, one less after one that took more than 12 s, half after one that ran out of time. An
+  upload may take 30 s, plus the time its file needs at 4 kB/s.
 - Each answer is mapped by its `error` code only: success → `done`; refusals and 409 → final;
   hash/length mismatch → retried twice; 401, 403 `account-disabled` and 402 block the queue until
   `/v1/me` shows the problem is gone; 429/503 wait for `Retry-After`; network errors, timeouts and

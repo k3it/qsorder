@@ -1,10 +1,10 @@
 //! Uploading QSO clips to qsorder.hamradiomap.com, where anyone can find them by the DX callsign.
 //!
 //! Each QSO clip goes into a durable queue first (`queue`). One background thread watches the
-//! settings and the site, and hands jobs to upload streams: one stream per logical CPU, or one
-//! when the upload speed is capped. New clips go before older recordings. Offline, jobs wait
-//! (across restarts too) and go out when the network returns. Limits are whatever the site reports; nothing about them is fixed
-//! here.
+//! settings and the site, and hands jobs to upload streams: as many as the line is quick enough
+//! for, or one when the upload speed is capped. New clips go before older recordings. Offline, jobs
+//! wait (across restarts too) and go out when the network returns. Limits are whatever the site
+//! reports; nothing about them is fixed here.
 
 pub mod backfill;
 pub mod client;
@@ -53,6 +53,12 @@ pub struct Timing {
     /// Least time between two questions to the site about older recordings, to stay below its
     /// rate limit.
     pub check_every: Duration,
+    /// How long the site may take to answer an upload, besides the time for sending the file.
+    pub answer: Duration,
+    /// One more upload may go at once after one that took less than this,
+    pub quick: Duration,
+    /// and one less after one that took longer than this.
+    pub slow: Duration,
 }
 
 impl Default for Timing {
@@ -67,6 +73,9 @@ impl Default for Timing {
             switch_jitter: min(10),
             live_for: min(30),
             check_every: Duration::from_millis(2100),
+            answer: Duration::from_secs(30),
+            quick: Duration::from_secs(5),
+            slow: Duration::from_secs(12),
         }
     }
 }
@@ -77,7 +86,7 @@ pub struct Options {
     pub timing: Timing,
     /// How long to wait for the queue while another qsorder (one restarting) still has it.
     pub queue_wait: Duration,
-    /// Most uploads at once when the speed is not capped; `None`: one per logical CPU.
+    /// Most uploads at once, on a quick line and without a speed cap; `None`: one per logical CPU.
     pub streams: Option<usize>,
 }
 
@@ -204,8 +213,11 @@ pub struct Uploader {
     wake: Condvar,
     stop: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
-    /// Upload streams: at most this many at once, with no speed cap.
+    /// Most uploads at once,
     streams: usize,
+    /// how many the line is quick enough for, by the last uploads,
+    at_once: Mutex<usize>,
+    /// and how many are going now.
     in_flight: AtomicUsize,
     workers: Mutex<Vec<JoinHandle<()>>>,
     backfilling: AtomicBool,
@@ -252,6 +264,20 @@ fn span(d: Duration) -> String {
         90..5400 => format!("{} min", s.div_ceil(60)),
         _ => format!("{} h", s.div_ceil(3600)),
     }
+}
+
+/// How many uploads may go at once after one that took `took` (`None`: it ran out of time), when
+/// `now` were allowed and `most` is the limit. `waiting`: more are waiting to be sent. On a slow line
+/// it goes down to one: split among many, the line would be too slow for any of them to get through
+/// in time.
+fn next_at_once(now: usize, most: usize, took: Option<Duration>, waiting: bool, t: &Timing) -> usize {
+    let n = match took {
+        None => now / 2,
+        Some(d) if d > t.slow => now.saturating_sub(1),
+        Some(d) if d < t.quick && waiting => now + 1,
+        Some(_) => now,
+    };
+    n.clamp(1, most)
 }
 
 /// What the site has said, for the limits lines.
@@ -321,6 +347,7 @@ impl Uploader {
             }
         };
         let st = Inner { has_key: creds.is_some(), me_wanted: true, ..Inner::default() };
+        let streams = opts.streams.unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get())).max(1);
         let me = Arc::new(Uploader {
             engine,
             queue,
@@ -334,7 +361,8 @@ impl Uploader {
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
             thread: Mutex::new(None),
-            streams: opts.streams.unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get())).max(1),
+            streams,
+            at_once: Mutex::new(streams.min(2)),
             in_flight: AtomicUsize::new(0),
             workers: Mutex::new(vec![]),
             backfilling: AtomicBool::new(false),
@@ -482,7 +510,7 @@ impl Uploader {
             return idle;
         }
         // Each stream sends one job and wakes this thread when it is done.
-        let streams = if self.engine.cfg().upload_max_kbps.is_some() { 1 } else { self.streams };
+        let streams = if self.engine.cfg().upload_max_kbps.is_some() { 1 } else { *lock(&self.at_once) };
         let mut workers = lock(&self.workers);
         workers.retain(|w| !w.is_finished());
         while self.in_flight.load(Ordering::SeqCst) < streams {
@@ -687,9 +715,16 @@ impl Uploader {
             job.md5 = file.md5.clone();
         }
         let kbps = self.engine.cfg().upload_max_kbps;
-        let answer = client.put(&job, kbps);
-        if !matches!(answer, Err(Fail::Offline(_))) {
+        let start = Instant::now();
+        let answer = client.put(&job, kbps, self.timing.answer);
+        if !matches!(answer, Err(Fail::Offline(_) | Fail::Slow)) {
             lock(&self.st).heard = Some(Instant::now());
+        }
+        if kbps.is_none() && matches!(answer, Ok(_) | Err(Fail::Slow)) {
+            let took = answer.is_ok().then(|| start.elapsed());
+            let waiting = self.queue.next(Utc::now()).is_some();
+            let mut n = lock(&self.at_once);
+            *n = next_at_once(*n, self.streams, took, waiting, &self.timing);
         }
         match answer {
             Ok(left) => {
@@ -737,7 +772,7 @@ impl Uploader {
                 // The wait first, then the job back, with the wait as its retry time: no other
                 // stream may send it again in between.
                 let err = f.to_string();
-                self.failed(f);
+                self.failed(if f == Fail::Slow { Fail::Offline(err.clone()) } else { f });
                 job.next_attempt_at = self.resume_at().map(|t| {
                     let ms = t.saturating_duration_since(Instant::now()).as_millis() as i64;
                     Utc::now().timestamp_millis() + ms
@@ -1061,6 +1096,19 @@ mod tests {
         );
         // Nothing heard from the site: no guess.
         assert_eq!(lines(None, Some(&l1000), true), (None, None));
+    }
+
+    #[test]
+    fn a_quick_line_gets_more_uploads_at_once_and_a_slow_one_fewer() {
+        let t = Timing::default();
+        let s = |n| Some(Duration::from_secs(n));
+        assert_eq!(next_at_once(2, 8, s(1), true, &t), 3);
+        assert_eq!(next_at_once(8, 8, s(1), true, &t), 8, "the most");
+        assert_eq!(next_at_once(3, 8, s(1), false, &t), 3, "no more are needed");
+        assert_eq!(next_at_once(3, 8, s(8), true, &t), 3);
+        assert_eq!(next_at_once(3, 8, s(20), true, &t), 2);
+        assert_eq!(next_at_once(8, 8, None, true, &t), 4, "ran out of time");
+        assert_eq!((next_at_once(1, 8, s(20), true, &t), next_at_once(1, 8, None, true, &t)), (1, 1));
     }
 
     #[test]

@@ -17,6 +17,8 @@ pub const MAX_BYTES: u64 = 512_000;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// An upload gets the time that its file needs at this speed, in bytes per second.
+const SLOWEST: u64 = 4000;
 /// Seconds; the site's "try again later" counts up to this, whatever it says.
 const LONGEST_WAIT: u64 = 24 * 3600;
 
@@ -181,6 +183,8 @@ pub struct Assessed {
 pub enum Fail {
     /// No network, a timeout or a server fault: try again later.
     Offline(String),
+    /// An upload ran out of time: the line is slow, or it stopped.
+    Slow,
     /// The key is unknown or revoked (401): a new one is needed.
     InvalidKey,
     /// The account this computer is connected to is disabled (403).
@@ -203,6 +207,7 @@ impl std::fmt::Display for Fail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Fail::Offline(e) => write!(f, "offline ({e})"),
+            Fail::Slow => f.write_str("the upload took too long"),
             Fail::InvalidKey => f.write_str("this computer's upload key is no longer valid"),
             Fail::Disabled => f.write_str("this computer's account is disabled"),
             Fail::NoCredits(_) => f.write_str("no uploads left"),
@@ -367,16 +372,18 @@ impl Client {
         read(self.get("/v1/me")?)
     }
 
-    /// Sends a clip, at most `max_kbps` fast. Returns what is left afterwards.
-    pub fn put(&self, job: &Job, max_kbps: Option<u32>) -> Result<Option<Left>, Fail> {
+    /// Sends a clip, at most `max_kbps` fast. The site has `answer` to reply, besides the time for
+    /// sending the file. Returns what is left afterwards.
+    pub fn put(&self, job: &Job, max_kbps: Option<u32>, answer: Duration) -> Result<Option<Left>, Fail> {
         let file = std::fs::File::open(&job.path).map_err(|e| Fail::Offline(format!("{}: {e}", job.path.display())))?;
-        let mut timeout = TIMEOUT;
+        let mut slowest = SLOWEST;
         let mut body: Box<dyn Read> = Box::new(file);
         if let Some(kbps) = max_kbps.filter(|k| *k > 0) {
             let bytes_per_sec = kbps as u64 * 1000 / 8;
-            timeout += Duration::from_secs(job.size / bytes_per_sec.max(1) + 1);
+            slowest = slowest.min(bytes_per_sec);
             body = Box::new(Throttled { inner: body, bytes_per_sec, sent: 0, start: Instant::now() });
         }
+        let timeout = answer + Duration::from_secs_f64(job.size as f64 / slowest as f64);
         let url = format!("{}/v1/recordings/{}", self.server, encode(&job.basename));
         let r = self
             .with_auth(self.agent.put(url))
@@ -386,7 +393,11 @@ impl Client {
             .header("Content-Type", "audio/mpeg")
             .header("Content-Length", &job.size.to_string())
             .header("X-Content-MD5", &job.md5);
-        let v = finish(r.send(ureq::SendBody::from_reader(&mut body)))?;
+        let r = r.send(ureq::SendBody::from_reader(&mut body));
+        if let Err(ureq::Error::Timeout(ureq::Timeout::Global)) = r {
+            return Err(Fail::Slow);
+        }
+        let v = finish(r)?;
         Ok(serde_json::from_value(v["left"].clone()).ok())
     }
 
