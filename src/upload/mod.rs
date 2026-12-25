@@ -599,7 +599,7 @@ impl Uploader {
             // Cleared before asking, not on the answer: a code connected meanwhile asks again,
             // since this answer may predate it.
             lock(&self.st).me_wanted = false;
-            match client.me() {
+            match self.ask_me(&client) {
                 Ok(me) => self.got_me(me),
                 Err(f) => {
                     lock(&self.st).me_wanted = true;
@@ -721,6 +721,16 @@ impl Uploader {
             || (st.blocked.is_some() && now >= at + self.timing.blocked_check)
             || (st.purchase_until.is_some_and(|u| now < u) && now >= at + self.timing.purchase_every)
             || st.switch_at.is_some_and(|t| now >= t)
+    }
+
+    /// Asks the site about this computer. Its answer also tells whether the clock is right.
+    fn ask_me(&self, client: &Client) -> Result<Me, Fail> {
+        let asked = Utc::now();
+        let me = client.me()?;
+        if me.server_time > 0 {
+            self.engine.internet_time(me.server_time, asked);
+        }
+        Ok(me)
     }
 
     fn got_me(&self, me: Me) {
@@ -945,7 +955,7 @@ impl Uploader {
             Err(f @ (Fail::Offline(_) | Fail::Slow)) => {
                 let why = if let Fail::Offline(e) = f { e } else { f.to_string() };
                 // Whether the line is down, or only this upload does not work, a small request tells.
-                match client.me() {
+                match self.ask_me(client) {
                     Ok(me) => {
                         self.got_me(me);
                         self.file_failed(&mut job, &why);

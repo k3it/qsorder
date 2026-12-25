@@ -100,6 +100,17 @@ computer. From then on it stays with the input it has, so a headset or a webcam 
 the contest changes nothing. Only when that input disappears for more than 10 seconds does it
 record from the default one, until the usual input is back. The log tells about each of these.
 
+### Clocks
+
+Recordings are cut around the time that the logger gives a QSO. If QSO times keep differing from this
+PC's clock by the same few seconds, for example because the logger runs on another PC, qsorder says so
+in the log, and the clock in the top bar of the GUI gets a warning sign: hold the mouse over it for
+the details. A QSO that is off by more than the `--delay` seconds is not recorded at all.
+
+It also tells when this PC's clock is more than 5 seconds off the time on the internet. It takes that
+time from answers it gets anyway: from GitHub when it looks for a new version, and from
+qsorder.hamradiomap.com when sharing is on.
+
 ## Web GUI
 
 qsorder always runs a console and serves a local web GUI at `http://127.0.0.1:8873`, printing the

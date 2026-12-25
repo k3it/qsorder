@@ -56,6 +56,7 @@ button, input, select { font: inherit; color: inherit; }
 .brand { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; font-weight: 800; }
 .brand img { width: 28px; height: 28px; }
 #conn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#clock.warn { font-weight: 700; cursor: help; }
 /* Whether the logger is heard on the port: the same lights as for sharing. */
 #logger { display: flex; margin-left: -8px; padding: 4px; }
 #lan { display: inline-flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
@@ -509,7 +510,12 @@ $('exit').onclick = async () => {
   if (!await ask('Quit qsorder', 'Quit qsorder? Recording will stop.', 'Quit')) return;
   try { await post('/api/exit'); } catch { /* the connection just drops */ }
 };
-const tick = () => { $('clock').textContent = new Date().toISOString().slice(11, 19) + 'Z'; };
+let clockTrouble = null; // what is wrong with the clocks, if anything
+const tick = () => {
+  $('clock').textContent = (clockTrouble ? '\u26A0\uFE0E ' : '') + new Date().toISOString().slice(11, 19) + 'Z';
+  $('clock').classList.toggle('warn', !!clockTrouble);
+  $('clock').title = clockTrouble ?? '';
+};
 setInterval(tick, 1000);
 tick();
 
@@ -824,6 +830,7 @@ async function pollStatus() {
       logger.hidden = s.exiting || s.restarting;
       logger.dataset.light = s.logger.light;
       if (logger.title !== s.logger.text) logger.title = logger.ariaLabel = s.logger.text;
+      if (clockTrouble !== s.clock) { clockTrouble = s.clock; tick(); }
     } catch {
       $('conn').className = 'bad';
       $('logger').hidden = true;

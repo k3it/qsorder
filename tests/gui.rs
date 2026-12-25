@@ -131,6 +131,19 @@ fn the_logger_light_shows_what_comes_in() {
 }
 
 #[test]
+fn a_wrong_clock_shows() {
+    let s = setup("clock");
+    assert_eq!(s.status()["clock"], Value::Null);
+    s.server.state().clock = 100;
+    s.post("/api/upload/enable", json!({}));
+    s.post("/api/upload/connect", json!({ "code": "qso-aaaa-bbbb-cccc" }));
+    until("the site's answer", || s.status()["clock"].is_string());
+    let text = s.status()["clock"].as_str().unwrap().to_owned();
+    assert!(text.starts_with("PC clock is ") && text.contains(" s slow"), "{text}");
+    assert_eq!(s.remote("/api/status")["clock"], Value::Null, "nothing that a visitor could do about it");
+}
+
+#[test]
 fn the_key_never_reaches_the_gui() {
     let s = setup("key");
     s.post("/api/upload/enable", json!({}));

@@ -163,6 +163,7 @@ impl Gui {
                     "device": *lock(&self.capture.device),
                     "level_db": level_db,
                     "logger": self.engine.logger(),
+                    "clock": (!remote).then(|| self.engine.clock_trouble()).flatten(),
                     "update": (!remote).then(|| self.newer_version()).flatten(),
                     "pending": self.engine.pending(),
                     "restarting": self.restarting.load(Ordering::SeqCst),

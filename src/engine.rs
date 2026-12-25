@@ -1,6 +1,7 @@
 //! Turns N1MM packets and manual triggers into MP3 clips; optional continuous recording.
 
 use crate::{
+    clock::Clocks,
     config::Config,
     console, crash,
     encode::{self, Channels, DEFAULT_ARTIST, Mp3, Tags, write_clip},
@@ -163,6 +164,7 @@ pub struct Engine {
     /// When the last QSO came that was recorded.
     last_qso: Mutex<Option<Instant>>,
     heard: Mutex<Heard>,
+    clocks: Mutex<Clocks>,
 }
 
 /// The clips that wait for the end of their audio, or are being written.
@@ -237,6 +239,7 @@ impl Engine {
             alerts: Mutex::default(),
             last_qso: Mutex::default(),
             heard: Mutex::default(),
+            clocks: Mutex::default(),
         })
     }
 
@@ -315,6 +318,20 @@ impl Engine {
         lock(&self.heard).status(port, Instant::now())
     }
 
+    /// Compares this computer's clock with a server's: it told `server` (Unix seconds) in answer to a
+    /// request made at `asked`. This moves no recordings, so it is only logged and shown in the GUI.
+    pub fn internet_time(&self, server: i64, asked: DateTime<Utc>) {
+        let news = lock(&self.clocks).internet(server, asked, Utc::now(), Instant::now());
+        if let Some((level, text)) = news {
+            self.log(level, text, None);
+        }
+    }
+
+    /// What is wrong with the clocks now, for the GUI.
+    pub fn clock_trouble(&self) -> Option<String> {
+        lock(&self.clocks).trouble(Utc::now(), Instant::now())
+    }
+
     /// Clips that are still waiting for their audio or being written.
     pub fn pending(&self) -> usize {
         lock(&self.clips).waiting.len()
@@ -383,6 +400,7 @@ impl Engine {
             let when = if age > 0 { format!("{age}s ago") } else { format!("{}s in the future", -age) };
             let text = format!("{what} ignored: logged {when}, check the PC clock");
             self.alert(Alert::Clock, Level::Warn, text);
+            self.compare(age);
         } else {
             let ch = match (cfg.so2r, c.radio) {
                 (true, 1) => Channels::Left,
@@ -394,6 +412,17 @@ impl Engine {
             let end = c.time + TimeDelta::seconds(cfg.post as i64);
             let start = c.time - TimeDelta::seconds(cfg.pre as i64);
             self.clip(start, end, c, ch, true);
+            self.compare(age);
+        }
+    }
+
+    /// Tells if QSOs keep coming with times that are off by the same.
+    fn compare(&self, age: i64) {
+        let news = lock(&self.clocks).qso(age);
+        match news {
+            Some((Level::Warn, text)) => self.alert(Alert::Clock, Level::Warn, text),
+            Some((level, text)) => self.log(level, text, None),
+            None => {}
         }
     }
 
@@ -1038,6 +1067,49 @@ mod tests {
         assert!(seen.iter().all(|p| p.is_file()));
         let hotkeys = std::fs::read_dir(dir.join(format!("AUDIO_{}", now.year()))).unwrap().count();
         assert_eq!(hotkeys, 2, "the hotkey clips were written but not passed on");
+    }
+
+    #[test]
+    fn qso_times_that_are_off_are_told_once() {
+        let tmp = Tmp::new("clock");
+        let now = Utc::now();
+        let e = quick_engine(&tmp, now);
+        let cfg = Config { post: 6, ..e.cfg() };
+        e.set_cfg(cfg);
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let s = Arc::clone(&shown);
+        e.set_on_alert(move |about, text| lock(&s).push((about, text.to_owned())));
+        let log = |e: &Arc<Engine>, call: &str, late: i64| {
+            e.on_packet(packet(now - TimeDelta::seconds(late), call).as_bytes(), now);
+        };
+        let lines = |e: &Engine, start: &str| texts(e).iter().filter(|t| t.starts_with(start)).count();
+        for (n, late) in [5, 6, 5].into_iter().enumerate() {
+            assert_eq!(e.clock_trouble(), None);
+            // Those of another computer tell nothing.
+            let other =
+                packet(now, "RELAY").replace("<IsOriginal>True", &format!("<IsOriginal>False</IsOriginal>{n}<X>"));
+            e.on_packet(other.as_bytes(), now);
+            log(&e, &format!("K{n}AA"), late);
+        }
+        assert!(e.clock_trouble().unwrap().starts_with("QSO times are 5 s behind this PC's clock"));
+        log(&e, "K3AA", 6);
+        assert_eq!((lines(&e, "QSO times are"), lock(&shown).len()), (1, 1), "{:?}", texts(&e));
+        assert_eq!(lock(&shown)[0].0, Alert::Clock);
+        // Too far off to be recorded.
+        for n in 4..7 {
+            log(&e, &format!("K{n}AA"), 30);
+        }
+        assert!(e.clock_trouble().unwrap().starts_with("QSO times are 30 s behind"));
+        log(&e, "K7AA", 0);
+        assert_eq!((e.clock_trouble(), lines(&e, "QSO times match")), (None, 1));
+
+        // The time on the internet.
+        e.internet_time((now - TimeDelta::seconds(60)).timestamp(), Utc::now());
+        assert!(e.clock_trouble().unwrap().contains(" s fast"));
+        assert_eq!((lines(&e, "PC clock is"), lock(&shown).len()), (1, 1), "only logged");
+        e.internet_time(Utc::now().timestamp(), Utc::now());
+        assert_eq!(e.clock_trouble(), None);
+        e.shutdown(true);
     }
 
     #[test]

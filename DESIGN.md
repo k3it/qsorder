@@ -37,6 +37,13 @@ opt-in uploader to qsorder.hamradiomap.com.
   AM/PM is honoured. N1MM's timestamp has 1 s resolution, so sub-second precision is not a goal.
 - A QSO is rejected if `|now − ts| > post + 2 s` (2.x used `post`; the slack covers whole-second
   timestamps and small clock differences).
+- `src/clock.rs` compares the clocks and warns (log, the GUI's clock, for the first case also a
+  notification). QSO times against their arrival: three in a row that are more than 3 s off and
+  agree to 2 s mean that the clocks differ. (Times from before the QSO was logged, as WSJT-X gives
+  them, vary more.) This PC against the internet: the site's `server_time` in `/v1/me`, and the
+  `Date` of GitHub's answer to the daily look for a release unless a proxy had kept it; more than 5 s
+  off, whatever time the answer took. No request is made just for this. A clock that is set right is
+  seen by its jump against the monotonic clock, so the warning goes at once.
 - When the device fails and is reopened at the same rate, the ring is kept and the outage is
   filled with silence, so waiting clips keep their pre-roll and frame numbers keep following the
   clock. Only a new device rate replaces the ring.
@@ -182,6 +189,7 @@ src-tauri/      desktop app: window, tray, first-start folder and port dialogs, 
 src/ring.rs     frame ring + clock anchor
 src/n1mm.rs     packet + timestamp parsing
 src/logger.rs   the light that shows whether the logger is heard
+src/clock.rs    whether the clocks of the logger, this PC and the internet agree
 src/audio.rs    cpal capture, device listing, reconnect
 src/encode.rs   MP3 writer (+ channel selection), tags, renaming
 src/engine.rs   QSO filters and scheduling, hotkey/record-now, continuous writer, shutdown

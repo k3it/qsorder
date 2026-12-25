@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod audio;
+pub mod clock;
 pub mod config;
 pub mod console;
 pub mod crash;

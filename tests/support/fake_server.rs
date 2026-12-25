@@ -82,6 +82,8 @@ pub struct State {
     pub account: Option<String>,
     /// Backlogs larger than this get `contact_needed` (with metering on).
     pub threshold: u64,
+    /// Seconds that the site's clock is ahead.
+    pub clock: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -288,7 +290,11 @@ fn default_answer(
         return Answer::error(401, "invalid-key");
     }
     match route {
-        "me" => Answer::new(200, s.me.clone()),
+        "me" => {
+            let mut me = s.me.clone();
+            me["server_time"] = json!(unix_now() + s.clock);
+            Answer::new(200, me)
+        }
         "put" => {
             let name = path["/v1/recordings/".len()..].to_ascii_lowercase();
             if s.broken.as_ref().is_some_and(|b| name.contains(b)) {
