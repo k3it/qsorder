@@ -195,9 +195,11 @@ example; clips then go one at a time.
 folders you add under **Older recordings** in Share QSOs, for QSO clips the site does not have
 yet: at start, when sharing is turned on, and on **Rescan**. It shows how many it found and
 whether your uploads and backfill codes cover them, and queues nothing until you click **Upload
-them**; they then go after new clips. For a very large archive it suggests asking for a backfill
-code, and **Contact the author** opens an email ready to send. `--upload-backfill <folder>`
-queues a folder's missing clips without asking. Nothing is ever sent twice.
+them**; they then go after new clips. While you are operating they wait, and go on once no QSO has
+been logged for 10 minutes, so that the contest has the internet connection for itself. For a very
+large archive it suggests asking for a backfill code, and **Contact the author** opens an email
+ready to send. `--upload-backfill <folder>` queues a folder's missing clips without asking.
+Nothing is ever sent twice.
 Files that are empty or not really MP3 or WAV are skipped and counted separately: many of them can
 mean that a copy of the recordings failed.
 

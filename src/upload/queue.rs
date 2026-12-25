@@ -390,13 +390,14 @@ impl Queue {
         Ok(added)
     }
 
-    /// The next job to send: live clips newest first, then older recordings oldest first.
-    pub fn next(&self, now: DateTime<Utc>) -> Option<Job> {
+    /// The next job to send: live clips newest first, then (unless `live_only`) older recordings
+    /// oldest first.
+    pub fn next(&self, now: DateTime<Utc>, live_only: bool) -> Option<Job> {
         let mem = lock(&self.mem);
         let due = |j: &&Job| j.state == State::Pending && j.next_attempt_at.is_none_or(|t| t <= ms(now));
         let order = |a: &&Job, b: &&Job| (a.created_at, a.id).cmp(&(b.created_at, b.id));
         let live = mem.open.values().filter(due).filter(|j| j.live).max_by(order);
-        let first = live.or_else(|| mem.open.values().filter(due).min_by(order));
+        let first = live.or_else(|| mem.open.values().filter(|_| !live_only).filter(due).min_by(order));
         first.cloned()
     }
 
@@ -411,8 +412,8 @@ impl Queue {
     }
 
     /// Takes the next job to send, marking it uploading, so no other stream takes it too.
-    pub fn claim(&self, now: DateTime<Utc>) -> Option<Job> {
-        let job = self.next(now)?;
+    pub fn claim(&self, now: DateTime<Utc>, live_only: bool) -> Option<Job> {
+        let job = self.next(now, live_only)?;
         let mut mem = lock(&self.mem);
         let open = mem.open.get_mut(&job.id).filter(|j| j.state == State::Pending)?;
         open.state = State::Uploading;
@@ -535,7 +536,7 @@ mod tests {
         let a = t.clip("UT0UM", "one");
         assert!(q.enqueue(&a, true).unwrap());
         assert!(!q.enqueue(&a, true).unwrap(), "same file, same contents");
-        let job = q.next(Utc::now()).unwrap();
+        let job = q.next(Utc::now(), false).unwrap();
         assert_eq!(job.basename, "ut0um_de_k3it_test_cw_20261215_101010z_14mhz.mp3");
         // md5("one")
         assert_eq!(job.md5, "f97c5d29941bfb1b2fdab0874906ab82");
@@ -551,7 +552,7 @@ mod tests {
         assert!(q.enqueue(&a, true).unwrap());
         let c = q.counts();
         assert_eq!((c.pending, c.rejected, c.done_today, c.done), (1, 1, 1, 1), "the stale pending job is dropped");
-        assert_eq!(q.next(Utc::now()).unwrap().size, 5);
+        assert_eq!(q.next(Utc::now(), false).unwrap().size, 5);
     }
 
     #[test]
@@ -565,11 +566,12 @@ mod tests {
         };
         add("OLD1", false, 0);
         add("OLD2", false, 1);
+        let later = now + TimeDelta::minutes(1);
+        assert!(q.next(later, true).is_none() && q.claim(later, true).is_none(), "only older ones");
         add("LIVE1", true, 2);
         add("LIVE2", true, 3);
         let mut order = vec![];
-        let later = now + TimeDelta::minutes(1);
-        while let Some(job) = q.next(later) {
+        while let Some(job) = q.next(later, false) {
             order.push(job.basename[..job.basename.find('_').unwrap()].to_owned());
             q.set(&job, State::Done, None).unwrap();
         }
@@ -577,12 +579,12 @@ mod tests {
 
         // A job waiting for its retry time is not due yet.
         add("WAIT", true, 4);
-        let mut job = q.next(later).unwrap();
+        let mut job = q.next(later, false).unwrap();
         job.next_attempt_at = Some(ms(later + TimeDelta::minutes(5)));
         q.set(&job, State::Pending, Some("hash-mismatch".into())).unwrap();
-        assert!(q.next(later).is_none());
+        assert!(q.next(later, false).is_none());
         assert_eq!(q.rest(later), Some(Duration::from_secs(300)));
-        assert!(q.next(later + TimeDelta::minutes(5)).is_some());
+        assert!(q.next(later + TimeDelta::minutes(5), false).is_some());
         assert_eq!(q.rest(later + TimeDelta::minutes(5)), None);
         add("DUE", true, 5);
         assert_eq!(q.rest(later), None);
@@ -630,9 +632,9 @@ mod tests {
         q.enqueue(&a, true).unwrap();
         q.enqueue(&b, false).unwrap();
         q.enqueue(&c, true).unwrap();
-        let job = q.next(Utc::now()).unwrap();
+        let job = q.next(Utc::now(), false).unwrap();
         q.set(&job, State::Done, None).unwrap();
-        let job = q.next(Utc::now()).unwrap();
+        let job = q.next(Utc::now(), false).unwrap();
         q.set(&job, State::Uploading, None).unwrap();
         assert_eq!(q.state_of(&a), Some(State::Uploading));
         let e = Queue::open(q.file(), Duration::from_millis(300)).err().unwrap();
@@ -659,6 +661,6 @@ mod tests {
         // Ids keep growing after a restart.
         let d = t.clip("DL1ABC", "four");
         q.enqueue(&d, true).unwrap();
-        assert_eq!(q.next(Utc::now()).unwrap().id, 4);
+        assert_eq!(q.next(Utc::now(), false).unwrap().id, 4);
     }
 }

@@ -464,6 +464,28 @@ fn backfill_needs_uploads_on_and_keeps_live_clips_first() {
 }
 
 #[test]
+fn older_recordings_wait_while_qsos_are_logged() {
+    let s = Station::new("contest");
+    let quiet = Duration::from_millis(700);
+    let u = s.uploader_timed(Some(4), |t| t.contest = quiet);
+    until("the scan at start", || status(&u).older.done);
+    log_qso(&s);
+    let start = Instant::now();
+    let old = s.clip("OLD");
+    u.backfill(&s.dir.join("TEST_2026")).unwrap();
+    let live = s.clip("LIVE");
+    u.enqueue(&live, true);
+    until("the live clip", || done(&u, &live));
+    assert_eq!(u.state_of(&old), Some(State::Pending));
+    until("the wait", || status(&u).state == "1 queued, older recordings wait while QSOs are logged");
+    assert!(status(&u).older_wait);
+    until("the older one", || done(&u, &old));
+    assert!(start.elapsed() >= quiet, "{:?}", start.elapsed());
+    assert!(!status(&u).older_wait);
+    u.stop();
+}
+
+#[test]
 fn the_backlog_goes_out_on_several_streams_unless_capped() {
     let s = Station::new("streams");
     let delay = Duration::from_millis(300);
@@ -599,6 +621,14 @@ fn a_job_queued_before_md5_goes_out_with_the_md5_of_the_file() {
 
 const MP3: &[u8] = b"\xff\xfb\x90\x64 a bare frame sync";
 const WAV: &[u8] = b"RIFF\x24\x00\x00\x00WAVEfmt more";
+
+/// Logs a QSO, as N1MM does. (There is no audio, so it leaves no clip.)
+fn log_qso(s: &Station) {
+    let now = chrono::Utc::now();
+    let time = now.format("%Y-%m-%d %H:%M:%S").to_string();
+    let packet = include_str!("udp-test-packet.xml").replace("2016-04-15 02:47:45", &time);
+    s.engine.on_packet(packet.as_bytes(), now);
+}
 
 /// Files named like QSO clips that hold no usable audio.
 const DAMAGED: [(&str, &[u8]); 4] = [

@@ -88,7 +88,8 @@ opt-in uploader to qsorder.hamradiomap.com.
   up to 5 s for the old one to let go.
 - The uploader thread is idle while `upload` is off (re-checked every few seconds, so no restart
   is needed). It creates the install key at the first clip, not before. Order: live clips newest
-  first, then backlog oldest first. A stream claims its job (marked `uploading` under the queue's
+  first, then backlog oldest first. The backlog waits until `Engine::last_qso` is 10 minutes ago:
+  the station may need its internet connection for the contest. A stream claims its job (marked `uploading` under the queue's
   lock), so no two streams send the same clip.
 - The number of streams follows the line: one more after an upload that took less than 5 s while
   others wait, one less after one that took more than 12 s, half after one that ran out of time. An

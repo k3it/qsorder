@@ -1069,6 +1069,7 @@ function showUpload(u, states) {
     const failed = u.conflict + u.rejected;
     $('up-queue').textContent = [
       u.queued ? `${count(u.queued)} waiting to upload` + (u.queued_live ? `, ${count(u.queued_live)} of them new` : '') : on ? 'Nothing waiting to upload' : '',
+      on && u.older_wait ? 'older recordings go on when you stop logging QSOs' : '',
       failed ? `${count(failed)} not uploaded, see the log` : '',
     ].filter(Boolean).join(' · ');
     $('up-disconnect').hidden = !u.has_key;

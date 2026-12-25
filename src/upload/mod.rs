@@ -58,6 +58,8 @@ pub struct Timing {
     /// Least time between two questions to the site about older recordings, to stay below its
     /// rate limit.
     pub check_every: Duration,
+    /// Older recordings wait until no QSO has been logged for this long.
+    pub contest: Duration,
     /// How long the site may take to answer an upload, besides the time for sending the file.
     pub answer: Duration,
     /// One more upload may go at once after one that took less than this,
@@ -79,6 +81,7 @@ impl Default for Timing {
             switch_jitter: min(10),
             live_for: min(30),
             check_every: Duration::from_millis(2100),
+            contest: min(10),
             answer: Duration::from_secs(30),
             quick: Duration::from_secs(5),
             slow: Duration::from_secs(12),
@@ -190,6 +193,8 @@ pub struct Status {
     pub retry_secs: Option<u64>,
     /// Everything queued has failed before and waits for its next try.
     pub rest_secs: Option<u64>,
+    /// The older recordings in the queue wait because QSOs are being logged.
+    pub older_wait: bool,
     pub last_error: Option<String>,
     /// Whether uploads count against limits now, by the site's clock.
     pub metering_on: Option<bool>,
@@ -493,6 +498,12 @@ impl Uploader {
         lock(&self.creds).is_some()
     }
 
+    /// Whether only new clips go out now. While QSOs are being logged, older recordings take nothing
+    /// from the internet connection, which may be needed for the contest.
+    fn live_only(&self) -> bool {
+        self.engine.last_qso().is_some_and(|t| t.elapsed() < self.timing.contest)
+    }
+
     /// One look at the settings, the site and the queue. Returns how long to rest.
     fn step(self: &Arc<Self>) -> Duration {
         let idle = self.timing.idle;
@@ -516,7 +527,8 @@ impl Uploader {
                 return until - now;
             }
         }
-        let waiting = self.queue.next(Utc::now()).is_some();
+        let live_only = self.live_only();
+        let waiting = self.queue.next(Utc::now(), live_only).is_some();
         // The key is made when there is something to send, not before.
         if !waiting && !self.has_key() {
             return idle;
@@ -550,7 +562,7 @@ impl Uploader {
         let mut workers = lock(&self.workers);
         workers.retain(|w| !w.is_finished());
         while self.in_flight.load(Ordering::SeqCst) < streams {
-            let Some(job) = self.queue.claim(Utc::now()) else { break };
+            let Some(job) = self.queue.claim(Utc::now(), live_only) else { break };
             self.in_flight.fetch_add(1, Ordering::SeqCst);
             let (me, client, back) = (Arc::clone(self), client.clone(), job.clone());
             let started = thread::Builder::new().name("upload".into()).spawn(move || {
@@ -788,7 +800,7 @@ impl Uploader {
         }
         if kbps.is_none() && matches!(answer, Ok(_) | Err(Fail::Slow)) {
             let took = answer.is_ok().then(|| start.elapsed());
-            let waiting = self.queue.next(Utc::now()).is_some();
+            let waiting = self.queue.next(Utc::now(), self.live_only()).is_some();
             let mut n = lock(&self.at_once);
             *n = next_at_once(*n, self.streams, took, waiting, &self.timing);
         }
@@ -911,6 +923,9 @@ impl Uploader {
         let paused = st.paused.as_ref().filter(|(u, _)| *u > now);
         let retry = st.backoff.map(|(_, u)| u.saturating_duration_since(now));
         let rest = self.queue.rest(Utc::now());
+        let live_only = self.live_only();
+        let older_wait = live_only && c.pending > c.live_pending;
+        let sending = self.in_flight.load(Ordering::SeqCst) > 0 || self.queue.next(Utc::now(), live_only).is_some();
         // The station's call: the last upload's, or the only one the site lists.
         let call = st.left.as_ref().map(|l| l.call.clone()).filter(|c| !c.is_empty()).or_else(|| {
             let mut calls = me.into_iter().flat_map(|m| m.free.keys());
@@ -950,6 +965,8 @@ impl Uploader {
             format!("{what}, retrying in {}", span(r))
         } else if let Some(r) = rest {
             format!("{} queued, trying again in {}", thousands(c.pending as u64), span(r))
+        } else if older_wait && !sending {
+            format!("{} queued, older recordings wait while QSOs are logged", thousands(c.pending as u64))
         } else if c.pending > 0 {
             format!("Uploading, {} queued", thousands(c.pending as u64))
         } else {
@@ -971,6 +988,7 @@ impl Uploader {
             paused_code: paused.map(|(_, c)| c.clone()),
             retry_secs: retry.map(|r| r.as_secs()),
             rest_secs: rest.map(|r| r.as_secs()),
+            older_wait,
             last_error: st.last_error.clone(),
             metering_on: on,
             metering_starts_at: me.map(|m| m.metering.starts_at),
