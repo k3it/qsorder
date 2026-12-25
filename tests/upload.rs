@@ -155,7 +155,7 @@ fn retries_after_a_server_error_probing_first() {
 fn one_file_that_always_fails_does_not_hold_up_the_others() {
     let s = Station::new("bad-file");
     s.server.state().broken = Some("bad".into());
-    let long = Duration::from_secs(1);
+    let long = Duration::from_secs(3); // much longer than four uploads take on a slow disk
     let u = s.uploader_timed(Some(1), |t| {
         t.file_backoff = vec![Duration::from_millis(50), Duration::from_millis(50), long];
         t.backoff = vec![long];
@@ -184,7 +184,11 @@ fn one_file_that_always_fails_does_not_hold_up_the_others() {
 fn when_every_upload_fails_all_of_them_wait() {
     let s = Station::new("all-fail");
     s.server.state().broken = Some("_de_".into());
-    let u = s.uploader_timed(Some(4), |t| t.backoff = vec![Duration::from_millis(400)]);
+    let u = s.uploader_timed(Some(4), |t| {
+        t.backoff = vec![Duration::from_millis(400)];
+        // Long enough that, on a slow disk, the first files are not due again before a third one fails.
+        t.file_backoff = vec![Duration::from_secs(1)];
+    });
     let clips: Vec<PathBuf> = (0..10).map(|n| s.clip(&format!("A{n}"))).collect();
     u.backfill(&s.dir.join("TEST_2026")).unwrap();
     until("the wait", || status(&u).retry_secs.is_some());
