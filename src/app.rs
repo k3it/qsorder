@@ -64,6 +64,8 @@ pub fn init_log(store: &Store, debug: bool) -> Result<Option<PathBuf>, String> {
         }
     }
     log.try_init().ok();
+    // Below that, the HTTP client writes what it sends as it is, with this computer's upload key.
+    log::set_max_level(log::max_level().min(log::LevelFilter::Debug));
     result
 }
 
