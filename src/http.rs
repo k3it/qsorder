@@ -1,405 +1,206 @@
-//! The GUI's web server: HTTP/1.1 with a thread per connection, within fixed limits. Other
-//! computers may reach it, so nothing they send can use up the recorder's threads or memory, or
-//! take the connections that this computer's own GUI needs.
+//! The GUI's web server: axum on hyper, within limits. Other computers may reach it, so nothing
+//! they send can use up the recorder's threads or memory, or take the connections that this
+//! computer's own GUI needs.
 
-use serde::Serialize;
-use std::{
-    borrow::Cow,
-    fs::File,
-    io::{self, ErrorKind, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    thread,
-    time::{Duration, Instant},
+use axum::{
+    Extension, Router,
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, FromRequest},
+    http::{HeaderValue, Request, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+    serve::Listener,
 };
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
+use std::{
+    io::{self, Write},
+    net::{SocketAddr, TcpListener},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    runtime::{self, Handle},
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task, time,
+};
+use tokio_io_timeout::TimeoutStream;
+use tokio_util::io::{ReaderStream, SyncIoBridge};
+use tower::ServiceExt;
+use tower_http::services::ServeFile;
 
 /// Connections at once: this many from here, and as many from other computers.
 const MAX_CONNECTIONS: usize = if cfg!(test) { 5 } else { 100 };
 /// Longest request, without its body. Browsers send the cookies of all local pages along.
 const MAX_HEAD: usize = 64 * 1024;
-const MAX_HEADERS: usize = 100;
 const MAX_BODY: usize = 64 * 1024;
-/// A request must be complete this long after it began.
+/// A request's headers must be complete this long after the last reply, and its body this long
+/// after them.
 const REQUEST_TIME: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 15_000 });
-/// A connection is closed when it is not used for this long,
-const IDLE: Duration = Duration::from_secs(60);
-/// or when the other side takes nothing for this long.
+/// A connection is closed when the other side takes nothing for this long.
 const WRITE_TIME: Duration = Duration::from_secs(30);
 
-pub struct Request {
-    pub post: bool,
-    /// Wants the headers of the reply only.
-    head: bool,
-    /// Path and query.
-    pub url: String,
-    headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-    peer: SocketAddr,
-    /// The last request on its connection.
-    last: bool,
+/// Free places for connections from this computer, and from others.
+type Places = [Arc<Semaphore>; 2];
+
+/// The other end of a connection.
+struct Visitor {
+    remote: bool,
+    places: Places,
+    /// The place it holds, and whether that is one for other computers.
+    place: Mutex<(bool, OwnedSemaphorePermit)>,
 }
 
-impl Request {
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+impl Visitor {
+    /// `None` if there is no place left.
+    fn new(peer: SocketAddr, places: &Places) -> Option<Self> {
+        let remote = !peer.ip().is_loopback();
+        let place = Arc::clone(&places[remote as usize]).try_acquire_owned().ok()?;
+        Some(Self { remote, places: places.clone(), place: Mutex::new((remote, place)) })
     }
 
-    /// Whether it comes from another computer. A proxy or tunnel on this computer (forwarding
-    /// headers) relays other computers.
-    pub fn remote(&self) -> bool {
-        let forwarded = ["X-Forwarded-For", "Forwarded", "X-Real-IP"].iter().any(|h| self.header(h).is_some());
-        forwarded || !self.peer.ip().is_loopback()
-    }
-}
-
-/// Writes the body of a reply until it ends, and with it the connection.
-type Stream = Box<dyn FnOnce(&mut TcpStream) -> io::Result<()>>;
-
-enum Body {
-    Bytes(Cow<'static, [u8]>),
-    /// This many bytes from where the file is.
-    File(File, u64),
-    Stream(Stream),
-}
-
-pub struct Reply {
-    status: u16,
-    headers: Vec<(&'static str, String)>,
-    body: Body,
-}
-
-impl Reply {
-    fn new(status: u16, body: Body) -> Self {
-        Self { status, headers: Vec::new(), body }
-    }
-
-    pub fn empty(status: u16) -> Self {
-        Self::new(status, Body::Bytes(Cow::Borrowed(b"")))
-    }
-
-    /// A plain text, for people to read.
-    pub fn text(status: u16, text: impl Into<String>) -> Self {
-        let body = Body::Bytes(Cow::Owned(text.into().into_bytes()));
-        Self::new(status, body).header("Content-Type", "text/plain; charset=utf-8")
-    }
-
-    /// Something the browser must not keep.
-    fn typed(mime: &str, body: Body) -> Self {
-        Self::new(200, body).header("Content-Type", mime).header("Cache-Control", "no-store")
-    }
-
-    pub fn data(mime: &str, bytes: impl Into<Cow<'static, [u8]>>) -> Self {
-        Self::typed(mime, Body::Bytes(bytes.into()))
-    }
-
-    pub fn json(v: &impl Serialize) -> Self {
-        Self::data("application/json", serde_json::to_vec(v).unwrap_or_default())
-    }
-
-    /// The next `len` bytes of `file`.
-    pub fn file(mime: &str, file: File, len: u64) -> Self {
-        Self::typed(mime, Body::File(file, len))
-    }
-
-    pub fn stream(mime: &str, f: impl FnOnce(&mut TcpStream) -> io::Result<()> + 'static) -> Self {
-        Self::typed(mime, Body::Stream(Box::new(f)))
-    }
-
-    pub fn status(self, status: u16) -> Self {
-        Self { status, ..self }
-    }
-
-    pub fn header(mut self, name: &'static str, value: impl Into<String>) -> Self {
-        self.headers.push((name, value.into()));
-        self
+    /// Takes a place for other computers instead, for a visitor who comes through a proxy on
+    /// this one. False if there is none left.
+    fn move_to_remote(&self) -> bool {
+        let mut place = self.place.lock().unwrap_or_else(|e| e.into_inner());
+        if !place.0 {
+            let Ok(other) = Arc::clone(&self.places[1]).try_acquire_owned() else { return false };
+            *place = (true, other);
+        }
+        true
     }
 }
 
-/// Answers requests forever.
-pub fn serve(listener: &TcpListener, handle: impl Fn(Request) -> Reply + Send + Sync + 'static) -> ! {
-    let handle = Arc::new(handle);
-    let counts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+/// Answers requests forever. `handle` gets each request and whether it comes from another
+/// computer. It runs on a thread where it may take its time.
+pub fn serve<H>(listener: &TcpListener, handle: H) -> !
+where
+    H: Fn(Request<Bytes>, bool) -> Response + Send + Sync + 'static,
+{
+    // If this panics, `crash::keep_running` starts the server again.
+    let runtime = runtime::Builder::new_current_thread().enable_all().build().expect("no web server");
+    runtime.block_on(async {
+        listener.set_nonblocking(true).expect("no web server");
+        let listener = listener.try_clone().and_then(tokio::net::TcpListener::from_std);
+        accept(listener.expect("no web server"), Arc::new(handle)).await
+    })
+}
+
+async fn accept<H>(mut listener: tokio::net::TcpListener, handle: Arc<H>) -> !
+where
+    H: Fn(Request<Bytes>, bool) -> Response + Send + Sync + 'static,
+{
+    let any = get(answer::<H>).post(answer::<H>);
+    let app = Router::new()
+        .route("/", any.clone())
+        .route("/{*path}", any)
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(Extension(handle));
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new()).header_read_timeout(REQUEST_TIME).max_buf_size(MAX_HEAD);
+    let places: Places = std::array::from_fn(|_| Arc::new(Semaphore::new(MAX_CONNECTIONS)));
     loop {
-        let (stream, peer) = match listener.accept() {
-            Ok(accepted) => accepted,
-            Err(e) => {
-                log::debug!("web: {e}");
-                // The visitor left again, or this process has too many files open for now.
-                if !matches!(e.kind(), ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset) {
-                    thread::sleep(Duration::from_millis(100));
-                }
-                continue;
-            }
-        };
-        let Some(place) = Place::take(&counts, !peer.ip().is_loopback()) else {
+        // axum's: after an error, such as too many open files, it tries again.
+        let (stream, peer) = Listener::accept(&mut listener).await;
+        let Some(visitor) = Visitor::new(peer, &places) else {
             // Into the empty buffer of a new connection, so without waiting.
-            stream.set_nonblocking(true).ok();
-            (&stream)
-                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .ok();
+            let full = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.writable().await.and_then(|()| stream.try_write(full)).ok();
             continue;
         };
-        let handle = Arc::clone(&handle);
-        let started = thread::Builder::new().name("web".into()).spawn(move || {
-            let conn = Connection { stream, peer, place, buf: Vec::new() };
-            conn.run(&*handle).unwrap_or_else(|e| log::debug!("web: {peer}: {e}"));
-        });
-        if let Err(e) = started {
-            log::debug!("web: no thread: {e}");
-            thread::sleep(Duration::from_millis(100));
-        }
+        stream.set_nodelay(true).ok();
+        let mut stream = TimeoutStream::new(stream);
+        stream.set_write_timeout(Some(WRITE_TIME));
+        let app = app.clone().layer(Extension(Arc::new(visitor)));
+        let conn = http.serve_connection(TokioIo::new(Box::pin(stream)), TowerToHyperService::new(app));
+        task::spawn(async move { conn.await.unwrap_or_else(|e| log::debug!("web: {peer}: {e}")) });
     }
 }
 
-/// A connection's place among `MAX_CONNECTIONS`, given back when dropped.
-struct Place {
-    /// From this computer, and from others.
-    counts: Arc<[AtomicUsize; 2]>,
-    remote: bool,
-}
-
-impl Place {
-    fn take(counts: &Arc<[AtomicUsize; 2]>, remote: bool) -> Option<Self> {
-        let place = Self { counts: Arc::clone(counts), remote };
-        let taken = counts[remote as usize].fetch_add(1, Ordering::SeqCst);
-        (taken < MAX_CONNECTIONS).then_some(place)
-    }
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        self.counts[self.remote as usize].fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// Why there is no request.
-enum NoRequest {
-    /// None came.
-    Closed,
-    /// The connection ended in the middle of one, or it took too long.
-    Broken(io::Error),
-    /// The request is refused, with this status.
-    Bad(u16),
-}
-
-impl From<io::Error> for NoRequest {
-    fn from(e: io::Error) -> Self {
-        NoRequest::Broken(e)
-    }
-}
-
-struct Connection {
-    stream: TcpStream,
-    peer: SocketAddr,
-    place: Place,
-    /// Received, but not used yet.
-    buf: Vec<u8>,
-}
-
-impl Connection {
-    fn run(mut self, handle: &dyn Fn(Request) -> Reply) -> io::Result<()> {
-        self.stream.set_nodelay(true)?;
-        self.stream.set_write_timeout(Some(WRITE_TIME))?;
-        let mut wait = REQUEST_TIME;
-        loop {
-            let req = match self.request(wait) {
-                Ok(req) => req,
-                Err(NoRequest::Closed) => return Ok(()),
-                Err(NoRequest::Broken(e)) => return Err(e),
-                Err(NoRequest::Bad(status)) => {
-                    self.reply(Reply::empty(status), false, true)?;
-                    return self.discard();
-                }
-            };
-            // Visitors who come through a proxy on this computer count as such.
-            if req.remote() && !self.place.remote {
-                match Place::take(&self.place.counts, true) {
-                    Some(place) => self.place = place,
-                    None => return self.reply(Reply::empty(503), false, true),
-                }
-            }
-            let (head, last) = (req.head, req.last);
-            let reply = handle(req);
-            // A visitor who may not come in keeps no connection.
-            let last = last || reply.status >= 400 || matches!(reply.body, Body::Stream(_));
-            self.reply(reply, head, last)?;
-            if last {
-                return Ok(());
-            }
-            wait = IDLE;
+async fn answer<H>(
+    Extension(handle): Extension<Arc<H>>,
+    Extension(visitor): Extension<Arc<Visitor>>,
+    req: Request<Body>,
+) -> Response
+where
+    H: Fn(Request<Bytes>, bool) -> Response + Send + Sync + 'static,
+{
+    // A proxy or tunnel on this computer (forwarding headers) relays other computers.
+    let forwarded = ["X-Forwarded-For", "Forwarded", "X-Real-IP"].iter().any(|h| req.headers().contains_key(*h));
+    let remote = forwarded || visitor.remote;
+    let mut reply = if remote && !visitor.move_to_remote() {
+        StatusCode::SERVICE_UNAVAILABLE.into_response()
+    } else {
+        let (parts, body) = req.into_parts();
+        let body = Bytes::from_request(Request::from_parts(parts.clone(), body), &());
+        match time::timeout(REQUEST_TIME, body).await {
+            Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+            Ok(Err(refused)) => refused.into_response(),
+            Ok(Ok(body)) => task::spawn_blocking(move || handle(Request::from_parts(parts, body), remote))
+                .await
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         }
-    }
-
-    /// The next request, if it begins within `wait`.
-    fn request(&mut self, wait: Duration) -> Result<Request, NoRequest> {
-        if self.buf.is_empty() && self.receive(Instant::now() + wait).is_err() {
-            return Err(NoRequest::Closed);
-        }
-        let until = Instant::now() + REQUEST_TIME;
-        let mut seen = 0;
-        let end = loop {
-            if let Some(i) = self.buf[seen..].windows(4).position(|w| w == b"\r\n\r\n") {
-                break seen + i + 4;
-            }
-            if self.buf.len() > MAX_HEAD {
-                return Err(NoRequest::Bad(431));
-            }
-            seen = self.buf.len().saturating_sub(3);
-            self.receive(until)?;
-        };
-        let mut req = parse(&self.buf[..end], self.peer).map_err(NoRequest::Bad)?;
-        self.buf.drain(..end);
-
-        if req.header("Transfer-Encoding").is_some() {
-            return Err(NoRequest::Bad(411));
-        }
-        let mut lengths = req.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("Content-Length"));
-        let len = match (lengths.next(), lengths.next()) {
-            (None, _) => 0,
-            (Some((_, n)), None) => n.trim().parse::<usize>().map_err(|_| NoRequest::Bad(400))?,
-            _ => return Err(NoRequest::Bad(400)),
-        };
-        if len > MAX_BODY {
-            return Err(NoRequest::Bad(413));
-        }
-        if self.buf.len() < len && req.header("Expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue")) {
-            self.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
-        }
-        while self.buf.len() < len {
-            self.receive(until)?;
-        }
-        req.body = self.buf.drain(..len).collect();
-        Ok(req)
-    }
-
-    /// Waits for more bytes, no longer than `until`.
-    fn receive(&mut self, until: Instant) -> io::Result<()> {
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(ErrorKind::TimedOut.into());
-        }
-        self.stream.set_read_timeout(Some(left))?;
-        let mut chunk = [0; 8192];
-        let n = self.stream.read(&mut chunk)?;
-        if n == 0 {
-            return Err(ErrorKind::UnexpectedEof.into());
-        }
-        self.buf.extend_from_slice(&chunk[..n]);
-        Ok(())
-    }
-
-    fn reply(&mut self, reply: Reply, head_only: bool, last: bool) -> io::Result<()> {
-        let Reply { status, headers, body } = reply;
-        let mut out = format!("HTTP/1.1 {status} {}\r\n", reason(status));
-        let len = match &body {
-            Body::Bytes(b) => Some(b.len() as u64),
-            Body::File(_, len) => Some(*len),
-            Body::Stream(_) => None,
-        };
-        for (name, value) in &headers {
-            out += &format!("{name}: {}\r\n", value.replace(['\r', '\n'], " "));
-        }
-        if let Some(len) = len.filter(|_| status != 204) {
-            out += &format!("Content-Length: {len}\r\n");
-        }
-        out += if last { "Connection: close\r\n\r\n" } else { "\r\n" };
-        let mut out = out.into_bytes();
-        match body {
-            _ if head_only => self.stream.write_all(&out),
-            Body::Bytes(b) => {
-                out.extend_from_slice(&b);
-                self.stream.write_all(&out)
-            }
-            Body::File(file, len) => {
-                self.stream.write_all(&out)?;
-                let sent = io::copy(&mut file.take(len), &mut self.stream)?;
-                // A file that got shorter meanwhile: only the end of the connection can tell.
-                if sent < len { Err(ErrorKind::UnexpectedEof.into()) } else { Ok(()) }
-            }
-            Body::Stream(f) => {
-                self.stream.write_all(&out)?;
-                f(&mut self.stream)
-            }
-        }
-    }
-
-    /// Reads what is still coming, for a moment: closing a connection with unread data would
-    /// take the reply back.
-    fn discard(mut self) -> io::Result<()> {
-        self.stream.shutdown(std::net::Shutdown::Write)?;
-        let until = Instant::now() + Duration::from_secs(1);
-        while self.receive(until).is_ok() {
-            self.buf.clear();
-        }
-        Ok(())
-    }
-}
-
-/// The request line and the headers, or the status to refuse them with.
-fn parse(head: &[u8], peer: SocketAddr) -> Result<Request, u16> {
-    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
-    let mut r = httparse::Request::new(&mut headers);
-    match r.parse(head) {
-        Ok(httparse::Status::Complete(_)) => {}
-        Err(httparse::Error::TooManyHeaders) => return Err(431),
-        _ => return Err(400),
-    }
-    let method = r.method.unwrap_or_default();
-    if !["GET", "HEAD", "POST"].contains(&method) {
-        return Err(405);
-    }
-    let text = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
-    let mut req = Request {
-        post: method == "POST",
-        head: method == "HEAD",
-        url: r.path.unwrap_or_default().to_owned(),
-        headers: r.headers.iter().map(|h| (h.name.to_owned(), text(h.value))).collect(),
-        body: Vec::new(),
-        peer,
-        last: r.version != Some(1), // HTTP/1.0
     };
-    req.last |= req.header("Connection").is_some_and(|c| c.to_ascii_lowercase().contains("close"));
-    Ok(req)
+    // Nothing here is for the browser to keep.
+    reply.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if reply.status().is_client_error() || reply.status().is_server_error() {
+        // A visitor who may not come in keeps no connection.
+        reply.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    reply
 }
 
-fn reason(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        204 => "No Content",
-        206 => "Partial Content",
-        303 => "See Other",
-        400 => "Bad Request",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        409 => "Conflict",
-        411 => "Length Required",
-        413 => "Content Too Large",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        _ => "",
-    }
+/// A file, or the part of it that the request asks for. Only for use in `serve`'s `handle`.
+pub fn file(req: &Request<Bytes>, mime: &'static str, path: &Path) -> Response {
+    let mut ask = Request::new(Body::empty());
+    *ask.method_mut() = req.method().clone();
+    *ask.headers_mut() = req.headers().clone();
+    let file = ServeFile::new_with_mime(path, &mime.parse().expect("a MIME type"));
+    Handle::current().block_on(file.oneshot(ask)).into_response()
+}
+
+/// What `f` writes, sent at once, until `f` returns or the visitor leaves (writing then fails).
+/// Only for use in `serve`'s `handle`.
+pub fn stream(mime: &'static str, f: impl FnOnce(&mut dyn Write) -> io::Result<()> + Send + 'static) -> Response {
+    let (ours, theirs) = tokio::io::duplex(1024);
+    task::spawn_blocking(move || f(&mut SyncIoBridge::new(ours)));
+    ([(header::CONTENT_TYPE, mime)], Body::from_stream(ReaderStream::new(theirs))).into_response()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::Read,
+        net::TcpStream,
+        sync::atomic::{AtomicUsize, Ordering},
+        thread,
+        time::Instant,
+    };
+
+    static ENDED: AtomicUsize = AtomicUsize::new(0);
 
     /// A server that echoes the path and the body.
     fn start() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         thread::spawn(move || {
-            serve(&listener, |req| match req.url.as_str() {
-                "/no" => Reply::empty(403),
-                "/stream" => Reply::stream("audio/webm", |out| out.write_all(b"one two")),
+            serve(&listener, |req, _| match req.uri().path() {
+                "/no" => StatusCode::FORBIDDEN.into_response(),
+                "/stream" => stream("audio/webm", |out| out.write_all(b"one two")),
+                "/endless" => stream("audio/webm", |out| {
+                    while out.write_all(b"more").is_ok() {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    ENDED.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
                 "/panic" => panic!("on purpose"),
-                url => Reply::text(200, format!("{url} {}", String::from_utf8_lossy(&req.body))),
+                path => format!("{path} {}", String::from_utf8_lossy(req.body())).into_response(),
             })
         });
         addr
@@ -420,7 +221,7 @@ mod tests {
             got.push(byte[0]);
         }
         let head = String::from_utf8(got).unwrap();
-        let len = head.lines().find_map(|l| l.strip_prefix("Content-Length: ")).map_or(0, |n| n.parse().unwrap());
+        let len = head.lines().find_map(|l| l.strip_prefix("content-length: ")).map_or(0, |n| n.parse().unwrap());
         let mut body = vec![0; len];
         s.read_exact(&mut body).unwrap();
         head + std::str::from_utf8(&body).unwrap()
@@ -440,7 +241,7 @@ mod tests {
         let mut s = open(start());
         // The second one arrives with the first, the third in pieces.
         s.write_all(b"GET /a HTTP/1.1\r\nHost: x\r\n\r\nPOST /b HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello").unwrap();
-        assert!(reply(&mut s).ends_with("Content-Length: 3\r\n\r\n/a "));
+        assert!(reply(&mut s).ends_with("\r\n\r\n/a "));
         assert!(reply(&mut s).ends_with("\r\n\r\n/b hello"));
         for part in ["POST /c HTTP", "/1.1\r\nContent-Le", "ngth: 4\r\n\r", "\nda", "ta"] {
             s.write_all(part.as_bytes()).unwrap();
@@ -448,11 +249,11 @@ mod tests {
         }
         assert!(reply(&mut s).ends_with("\r\n\r\n/c data"));
         s.write_all(b"POST /d HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n").unwrap();
-        assert_eq!(reply(&mut s), "HTTP/1.1 100 Continue\r\n\r\n");
+        assert!(reply(&mut s).starts_with("HTTP/1.1 100 "));
         s.write_all(b"ok").unwrap();
         assert!(reply(&mut s).ends_with("/d ok"));
         s.write_all(b"GET /e HTTP/1.1\r\nConnection: close\r\n\r\n").unwrap();
-        assert!(reply(&mut s).contains("Connection: close"));
+        assert!(reply(&mut s).contains("\r\nconnection: close\r\n"));
         assert_eq!(s.read(&mut [0]).unwrap(), 0, "closed");
     }
 
@@ -460,10 +261,24 @@ mod tests {
     fn headers_only_and_streams() {
         let addr = start();
         let got = ask(addr, "HEAD /a HTTP/1.1\r\nConnection: close\r\n\r\n");
-        assert!(got.starts_with("HTTP/1.1 200 OK\r\n") && got.contains("Content-Length: 3\r\n"), "{got}");
+        assert!(got.starts_with("HTTP/1.1 200 OK\r\n") && got.contains("content-length: 3\r\n"), "{got}");
         assert!(got.ends_with("\r\n\r\n"), "{got}");
-        let got = ask(addr, "GET /stream HTTP/1.1\r\n\r\n");
-        assert!(got.ends_with("\r\n\r\none two") && !got.contains("Content-Length"), "{got}");
+        let got = ask(addr, "GET /stream HTTP/1.1\r\nConnection: close\r\n\r\n");
+        assert!(got.contains("one two") && got.ends_with("\r\n0\r\n\r\n"), "{got}");
+    }
+
+    #[test]
+    fn a_stream_ends_when_the_listener_leaves() {
+        let mut s = open(start());
+        s.write_all(b"GET /endless HTTP/1.1\r\n\r\n").unwrap();
+        reply(&mut s);
+        assert_eq!(ENDED.load(Ordering::SeqCst), 0);
+        drop(s);
+        let until = Instant::now() + Duration::from_secs(5);
+        while ENDED.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < until, "still streaming");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -472,7 +287,8 @@ mod tests {
         for (request, status) in [
             ("nonsense\r\n\r\n".to_owned(), 400),
             ("DELETE /a HTTP/1.1\r\n\r\n".into(), 405),
-            ("POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n".into(), 411),
+            (format!("POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n186a0\r\n{}", "x".repeat(100_000)), 413),
+            ("POST /a HTTP/1.1\r\nContent-Length: 5\r\n\r\nhalf".into(), 408),
             ("POST /a HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nxx".into(), 400),
             ("POST /a HTTP/1.1\r\nContent-Length: -1\r\n\r\n".into(), 400),
             (format!("POST /a HTTP/1.1\r\nContent-Length: 100000\r\n\r\n{}", "x".repeat(100_000)), 413),
@@ -525,7 +341,7 @@ mod tests {
     fn a_crashed_reply_takes_nothing_else_down() {
         let addr = start();
         for _ in 0..MAX_CONNECTIONS * 2 {
-            assert_eq!(ask(addr, "GET /panic HTTP/1.1\r\n\r\n"), "");
+            assert!(ask(addr, "GET /panic HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 500 "));
         }
         let until = Instant::now() + Duration::from_secs(5);
         while !ask(addr, "GET /a HTTP/1.1\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 200") {

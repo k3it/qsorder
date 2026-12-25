@@ -8,6 +8,7 @@ repository = "https://github.com/k3it/qsorder"
 
 [dependencies]
 anyhow = "1.0.105"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 chrono = "0.4.46"
 clap = { version = "4.6.10", features = ["derive"] }
 cpal = "0.18.2"
@@ -15,7 +16,8 @@ dirs = "7.0.0"
 env_logger = "0.11.13"
 getrandom = "0.4.4"
 global-hotkey = { version = "0.11.0", optional = true }
-httparse = "1.10.1"
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 log = "0.4.35"
 md-5 = "0.11.0"
 mp3lame-encoder = "0.2.2" # LAME 3.100 (0.3 bundles an unreleased LAME 4.0 snapshot)
@@ -24,6 +26,11 @@ redb = "5.0.1"
 roxmltree = "0.21.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["net", "rt", "sync", "time"] }
+tokio-io-timeout = "1.2.1"
+tokio-util = { version = "0.7", features = ["io", "io-util"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7.1", features = ["fs"] }
 
 # HTTPS for uploads. Windows and macOS use the system's TLS and certificate store,
 # so security fixes come with OS updates; elsewhere rustls (aws-lc) with Mozilla's roots.

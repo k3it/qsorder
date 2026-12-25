@@ -250,7 +250,10 @@ fn a_player_can_seek_in_a_recording() {
     assert_eq!(get("bytes=0-"), part(206, "bytes 0-9/10", "0123456789"));
     assert_eq!(get("bytes=2-4"), part(206, "bytes 2-4/10", "234"));
     assert_eq!(get("bytes=-3"), part(206, "bytes 7-9/10", "789"));
-    assert_eq!(get("bytes=50-"), part(200, "", "0123456789"));
+    let past = s.agent.get(format!("{}/clip/{id}", s.url)).header("Range", "bytes=50-").call().unwrap();
+    assert_eq!(past.status().as_u16(), 416);
+    let whole = s.agent.get(format!("{}/clip/{id}", s.url)).call().unwrap();
+    assert_eq!((whole.status().as_u16(), &whole.headers()["Accept-Ranges"]), (200, &"bytes".parse().unwrap()));
     let r = s.agent.get(format!("{}/clip/{}", s.url, id + 1)).call().unwrap();
     assert_eq!(r.status().as_u16(), 404);
 }

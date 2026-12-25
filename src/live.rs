@@ -1,5 +1,5 @@
 //! Live listening for remote visitors: Opus encoded from the audio ring as it fills, in a WebM
-//! stream written straight to the listener's connection every 20 ms.
+//! stream sent to the listener every 20 ms.
 //!
 //! WebM rather than bare Opus packets because the page plays it with Media Source Extensions:
 //! browsers offer their Opus decoder to plain-HTTP pages only that way (WebCodecs needs HTTPS).
@@ -113,7 +113,7 @@ impl Live {
 
     /// Sends the stream to `out` until writing fails (the listener left), or the audio input
     /// stops or changes its rate (the page then reconnects).
-    pub fn run(mut self, out: &mut impl Write) -> io::Result<()> {
+    pub fn run(mut self, out: &mut (impl Write + ?Sized)) -> io::Result<()> {
         // The encoder's look-ahead, in the 48 kHz samples OpusHead counts.
         let pre_skip = (self.enc.get_look_ahead().unwrap_or(0) as u64 * 48000 / self.rate as u64) as u16;
         out.write_all(&webm::header(self.rate, self.channels as u8, pre_skip))?;
