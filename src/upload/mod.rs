@@ -23,7 +23,7 @@ use credentials::Credentials;
 use queue::{Content, Contents, Job, Queue, Scanned, Site, State};
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
@@ -33,11 +33,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// When this many files in a row fail, the trouble is not the files.
+const MANY: usize = 3;
+
 /// How long the uploader waits for things. Tests shorten all of it.
 #[derive(Clone, Debug)]
 pub struct Timing {
-    /// Waits after network errors, timeouts and server faults; the last one repeats.
+    /// Waits of all uploads while the site cannot be reached; the last one repeats.
     pub backoff: Vec<Duration>,
+    /// Waits of one file whose upload fails while the site can be reached.
+    pub file_backoff: Vec<Duration>,
     /// Longest sleep between looks at the settings and the queue.
     pub idle: Duration,
     /// How often to ask the site again while uploads are blocked (no uploads left, say).
@@ -66,6 +71,7 @@ impl Default for Timing {
         let min = |m: u64| Duration::from_secs(m * 60);
         Timing {
             backoff: vec![Duration::from_secs(30), min(1), min(2), min(5), min(10), min(15)],
+            file_backoff: vec![Duration::from_secs(30), min(2), min(10), min(60)],
             idle: Duration::from_secs(3),
             blocked_check: min(60),
             purchase_every: min(2),
@@ -127,11 +133,21 @@ struct Inner {
     paused: Option<(Instant, String)>,
     /// Step in `Timing::backoff`, and until when.
     backoff: Option<(usize, Instant)>,
+    /// Jobs that failed since an upload last worked, while the site could be reached. `MANY` of
+    /// them, and all uploads wait as if offline; then one goes at a time until one works.
+    failing: HashSet<u64>,
     last_error: Option<String>,
     purchase_until: Option<Instant>,
     /// When to ask `/v1/me` again because metering starts or a new year begins.
     switch_at: Option<Instant>,
     announced: bool,
+}
+
+impl Inner {
+    /// The site can be reached but does not take uploads.
+    fn all_fail(&self) -> bool {
+        self.failing.len() >= MANY
+    }
 }
 
 /// The sharing light in the GUI's top bar.
@@ -172,6 +188,8 @@ pub struct Status {
     pub paused_secs: Option<u64>,
     pub paused_code: Option<String>,
     pub retry_secs: Option<u64>,
+    /// Everything queued has failed before and waits for its next try.
+    pub rest_secs: Option<u64>,
     pub last_error: Option<String>,
     /// Whether uploads count against limits now, by the site's clock.
     pub metering_on: Option<bool>,
@@ -510,7 +528,8 @@ impl Uploader {
             return idle;
         }
         // Each stream sends one job and wakes this thread when it is done.
-        let streams = if self.engine.cfg().upload_max_kbps.is_some() { 1 } else { *lock(&self.at_once) };
+        let one = self.engine.cfg().upload_max_kbps.is_some() || lock(&self.st).all_fail();
+        let streams = if one { 1 } else { *lock(&self.at_once) };
         let mut workers = lock(&self.workers);
         workers.retain(|w| !w.is_finished());
         while self.in_flight.load(Ordering::SeqCst) < streams {
@@ -540,10 +559,39 @@ impl Uploader {
     /// try.
     fn not_sent(&self, mut job: Job, why: &str) {
         self.log(Level::Error, format!("upload: {} not sent: {why}", job.basename));
-        let wait = self.timing.backoff[self.timing.backoff.len() - 1];
-        job.next_attempt_at = Some(Utc::now().timestamp_millis() + wait.as_millis() as i64);
+        self.put_off(&mut job);
         if let Err(e) = self.queue.set(&job, State::Pending, Some(why.into())) {
             self.log(Level::Error, format!("upload: {e:#}"));
+        }
+    }
+
+    /// Gives a job that failed a wait of its own, longer each time.
+    fn put_off(&self, job: &mut Job) -> Duration {
+        let waits = &self.timing.file_backoff;
+        let wait = waits[(job.fails as usize).min(waits.len() - 1)].mul_f64(0.8 + 0.4 * unit());
+        job.fails += 1;
+        job.next_attempt_at = Some(Utc::now().timestamp_millis() + wait.as_millis() as i64);
+        wait
+    }
+
+    /// An upload failed, but the site can be reached: only this file waits, and the others go on.
+    /// Unless `MANY` in a row fail: then all of them wait.
+    fn file_failed(&self, job: &mut Job, why: &str) {
+        let wait = self.put_off(job);
+        let mut st = lock(&self.st);
+        st.failing.insert(job.id);
+        let all = st.all_fail();
+        drop(st);
+        let name = job.path.file_name().unwrap_or_default().to_string_lossy();
+        if all {
+            self.failed(Fail::Offline(why.into()));
+        } else if job.fails == 1 {
+            self.log(Level::Info, format!("{name} not uploaded yet ({why}), trying again in {}", span(wait)));
+        } else if job.fails == self.timing.file_backoff.len() as u32 {
+            let text = format!("{name} failed {} times ({why}): tried again now and then, the others go on", job.fails);
+            self.log(Level::Warn, text);
+        } else {
+            log::debug!("upload: {name} failed {} times ({why})", job.fails);
         }
     }
 
@@ -552,7 +600,7 @@ impl Uploader {
         let st = lock(&self.st);
         let Some(at) = st.me_at else { return true };
         st.me_wanted
-            || st.backoff.is_some() // probing a flaky link with a small request, not a file
+            || st.backoff.is_some_and(|(_, until)| at < until) // probing a flaky link with a small request, not a file
             || (st.blocked.is_some() && now >= at + self.timing.blocked_check)
             || (st.purchase_until.is_some_and(|u| now < u) && now >= at + self.timing.purchase_every)
             || st.switch_at.is_some_and(|t| now >= t)
@@ -561,7 +609,7 @@ impl Uploader {
     fn got_me(&self, me: Me) {
         let now = Instant::now();
         let mut st = lock(&self.st);
-        if st.backoff.take().is_some() {
+        if !st.all_fail() && st.backoff.take().is_some() {
             self.log(Level::Info, "upload: back online".into());
         }
         st.last_error = None;
@@ -625,7 +673,8 @@ impl Uploader {
                 let base = self.timing.backoff[step];
                 let wait = base.mul_f64(0.8 + 0.4 * unit());
                 if st.backoff.is_none() {
-                    self.log(Level::Warn, format!("upload: offline ({e}), retrying in {}", span(wait)));
+                    let what = if st.all_fail() { "all uploads fail" } else { "offline" };
+                    self.log(Level::Warn, format!("upload: {what} ({e}), retrying in {}", span(wait)));
                 } else {
                     log::debug!("upload: still offline ({e})");
                 }
@@ -730,7 +779,10 @@ impl Uploader {
             Ok(left) => {
                 set(&job, State::Done, None);
                 let mut st = lock(&self.st);
-                st.backoff = None;
+                if st.backoff.take().is_some() {
+                    self.log(Level::Info, "upload: uploads work again".into());
+                }
+                st.failing.clear();
                 st.last_error = None;
                 if let Some(l) = left {
                     let said = st.me.as_ref().is_some_and(|m| m.free_per_year.is_some());
@@ -768,16 +820,28 @@ impl Uploader {
                 self.log(Level::Warn, format!("{name} not uploaded: the site has a different file with this name"));
                 set(&job, State::Conflict, Some("conflict".into()));
             }
+            // The wait first, then the job back, with the wait as its retry time: no other stream
+            // may send it again in between.
+            Err(f @ (Fail::Offline(_) | Fail::Slow)) => {
+                let why = if let Fail::Offline(e) = f { e } else { f.to_string() };
+                // Whether the line is down, or only this upload does not work, a small request tells.
+                match client.me() {
+                    Ok(me) => {
+                        self.got_me(me);
+                        self.file_failed(&mut job, &why);
+                    }
+                    Err(f) => {
+                        self.failed(f);
+                        job.next_attempt_at = self.resume_ms();
+                    }
+                }
+                set(&job, State::Pending, Some(why));
+            }
             Err(f) => {
-                // The wait first, then the job back, with the wait as its retry time: no other
-                // stream may send it again in between.
-                let err = f.to_string();
-                self.failed(if f == Fail::Slow { Fail::Offline(err.clone()) } else { f });
-                job.next_attempt_at = self.resume_at().map(|t| {
-                    let ms = t.saturating_duration_since(Instant::now()).as_millis() as i64;
-                    Utc::now().timestamp_millis() + ms
-                });
-                set(&job, State::Pending, Some(err));
+                let why = f.to_string();
+                self.failed(f);
+                job.next_attempt_at = self.resume_ms();
+                set(&job, State::Pending, Some(why));
             }
         }
     }
@@ -797,10 +861,12 @@ impl Uploader {
         }
     }
 
-    /// When a backoff or a pause by the site ends.
-    fn resume_at(&self) -> Option<Instant> {
+    /// When a backoff or a pause by the site ends, Unix ms.
+    fn resume_ms(&self) -> Option<i64> {
         let st = lock(&self.st);
-        st.backoff.map(|(_, u)| u).into_iter().chain(st.paused.as_ref().map(|(u, _)| *u)).max()
+        let until = st.backoff.map(|(_, u)| u).into_iter().chain(st.paused.as_ref().map(|(u, _)| *u)).max()?;
+        let wait = until.saturating_duration_since(Instant::now());
+        Some(Utc::now().timestamp_millis() + wait.as_millis() as i64)
     }
 
     fn limits_of(&self, st: &Inner, now: Instant) -> (Option<String>, Option<String>) {
@@ -827,6 +893,7 @@ impl Uploader {
         let on = st.me.as_ref().map(|_| metering_on_st(&st, now));
         let paused = st.paused.as_ref().filter(|(u, _)| *u > now);
         let retry = st.backoff.map(|(_, u)| u.saturating_duration_since(now));
+        let rest = self.queue.rest(Utc::now());
         // The station's call: the last upload's, or the only one the site lists.
         let call = st.left.as_ref().map(|l| l.call.clone()).filter(|c| !c.is_empty()).or_else(|| {
             let mut calls = me.into_iter().flat_map(|m| m.free.keys());
@@ -862,7 +929,10 @@ impl Uploader {
                 format!("The site is busy, retrying in {}", span(*u - now))
             }
         } else if let Some(r) = retry {
-            format!("Offline, retrying in {}", span(r))
+            let what = if st.all_fail() { "The site takes no uploads now" } else { "Offline" };
+            format!("{what}, retrying in {}", span(r))
+        } else if let Some(r) = rest {
+            format!("{} queued, trying again in {}", thousands(c.pending as u64), span(r))
         } else if c.pending > 0 {
             format!("Uploading, {} queued", thousands(c.pending as u64))
         } else {
@@ -883,6 +953,7 @@ impl Uploader {
             paused_secs: paused.map(|(u, _)| (*u - now).as_secs()),
             paused_code: paused.map(|(_, c)| c.clone()),
             retry_secs: retry.map(|r| r.as_secs()),
+            rest_secs: rest.map(|r| r.as_secs()),
             last_error: st.last_error.clone(),
             metering_on: on,
             metering_starts_at: me.map(|m| m.metering.starts_at),

@@ -68,7 +68,11 @@ pub struct Job {
     /// A clip just recorded; `false` for older recordings (backfill), which go after live ones.
     pub live: bool,
     pub state: State,
+    /// Times the file did not arrive as sent.
     pub attempts: u32,
+    /// Times an upload failed though the site could be reached.
+    #[serde(default)]
+    pub fails: u32,
     /// Unix ms; not before this.
     pub next_attempt_at: Option<i64>,
     pub last_error: Option<String>,
@@ -365,6 +369,7 @@ impl Queue {
                     live: n.live,
                     state: State::Pending,
                     attempts: 0,
+                    fails: 0,
                     next_attempt_at: None,
                     last_error: None,
                     created_at: last_ms,
@@ -391,6 +396,16 @@ impl Queue {
         let live = mem.open.values().filter(due).filter(|j| j.live).max_by(order);
         let first = live.or_else(|| mem.open.values().filter(due).min_by(order));
         first.cloned()
+    }
+
+    /// With nothing going out and no job due: how long until one is.
+    pub fn rest(&self, now: DateTime<Utc>) -> Option<Duration> {
+        let mem = lock(&self.mem);
+        let wait = |j: &Job| match j.state {
+            State::Pending => j.next_attempt_at.map_or(0, |t| t - ms(now)),
+            _ => 0,
+        };
+        mem.open.values().map(wait).min().filter(|w| *w > 0).map(|w| Duration::from_millis(w as u64))
     }
 
     /// Takes the next job to send, marking it uploading, so no other stream takes it too.
@@ -564,7 +579,11 @@ mod tests {
         job.next_attempt_at = Some(ms(later + TimeDelta::minutes(5)));
         q.set(&job, State::Pending, Some("hash-mismatch".into())).unwrap();
         assert!(q.next(later).is_none());
+        assert_eq!(q.rest(later), Some(Duration::from_secs(300)));
         assert!(q.next(later + TimeDelta::minutes(5)).is_some());
+        assert_eq!(q.rest(later + TimeDelta::minutes(5)), None);
+        add("DUE", true, 5);
+        assert_eq!(q.rest(later), None);
     }
 
     #[test]

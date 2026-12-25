@@ -50,6 +50,7 @@ impl Station {
     fn uploader_timed(&self, streams: Option<usize>, change: impl Fn(&mut Timing)) -> Arc<Uploader> {
         let mut timing = Timing {
             backoff: vec![Duration::from_millis(50), Duration::from_millis(100)],
+            file_backoff: vec![Duration::from_millis(50), Duration::from_millis(100), Duration::from_millis(200)],
             idle: Duration::from_millis(20),
             blocked_check: Duration::from_millis(100),
             purchase_every: Duration::from_millis(50),
@@ -147,6 +148,53 @@ fn retries_after_a_server_error_probing_first() {
     assert!(puts[1].at - puts[0].at >= Duration::from_millis(40), "waited for the backoff");
     let probe = s.server.seen("me").into_iter().any(|m| m.at > puts[0].at && m.at < puts[1].at);
     assert!(probe, "a small request checks the link before the file is sent again");
+    u.stop();
+}
+
+#[test]
+fn one_file_that_always_fails_does_not_hold_up_the_others() {
+    let s = Station::new("bad-file");
+    s.server.state().broken = Some("bad".into());
+    let long = Duration::from_secs(1);
+    let u = s.uploader_timed(Some(1), |t| {
+        t.file_backoff = vec![Duration::from_millis(50), Duration::from_millis(50), long];
+        t.backoff = vec![long];
+    });
+    let bad = s.clip("BAD");
+    u.enqueue(&bad, true);
+    until("the third failure", || s.server.seen("put").len() == 3);
+    until("the wait", || status(&u).rest_secs.is_some());
+    assert!(status(&u).state.starts_with("1 queued, trying again in "), "{}", status(&u).state);
+    let more = ["A1", "B2", "C3", "D4"].map(|c| s.clip(c));
+    let start = Instant::now();
+    for c in &more {
+        u.enqueue(c, true);
+    }
+    until("the others", || more.iter().all(|c| done(&u, c)));
+    assert!(start.elapsed() < long / 2, "they wait for nothing: {:?}", start.elapsed());
+    assert_eq!(u.state_of(&bad), Some(State::Pending));
+    assert_eq!((s.log_has("offline"), s.log_has("BAD_de_K3IT")), (0, 2), "told at first and when it goes on");
+    s.server.state().broken = None;
+    until("the bad one", || done(&u, &bad));
+    assert_eq!(status(&u).state, "All uploaded");
+    u.stop();
+}
+
+#[test]
+fn when_every_upload_fails_all_of_them_wait() {
+    let s = Station::new("all-fail");
+    s.server.state().broken = Some("_de_".into());
+    let u = s.uploader_timed(Some(4), |t| t.backoff = vec![Duration::from_millis(400)]);
+    let clips: Vec<PathBuf> = (0..10).map(|n| s.clip(&format!("A{n}"))).collect();
+    u.backfill(&s.dir.join("TEST_2026")).unwrap();
+    until("the wait", || status(&u).retry_secs.is_some());
+    assert!(status(&u).state.starts_with("The site takes no uploads now, retrying in "));
+    until("three more tries", || s.server.seen("put").len() >= 6);
+    let at: Vec<Instant> = s.server.seen("put").iter().map(|p| p.at).collect();
+    assert!(at[5] - at[4] >= Duration::from_millis(300), "one at a time: {:?}", at[5] - at[4]);
+    s.server.state().broken = None;
+    until("the uploads", || clips.iter().all(|c| done(&u, c)));
+    assert_eq!((s.log_has("all uploads fail (HTTP 500 internal)"), s.log_has("uploads work again")), (1, 1));
     u.stop();
 }
 

@@ -68,6 +68,8 @@ pub struct State {
     pub left: Value,
     /// Wait this long before answering an upload.
     pub put_delay: Duration,
+    /// Uploads of files with this in their name fail with a server error.
+    pub broken: Option<String>,
     pub seen: Vec<Seen>,
     /// Valid keys; clear it to revoke them all.
     pub keys: HashSet<String>,
@@ -288,6 +290,9 @@ fn default_answer(
         "me" => Answer::new(200, s.me.clone()),
         "put" => {
             let name = path["/v1/recordings/".len()..].to_ascii_lowercase();
+            if s.broken.as_ref().is_some_and(|b| name.contains(b)) {
+                return Answer::error(500, "internal");
+            }
             let md5 = hex(body);
             let want_len: Option<usize> = headers.get("content-length").and_then(|l| l.parse().ok());
             if want_len != Some(body.len()) {

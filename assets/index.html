@@ -1057,7 +1057,7 @@ function showUpload(u, states) {
   $('up-detail').textContent = u?.limits_detail ? `· ${u.limits_detail}` : '';
   $('up-off').hidden = !!u;
   // Only a problem gets a line here: when all is well, the queue line says it.
-  const trouble = on && (u.blocked || u.paused_secs != null || u.retry_secs != null);
+  const trouble = on && (u.blocked || u.paused_secs != null || u.retry_secs != null || u.rest_secs != null);
   $('up-state').hidden = !trouble;
   $('up-state').textContent = trouble ? u.state : '';
   $('up-more').hidden = !u;

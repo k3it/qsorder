@@ -87,16 +87,19 @@ opt-in uploader to qsorder.hamradiomap.com.
 - The uploader thread is idle while `upload` is off (re-checked every few seconds, so no restart
   is needed). It creates the install key at the first clip, not before. Order: live clips newest
   first, then backlog oldest first. A stream claims its job (marked `uploading` under the queue's
-  lock), so no two streams send the same clip. A failed job gets the backoff's end as its retry
-  time, and failures in the same outage step the backoff once.
+  lock), so no two streams send the same clip.
 - The number of streams follows the line: one more after an upload that took less than 5 s while
   others wait, one less after one that took more than 12 s, half after one that ran out of time. An
   upload may take 30 s, plus the time its file needs at 4 kB/s.
 - Each answer is mapped by its `error` code only: success → `done`; refusals and 409 → final;
   hash/length mismatch → retried twice; 401, 403 `account-disabled` and 402 block the queue until
-  `/v1/me` shows the problem is gone; 429/503 wait for `Retry-After`; network errors, timeouts and
-  other 5xx back off the whole queue (30 s, 1, 2, 5, 10, then every 15 min, ±20 %). While backing
-  off, `/v1/me` probes the link instead of a file.
+  `/v1/me` shows the problem is gone; 429/503 wait for `Retry-After`.
+- After a network error, a timeout or another 5xx, `/v1/me` tells whether the site can be reached.
+  If not, the whole queue backs off (30 s, 1, 2, 5, 10, then every 15 min, ±20 %; failures in the
+  same outage are one step), and `/v1/me` probes the link before the next file. If it can be reached,
+  only that file waits (30 s, 2 min, 10 min, then hourly) and the others go on. When three files in
+  a row fail like that, it is not the files: the whole queue backs off, and then one file goes at a
+  time until one works.
 - `/v1/me` is asked at start, after connecting, every 2 min for 30 min after opening the buy page,
   hourly while blocked, and when metering starts or a UTC year begins. Those times use the
   server's clock (`server_time`), plus up to 10 random minutes so stations do not call at once.
