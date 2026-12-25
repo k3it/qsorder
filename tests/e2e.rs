@@ -69,7 +69,7 @@ fn records_qsos_from_udp() {
     let opts = Options { server: server.url.clone(), timing, ..Options::default() };
     let uploader = Uploader::spawn(Arc::clone(&engine), &dir.join("config.json"), opts).unwrap();
     let u = Arc::clone(&uploader);
-    engine.set_on_qso_clip(move |p| u.enqueue(p, true));
+    engine.set_on_qso_clip(move |news| u.on_clip(news));
 
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = sock.local_addr().unwrap();

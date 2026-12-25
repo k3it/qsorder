@@ -69,8 +69,14 @@ const RETRY: [u32; 5] = [2, 5, 10, 30, 60];
 const SECOND: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
 const MINUTE: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 60_000 });
 
-/// What is done with a QSO clip once it is written.
-type ClipHook = Box<dyn Fn(&Path) + Send + Sync>;
+/// News about a QSO clip, for the uploader.
+pub enum ClipNews<'a> {
+    /// It is written. `silent`: there is no sound in it.
+    Saved { path: &'a Path, silent: bool },
+}
+
+/// What is done about QSO clips.
+type ClipHook = Box<dyn Fn(ClipNews) + Send + Sync>;
 /// Shows an urgent message outside the GUI.
 type AlertHook = Box<dyn Fn(Alert, &str) + Send + Sync>;
 
@@ -132,7 +138,7 @@ pub struct Engine {
     hold: AtomicBool,
     paused: AtomicBool,
     continuous_running: AtomicBool,
-    /// Called with the path of each QSO clip once it is written (the uploader's queue).
+    /// Told about each QSO clip once it is written (the uploader).
     on_qso_clip: OnceLock<ClipHook>,
     /// Called with messages that must not wait until somebody looks at the GUI.
     on_alert: OnceLock<AlertHook>,
@@ -227,7 +233,7 @@ impl Engine {
 
     /// Sets what is done with each QSO clip once it is written. Hotkey and Snap clips and
     /// continuous recordings never reach it. Only the first call counts.
-    pub fn set_on_qso_clip(&self, f: impl Fn(&Path) + Send + Sync + 'static) {
+    pub fn set_on_qso_clip(&self, f: impl Fn(ClipNews) + Send + Sync + 'static) {
         self.on_qso_clip.set(Box::new(f)).ok();
     }
 
@@ -432,8 +438,8 @@ impl Engine {
                 let hook = qso.then(|| self.on_qso_clip.get()).flatten();
                 let file = hook.is_some().then(|| clip.path.clone());
                 self.log(level, text, Some(clip));
-                if let (Some(f), Some(file)) = (hook, file) {
-                    f(&file);
+                if let (Some(f), Some(path)) = (hook, &file) {
+                    f(ClipNews::Saved { path, silent });
                 }
             }
             Err(e) => self.alert(Alert::Clip, Level::Error, format!("FAILED {shown}: {e:#}")),
@@ -836,7 +842,10 @@ mod tests {
         let e = Engine::new(cfg, ring);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s = Arc::clone(&seen);
-        e.set_on_qso_clip(move |p: &Path| lock(&s).push(p.to_owned()));
+        e.set_on_qso_clip(move |ClipNews::Saved { path, silent }| {
+            assert!(!silent);
+            lock(&s).push(path.to_owned())
+        });
 
         e.on_packet(packet(now, "UT0UM").as_bytes(), now);
         e.on_packet(packet(now, "UT0UM").replace("1402547", "1402548").as_bytes(), now); // same call and second: `_2`
@@ -855,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_so2r_channel_is_flagged() {
+    fn a_dead_so2r_channel_is_silent() {
         let tmp = Tmp::new("so2r");
         let cfg = Config { pre: 1, post: 0, so2r: true, dir: tmp.0.clone(), ..Config::default() };
         let ring = Arc::new(Mutex::new(Ring::new(8000, 60)));
@@ -863,9 +872,16 @@ mod tests {
         // Radio 1's receiver is heard on the left; nothing is plugged into the right.
         lock(&ring).push((0..3 * 8000).map(|n| [((n % 20) * 1000) as i16, 0]), now);
         let e = Engine::new(cfg, ring);
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t = Arc::clone(&told);
+        e.set_on_qso_clip(move |ClipNews::Saved { path, silent }| {
+            lock(&t).push((path.file_name().unwrap().to_string_lossy()[..6].to_owned(), silent))
+        });
         e.on_packet(packet(now, "RADIO1").as_bytes(), now);
         e.on_packet(packet(now, "RADIO2").replace("<radionr>1", "<radionr>2").as_bytes(), now);
         settle(&e);
+        lock(&told).sort();
+        assert_eq!(*lock(&told), [("RADIO1".into(), false), ("RADIO2".into(), true)]);
         let saved = |call: &str| texts(&e).into_iter().find(|t| t.contains("saved") && t.contains(call)).unwrap();
         assert!(!saved("RADIO1").contains("SILENT"), "{}", saved("RADIO1"));
         assert!(saved("RADIO2").contains("SILENT? check the input device"), "{}", saved("RADIO2"));

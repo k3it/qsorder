@@ -54,6 +54,8 @@ pub struct Summary {
     pub skipped_other: usize,
     /// Empty, not the MP3 or WAV they are named, or refused by the site for their contents.
     pub damaged: usize,
+    /// Recorded without sound.
+    pub silent: usize,
 }
 
 impl std::fmt::Display for Summary {
@@ -67,6 +69,9 @@ impl std::fmt::Display for Summary {
         }
         if self.damaged > 0 {
             write!(f, ", {} skipped (empty or damaged)", thousands(self.damaged as u64))?;
+        }
+        if self.silent > 0 {
+            write!(f, ", {} skipped (silent)", thousands(self.silent as u64))?;
         }
         Ok(())
     }
@@ -291,6 +296,10 @@ impl Uploader {
                     sum.skipped_other += 1;
                     continue;
                 }
+                Some(Content::Silent) => {
+                    sum.silent += 1;
+                    continue;
+                }
                 _ => {}
             }
             let (call, qso_time) = names::qso_of(&basename).unwrap_or_default();
@@ -313,9 +322,9 @@ impl Uploader {
             let answer = self.check_paced(&items, progress)?;
             let now = now_ms();
             for (f, e) in batch.iter_mut() {
-                // Queued and refused for its contents while the site was being asked: that stays.
+                // Found to be of no use while the site was being asked: that stays.
                 let refused = |s: &Scanned| {
-                    matches!(s.content, Some(Content::Damaged | Content::TooLong))
+                    matches!(s.content, Some(Content::Damaged | Content::TooLong | Content::Silent))
                         && (s.size, s.modified) == (e.size, e.modified)
                 };
                 if let Some(s) = self.queue.scanned(&f.path).filter(refused) {
@@ -343,6 +352,7 @@ impl Uploader {
             match e.site {
                 _ if e.content == Some(Content::Damaged) => sum.damaged += 1,
                 _ if e.content == Some(Content::TooLong) => sum.skipped_other += 1,
+                _ if e.content == Some(Content::Silent) => sum.silent += 1,
                 Some(Site::Present) => sum.present += 1,
                 Some(Site::Invalid) => sum.skipped_name += 1,
                 _ => found.push(f),

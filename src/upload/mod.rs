@@ -14,7 +14,7 @@ pub mod queue;
 
 use crate::{
     crash,
-    engine::{Engine, Level, lock},
+    engine::{ClipNews, Engine, Level, lock},
 };
 use anyhow::Context;
 use chrono::{DateTime, Datelike, TimeZone, Utc};
@@ -417,6 +417,23 @@ impl Uploader {
         self.engine.log(level, text, None);
     }
 
+    /// Queues a clip just recorded, unless there is no sound in it.
+    pub fn on_clip(&self, news: ClipNews) {
+        let ClipNews::Saved { path, silent } = news;
+        if !silent {
+            return self.enqueue(path, true);
+        }
+        // Noted with uploads off too, so it is not found as an older recording later.
+        match std::path::absolute(path).and_then(|p| Ok((queue::read_file(&p)?, p))) {
+            Ok((file, p)) => self.pass_over(&p, &file, Content::Silent),
+            Err(e) => log::warn!("upload: reading {}: {e}", path.display()),
+        }
+        if self.engine.cfg().upload {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            self.log(Level::Info, format!("{name} not uploaded: it is silent"));
+        }
+    }
+
     /// Queues a clip, if uploads are on and its name and contents are ones the site takes.
     pub fn enqueue(&self, path: &Path, live: bool) {
         if !self.engine.cfg().upload {
@@ -742,7 +759,7 @@ impl Uploader {
         }
         // Queued by an older version, or damaged since.
         if let Err(skip) = names::audio_check(&job.path, &file.head) {
-            self.remember_refused(&job.path, &file, Content::Damaged);
+            self.pass_over(&job.path, &file, Content::Damaged);
             // With the hash of the file as it is, so it can be queued again once repaired.
             (job.md5, job.size) = (file.md5, file.size);
             set(&job, State::Rejected, Some(skip.to_string()));
@@ -809,9 +826,9 @@ impl Uploader {
                 // Before the job is finished: from then on a scan looks at the file again.
                 match code.as_str() {
                     "bad-magic" | "ext-magic-mismatch" | "too-small" => {
-                        self.remember_refused(&job.path, &file, Content::Damaged)
+                        self.pass_over(&job.path, &file, Content::Damaged)
                     }
-                    "too-large" => self.remember_refused(&job.path, &file, Content::TooLong),
+                    "too-large" => self.pass_over(&job.path, &file, Content::TooLong),
                     _ => {}
                 }
                 set(&job, State::Rejected, Some(code));
@@ -847,7 +864,7 @@ impl Uploader {
     }
 
     /// Keeps scans from counting a file as missing from the site while it stays as it is.
-    fn remember_refused(&self, path: &Path, file: &Contents, content: Content) {
+    fn pass_over(&self, path: &Path, file: &Contents, content: Content) {
         let entry = Scanned {
             size: file.size,
             modified: file.modified,

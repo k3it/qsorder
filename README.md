@@ -160,9 +160,10 @@ light in the top bar), or start with `--upload`.
 **What is shared, and what never is.** Each QSO clip is public as soon as it is uploaded: anyone
 can find it by the DX callsign, the station you worked. A search for your own callsign does not
 list your recordings. Hotkey and Snap buffer clips and continuous recordings never leave
-your computer. Clips whose names have characters the site does not accept are skipped and logged:
-`+`, `&` and accented letters, for example, which can come from an N1MM contest name. Spaces and
-apostrophes in the contest name are fine.
+your computer. Silent clips, which usually mean a wrong input device, stay there too. Clips whose
+names have characters the site does not accept are skipped and logged: `+`, `&` and accented letters, for
+example, which can come from an N1MM contest name. Spaces and apostrophes in the contest name are
+fine.
 qsorder never moves or deletes your recordings.
 
 **Free and paid uploads.** Every callsign gets a number of free uploads each year. They count

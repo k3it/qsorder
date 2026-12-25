@@ -117,6 +117,8 @@ pub enum Content {
     Damaged,
     /// Refused by the site as too large.
     TooLong,
+    /// No sound in it, as found when it was recorded.
+    Silent,
 }
 
 /// The site's answer about a file.

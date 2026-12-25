@@ -143,7 +143,7 @@ pub fn start(
     let uploader = match Uploader::spawn(Arc::clone(&engine), &store.file, opts) {
         Ok(u) => {
             let hook = Arc::clone(&u);
-            engine.set_on_qso_clip(move |path| hook.enqueue(path, true));
+            engine.set_on_qso_clip(move |news| hook.on_clip(news));
             Some(u)
         }
         Err(e) => {

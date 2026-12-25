@@ -65,8 +65,10 @@ opt-in uploader to qsorder.hamradiomap.com.
   allows for a closed console.
 
 ## Upload
-- `Engine` calls a hook with the final path of each written QSO clip (`_2` names included).
-  Hotkey/Snap clips and continuous files never reach it. `upload::names::upload_check` is a second
+- `Engine` tells the uploader about each written QSO clip (`ClipNews`), with its final path (`_2`
+  names included). Hotkey/Snap clips and continuous files never reach it. A clip that peaks below
+  -60 dBFS is silent: it is not queued, and `scans` remembers it as `content: silent`, so it does not
+  come back as an older recording. `upload::names::upload_check` is a second
   filter: the `<call>_de_<mycall>_…_<band>MHz.mp3` shape, not `HOTKEY`, not under `AUDIO_<year>/`,
   and only `[a-z0-9._-]` once lower-cased (the server's rule; other names cannot be uploaded). The
   band may have a decimal comma (`3,5MHz`: N1MM on a PC with such settings), and the contest may have

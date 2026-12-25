@@ -4,7 +4,7 @@ mod support;
 
 use qsorder::{
     config::Config,
-    engine::Engine,
+    engine::{ClipNews, Engine},
     ring::Ring,
     upload::{
         Blocked, Light, Options, Status, Timing, Uploader,
@@ -830,6 +830,36 @@ fn damaged_live_clips_are_not_queued() {
         assert_eq!(u.state_of(&p), None, "{name}");
         assert_eq!(s.log_has(&format!("{name} not uploaded: empty or not a real MP3/WAV file")), 1);
     }
+    u.stop();
+}
+
+#[test]
+fn silent_clips_are_not_uploaded() {
+    let s = Station::new("silent");
+    let u = s.uploader();
+    until("the scan at start", || status(&u).older.done);
+    let saved = |call: &str, silent| {
+        let path = s.write("CQWW_2025", &clip_name(call), format!("ID3 {call}").as_bytes());
+        u.on_clip(ClipNews::Saved { path: &path, silent });
+        path
+    };
+    let quiet = saved("QUIET", true);
+    let good = saved("GOOD", false);
+    until("the other one", || done(&u, &good));
+    assert_eq!((u.state_of(&quiet), s.log_has("QUIET_de_K3IT")), (None, 1), "told once");
+
+    // Nor later, as an older recording, also if uploads were off then.
+    let mut cfg = s.engine.cfg();
+    cfg.upload = false;
+    s.engine.set_cfg(cfg.clone());
+    saved("HUSH", true);
+    assert_eq!(s.log_has("HUSH_de_K3IT"), 0);
+    cfg.upload = true;
+    s.engine.set_cfg(cfg);
+    assert_eq!(scan(&u, true).missing, 0);
+    let sum = u.backfill(&s.dir.join("rec")).unwrap();
+    assert_eq!((sum.queued, sum.present, sum.silent), (0, 1, 2), "{sum}");
+    assert_eq!(s.server.seen("put").len(), 1);
     u.stop();
 }
 
