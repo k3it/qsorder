@@ -17,6 +17,7 @@ opt-in uploader to qsorder.hamradiomap.com.
 | Web server | our own (`src/http.rs`, on std and `httparse`): a thread per connection, at most 100 for this computer and 100 for others; limits on the size and the time of a request, and on the time a client takes nothing; goes on after an accept error | it runs in the recorder's process and may face the internet, so a flood, a stalled client or a lack of file handles must not stop the recording or lock out the local GUI |
 | Live listening | `src/live.rs`: Opus (libopus via `opusic-c`, 24/32 kbps, 20 ms) in a WebM stream written straight to the socket; the page plays it with Media Source Extensions, which work on plain HTTP (WebCodecs needs HTTPS); about 0.3 s behind; 10 listeners at most; ends after 5 s without audio, so that a listener who left is noticed | any current browser plays it, and a slow link is enough |
 | Bugs | a panic unwinds and is caught at the edge of each part (`src/crash.rs`): the listener, the audio input, the continuous recording, the uploader and the GUI start again; a clip, a request or an upload fails alone. A hook writes it to `qsorder-errors.txt` next to the settings | one bad index must not end a contest recording, and the desktop app has no console to show it |
+| Settings | JSON in the user's settings folder, read value by value: one that cannot be used goes back to its default, and the old file is kept as `config.json.bad`. A file that cannot be read is never overwritten. Saved through a temporary file | a typo or a half-written file must not cost the input device and the output folder just before a contest |
 | Hotkey | `global-hotkey` (default feature); Windows thread with its own message loop, Linux X11; not macOS | macOS needs the main-thread run loop |
 | CLI | `clap` derive, same short flags as 2.x where meaning is unchanged | migration is easy for users |
 | Release | static C runtime on Windows; universal (arm64 + x86_64) macOS binary | runs without the VC++ redistributable, and on Intel Macs |
@@ -61,7 +62,9 @@ opt-in uploader to qsorder.hamradiomap.com.
 - Readers copy out of the ring with plain slice copies, and clips do so a couple of seconds at a
   time, so the capture callback never waits long for the lock.
 - Continuous recording is a second reader of the same ring, using its own cursor. It writes
-  hourly files. If it falls behind by more than the ring length, the gap is logged.
+  hourly files. If it falls behind by more than the ring length, the gap is logged. After a failure
+  (a full disk, say) it tries again after 2, 5, 10 and 30 s, then every minute, with the audio that the
+  ring still holds, and says so once.
 - Two clips in the same second (two hotkey presses) get separate files: the second gets `_2`.
 
 ## Corrections in the log
@@ -221,5 +224,5 @@ timestamp so audio matches the log the way N1MM's own recorder does. Caveat: in 
 station clocks must be synced (N1MM's time sync or NTP).
 
 ## Later
-Tauri app: signing, updater, MSIX for the Microsoft Store; hotkey on macOS;
-disk-space warning.
+Ideas from the last review are in [LATER.md](LATER.md). Besides those: Tauri app: signing, updater,
+MSIX for the Microsoft Store; hotkey on macOS; disk-space warning.

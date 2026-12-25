@@ -53,7 +53,7 @@ override them for that run.
 | `-d, --delay` | 20 | seconds after the QSO |
 | `-i, --device` | system default | input index or part of its name |
 | `-q, --query-inputs` | — | list input devices and exit |
-| `-R, --sample-rate` | 11025 | MP3 sample rate (32 kbps CBR); [higher is not better](#sample-rate) |
+| `-R, --sample-rate` | 11025 | MP3 sample rate (32 kbps CBR); [higher is not better](#sampling-rate) |
 | `-S, --so2r` | off | radio 1 = left channel, radio 2 = right channel |
 | `-s / -r` | all | only this network station / radio number |
 | `-C, --continuous` | off | also record hourly files in `AUDIO_<year>/` |
@@ -120,8 +120,9 @@ the post-roll are then saved with the audio captured so far, and the hourly file
 properly. Set `--gui-port 0` to turn the GUI off.
 
 - The main view: a waterfall of the input (time runs left to right, pitch bottom to top,
-  up to half the sampling rate rate).  This is mostly a for monitoring the recording level but sometimes CW can be read by eye, the input device, **Snap buffer**,
-  a player for this session's recordings, and the log. Recordings that look silent are flagged.
+  up to half the sampling rate), the input device, **Snap buffer**, a player for this session's
+  recordings, and the log. The waterfall is mostly for monitoring the recording level, but sometimes
+  CW can be read by eye. Recordings that look silent are flagged.
 - The light beside the UDP port in the top bar shows whether the logger is heard: gray while nothing
   has come, blue when N1MM is heard but there was no QSO yet, green when QSOs come in (dark green
   after half an hour without one), and red when the port cannot be used. Hold the mouse over it to see
@@ -135,9 +136,13 @@ properly. Set `--gui-port 0` to turn the GUI off.
   or stopped, with how many QSOs this PC has shared.
 
 Settings are saved in `%APPDATA%\qsorder\config.json` on Windows, `~/.config/qsorder/config.json` on
-Linux and `~/Library/Application Support/qsorder/config.json` on macOS. If a part of qsorder fails
-because of a bug, that part starts again and the recording goes on; `qsorder-errors.txt` next to the
-settings says what happened. Please send it along with a bug report.
+Linux and `~/Library/Application Support/qsorder/config.json` on macOS. A
+value in it that cannot be used goes back to its default, and a damaged file means defaults for
+all. The log says so, and the old file is kept as `config.json.bad`.
+
+If a part of qsorder fails because of a bug, that part starts again and the recording goes on;
+`qsorder-errors.txt` next to the settings says what happened. Please send it along with a bug
+report.
 
 ### Remote listening
 
