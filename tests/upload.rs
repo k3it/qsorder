@@ -486,6 +486,25 @@ fn older_recordings_wait_while_qsos_are_logged() {
 }
 
 #[test]
+fn a_scan_pauses_while_qsos_are_logged() {
+    let s = Station::new("scan-pause");
+    let quiet = Duration::from_millis(700);
+    s.write("CQWW_2025", &clip_name("OLD"), b"ID3 an older one");
+    // The site lets it wait a second, and QSOs are logged meanwhile.
+    s.server.script("check", [Answer::error(429, "rate-limited").header("retry-after", "1")]);
+    let u = s.uploader_timed(Some(4), |t| t.contest = quiet * 2);
+    until("the first question", || s.server.seen("check").len() == 1);
+    log_qso(&s);
+    let start = Instant::now();
+    until("the pause", || status(&u).older.waiting);
+    until("the end", || status(&u).older.done);
+    assert!(start.elapsed() >= quiet * 2, "{:?}", start.elapsed());
+    let o = status(&u).older;
+    assert_eq!((o.missing, o.waiting, o.scanning), (1, false, false));
+    u.stop();
+}
+
+#[test]
 fn the_backlog_goes_out_on_several_streams_unless_capped() {
     let s = Station::new("streams");
     let delay = Duration::from_millis(300);

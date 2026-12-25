@@ -323,7 +323,7 @@ impl Gui {
                 let patch = json!({ "upload": true, "upload_consent": Utc::now().to_rfc3339() });
                 self.apply(patch.as_object().expect("an object")).map_err(bad)?;
                 u.poke();
-                u.start_scan(false).ok(); // unless one is running
+                u.start_scan(false).ok();
                 Ok(json!(u.status()))
             }
             "disable" => {
@@ -385,7 +385,11 @@ impl Gui {
         let old = self.engine.cfg();
         let new = self.store.update(patch)?;
         let device = (new.device != old.device).then(|| new.device.clone());
+        let folders = (&new.dir, &new.upload_folders) != (&old.dir, &old.upload_folders);
         self.engine.set_cfg(new);
+        if folders && let Some(u) = &self.uploader {
+            u.start_scan(false).ok(); // not with uploads off
+        }
         if let Some(d) = device {
             self.capture.tx.send(Msg::Select(d)).ok();
         }

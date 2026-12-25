@@ -1238,9 +1238,10 @@ function showFolders() {
 
 async function setFolders(dirs) {
   upMsg();
+  const added = dirs.length > (config.upload_folders ?? []).length;
   try {
-    await save({ upload_folders: dirs });
-    await uploadAction('rescan');
+    await save({ upload_folders: dirs }); // qsorder looks again by itself, but not during a contest
+    if (added) await uploadAction('rescan');
   } catch (err) {
     upMsg(err.message, true);
   }
@@ -1258,6 +1259,7 @@ function showOlder(u, on) {
   const o = u.older ?? {}, plural = n => n === 1 ? 'recording is' : 'recordings are';
   let text = '';
   if (!on) text = 'Turn uploads on to look for older QSO recordings.';
+  else if (o.waiting) text = 'qsorder looks for previous QSO recordings when you stop logging QSOs. Rescan looks now.';
   else if (o.scanning) text = `Looking for previous QSO recordings: ${o.progress ?? ''}…`;
   else if (o.error) text = `Could not finish looking: ${o.error}`;
   else if (o.done && o.missing) {
@@ -1283,7 +1285,7 @@ function showOlder(u, on) {
   }
   $('up-queue-older').hidden = !(on && o.done && o.missing && !o.scanning);
   $('up-contact').hidden = !(on && o.contact_needed && o.missing && !o.scanning);
-  $('up-rescan').disabled = !on || !!o.scanning;
+  $('up-rescan').disabled = !on || !!(o.scanning && !o.waiting);
   $('up-queue-older').dataset.over = o.over ?? 0;
 }
 

@@ -18,7 +18,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use support::fake_server::FakeServer;
+use support::fake_server::{Answer, FakeServer};
 
 struct Setup {
     dir: PathBuf,
@@ -265,4 +265,63 @@ fn no_update_notice_in_a_copy_that_does_not_look() {
     assert_eq!(s.status()["update"], Value::Null);
     let info: Value = serde_json::from_str(&s.get("/api/config")).unwrap();
     assert_eq!((&info["updates"], &info["config"]["check_updates"]), (&json!(false), &json!(true)));
+}
+
+/// An older recording in `folder` of the test's directory.
+fn older_clip(s: &Setup, folder: &str, call: &str) {
+    let dir = s.dir.join(folder).join("TEST_2025");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{call}_de_K3IT_TEST_CW_20251215_101010Z_14MHz.mp3")), format!("ID3{call:9999}"))
+        .unwrap();
+}
+
+#[test]
+fn turning_uploads_on_in_a_contest_does_not_look_for_older_recordings_yet() {
+    let s = setup("contest");
+    older_clip(&s, "rec", "W1AW");
+    let now = chrono::Utc::now();
+    let stamp = now.format("%Y-%m-%d %H:%M:%S").to_string();
+    s.engine.on_packet(include_str!("udp-test-packet.xml").replace("2016-04-15 02:47:45", &stamp).as_bytes(), now);
+    assert_eq!(s.post("/api/upload/enable", json!({})).0, 200);
+    let older = || s.status()["upload"]["older"].clone();
+    until("the wait", || older()["waiting"] == true);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!((&older()["waiting"], &older()["done"]), (&json!(true), &json!(false)));
+    assert!(s.server.seen("check").is_empty());
+    assert_eq!(s.post("/api/upload/queue-older", json!({})).0, 400);
+
+    // Whoever asks for it gets it at once.
+    assert_eq!(s.post("/api/upload/rescan", json!({})).0, 200);
+    until("the scan", || older()["done"] == true);
+    let o = older();
+    assert_eq!((&o["missing"], &o["waiting"], &o["scanning"]), (&json!(1), &json!(false), &json!(false)));
+}
+
+#[test]
+fn a_removed_folder_is_not_looked_through_any_more() {
+    let s = setup("removed-folder");
+    older_clip(&s, "rec", "W1AW");
+    older_clip(&s, "more", "K1EL");
+    // The first question to the site keeps the scan busy for a minute.
+    let busy = || s.server.script("check", [Answer::error(429, "rate-limited").header("retry-after", "60")]);
+    let folders = |f: Value| assert_eq!(s.post("/api/config", json!({ "upload_folders": f })).0, 200);
+    let older = || s.status()["upload"]["older"].clone();
+    let stuck = || older()["progress"].as_str().is_some_and(|p| p.starts_with("The site asked to wait"));
+    folders(json!([s.dir.join("more")]));
+    busy();
+    s.post("/api/upload/enable", json!({}));
+    until("the first scan", stuck);
+    folders(json!([]));
+    until("the next scan", || older()["done"] == true);
+    assert_eq!((&older()["missing"], &older()["calls"]), (&json!(1), &json!({ "K3IT": 1 })));
+    let asked: Value = serde_json::from_slice(&s.server.seen("check").last().unwrap().body).unwrap();
+    assert_eq!(asked["items"].as_array().unwrap().len(), 1, "{asked}");
+
+    // Turning uploads off stops it too.
+    busy();
+    s.post("/api/upload/rescan", json!({}));
+    until("the third scan", stuck);
+    s.post("/api/upload/disable", json!({}));
+    until("the end", || older()["scanning"] == false);
+    assert_eq!((&older()["done"], &older()["error"]), (&json!(false), &Value::Null));
 }

@@ -27,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -255,6 +255,8 @@ pub struct Uploader {
     workers: Mutex<Vec<JoinHandle<()>>>,
     backfilling: AtomicBool,
     older: Mutex<backfill::Older>,
+    /// Number of the last scan for older recordings that was started; earlier ones stop.
+    scan_no: AtomicU64,
     /// When the site was last asked about older recordings.
     last_check: Mutex<Option<Instant>>,
 }
@@ -400,6 +402,7 @@ impl Uploader {
             workers: Mutex::new(vec![]),
             backfilling: AtomicBool::new(false),
             older: Mutex::default(),
+            scan_no: AtomicU64::new(0),
             last_check: Mutex::new(None),
         });
         let u = Arc::clone(&me);
@@ -1206,7 +1209,8 @@ impl Uploader {
         if !dir.is_dir() {
             return Err(format!("{} is not a folder.", dir.display()));
         }
-        self.search(true, move |me| {
+        let wanted = |me: &Self| !me.stop.load(Ordering::SeqCst);
+        self.search(wanted, move |me| {
             if let Err(e) = me.backfill(&dir) {
                 me.log(Level::Error, format!("backfill: {e:#}"));
             }

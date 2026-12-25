@@ -157,6 +157,9 @@ opt-in uploader to qsorder.hamradiomap.com.
   means the site has a copy with the same name and MD5, whoever uploaded it; the scan still
   never marks a job `done` from it. Nothing is queued
   until the user clicks Upload them; `--upload-backfill` scans one folder and queues at once.
+- A scan that the user did not ask for (at start, uploads turned on, a folder removed) waits while QSOs
+  are being logged, also in the middle. There is one scan at a time: a new one stops the one before and
+  drops what that found, and so do other folders and turning uploads off. Hashes are kept.
 - Empty and damaged files are counted apart, never sent to the check (its answers are matched by
   name, so a bad copy would hide a good one) and kept in `scans` as `invalid` with
   `content: damaged`, so they are read once. A PUT refused with `bad-magic`,
