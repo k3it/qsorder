@@ -12,9 +12,9 @@ use crate::{
 use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io::ErrorKind,
-    net::UdpSocket,
+    net::{IpAddr, Ipv4Addr, UdpSocket},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
@@ -163,6 +163,7 @@ pub struct Engine {
     alerts: Mutex<Alerts>,
     /// When the last QSO came that was recorded.
     last_qso: Mutex<Option<Instant>>,
+    senders: Mutex<Senders>,
     heard: Mutex<Heard>,
     clocks: Mutex<Clocks>,
 }
@@ -174,6 +175,43 @@ struct Clips {
     last_id: u64,
     /// When quitting: no new ones, and those waiting are saved at once with the audio so far.
     closed: bool,
+}
+
+/// Which computers sent the QSOs that were recorded since qsorder started. The logger's packets carry no
+/// password, and a correction renames recordings here and on the site: only the computer that sent
+/// a QSO may correct it, or this one, which is always `LOCALHOST` here.
+#[derive(Default)]
+struct Senders {
+    /// Sent the first one. It may also correct QSOs of earlier sessions.
+    first: Option<IpAddr>,
+    /// By call and time.
+    of: HashMap<(String, DateTime<Utc>), IpAddr>,
+    /// When the log last told about a correction from another one.
+    refused: Option<Instant>,
+}
+
+impl Senders {
+    fn sent(&mut self, c: &Contact, from: IpAddr) {
+        self.first.get_or_insert(from);
+        self.of.entry((c.call.clone(), c.time)).or_insert(from);
+    }
+
+    /// Whether `from` may make this correction. If so, it may correct the QSO again.
+    fn may(&mut self, fix: &Correction, from: IpAddr) -> bool {
+        let sender = self.of.get(&(fix.old_call.clone(), fix.old_time)).copied();
+        let may = from == Ipv4Addr::LOCALHOST || sender.or(self.first) == Some(from);
+        if may && let Some(sender) = sender {
+            self.of.entry((fix.contact.call.clone(), fix.contact.time)).or_insert(sender);
+        }
+        may
+    }
+}
+
+/// `LOCALHOST` for any address of this computer. N1MM may send to its own network address, or to all
+/// computers of the network.
+fn sender(ip: IpAddr) -> IpAddr {
+    let own = ip.is_loopback() || !ip.is_unspecified() && !ip.is_multicast() && UdpSocket::bind((ip, 0)).is_ok();
+    if own { Ipv4Addr::LOCALHOST.into() } else { ip }
 }
 
 /// The hourly file of the continuous recording.
@@ -238,6 +276,7 @@ impl Engine {
             on_alert: OnceLock::new(),
             alerts: Mutex::default(),
             last_qso: Mutex::default(),
+            senders: Mutex::default(),
             heard: Mutex::default(),
             clocks: Mutex::default(),
         })
@@ -370,22 +409,27 @@ impl Engine {
         lock(&self.events).iter().find(|e| e.id == id)?.clip.as_ref().map(|c| c.path.clone())
     }
 
-    /// Handles one UDP datagram from the logger.
+    /// Handles one UDP datagram from a logger on this computer.
     pub fn on_packet(self: &Arc<Self>, data: &[u8], now: DateTime<Utc>) {
+        self.on_packet_from(data, Ipv4Addr::LOCALHOST.into(), now);
+    }
+
+    /// Handles one UDP datagram from the logger on the computer with the address `from`.
+    pub fn on_packet_from(self: &Arc<Self>, data: &[u8], from: IpAddr, now: DateTime<Utc>) {
         let text = String::from_utf8_lossy(data);
         let packet = n1mm::read(&text, now);
         if let Some(p) = &packet {
             lock(&self.heard).packet(p, Instant::now());
         }
         match packet {
-            Some(Packet::New(c)) if lock(&self.dedup).is_new(data) => self.on_contact(c, now),
+            Some(Packet::New(c)) if lock(&self.dedup).is_new(data) => self.on_contact(c, sender(from), now),
             // The same one twice does no harm, and a QSO may be changed back and forth.
-            Some(Packet::Corrected(c)) => self.on_correction(c),
+            Some(Packet::Corrected(c)) => self.on_correction(c, sender(from)),
             _ => log::debug!("ignored packet: {text}"),
         }
     }
 
-    fn on_contact(self: &Arc<Self>, c: Contact, now: DateTime<Utc>) {
+    fn on_contact(self: &Arc<Self>, c: Contact, from: IpAddr, now: DateTime<Utc>) {
         let cfg = self.cfg();
         let what = format!("{} {} {}", c.call, c.band, c.mode);
         let age = (now - c.time).num_seconds();
@@ -409,6 +453,7 @@ impl Engine {
             };
             self.log(Level::Info, format!("QSO {what}"), None);
             *lock(&self.last_qso) = Some(Instant::now());
+            lock(&self.senders).sent(&c, from);
             let end = c.time + TimeDelta::seconds(cfg.post as i64);
             let start = c.time - TimeDelta::seconds(cfg.pre as i64);
             self.clip(start, end, c, ch, true);
@@ -541,7 +586,19 @@ impl Engine {
 
     /// Handles an edit in the log. A recording that is not written yet gets the right name from the
     /// start.
-    fn on_correction(self: &Arc<Self>, fix: Correction) {
+    fn on_correction(self: &Arc<Self>, fix: Correction, from: IpAddr) {
+        let mut senders = lock(&self.senders);
+        if !senders.may(&fix, from) {
+            // Once a minute: anybody on the network could fill the log.
+            if senders.refused.is_none_or(|t| t.elapsed() > SECOND * 60) {
+                senders.refused = Some(Instant::now());
+                drop(senders);
+                let text = "ignored: that is not the computer that sent the QSO";
+                self.log(Level::Warn, format!("correction of {} from {from} {text}", fix.old_call), None);
+            }
+            return;
+        }
+        drop(senders);
         let mut clips = lock(&self.clips);
         let Some(c) = clips.waiting.values_mut().find(|c| fix.is_about(c)) else {
             drop(clips);
@@ -764,8 +821,8 @@ impl Engine {
         sock.set_read_timeout(Some(Duration::from_millis(500))).ok();
         let mut buf = vec![0u8; 65536];
         while port.is_none_or(|p| p == lock(&self.cfg).port) {
-            match sock.recv(&mut buf) {
-                Ok(n) => self.on_packet(&buf[..n], Utc::now()),
+            match sock.recv_from(&mut buf) {
+                Ok((n, from)) => self.on_packet_from(&buf[..n], from.ip(), Utc::now()),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
                 Err(e) => log::warn!("udp: {e}"),
             }
@@ -1175,6 +1232,65 @@ mod tests {
         assert!(e.qso_clips().iter().all(|(_, p)| p.is_file()));
         let log = texts(&e);
         assert!(log.iter().any(|t| t == "QSO W1AY 14 CW: corrected in the log, was W1AX"), "{log:?}");
+    }
+
+    #[test]
+    fn only_the_logger_corrects_its_qsos() {
+        let tmp = Tmp::new("corrected-by");
+        let now = Utc::now();
+        let e = quick_engine(&tmp, now);
+        let [logger, second, other]: [IpAddr; 3] = ["192.0.2.1", "192.0.2.2", "192.0.2.3"].map(|a| a.parse().unwrap());
+        let calls = |e: &Engine| -> Vec<String> {
+            let mut c: Vec<_> = lock(&e.events).iter().filter_map(|e| Some(e.clip.as_ref()?.call.clone())).collect();
+            c.sort();
+            c
+        };
+        let fix = |from: IpAddr, was: &str, is: &str| {
+            e.on_packet_from(edit((now, was), (now, is)).as_bytes(), from, now);
+            corrected(&e);
+        };
+        e.on_packet_from(packet(now, "W1AW").as_bytes(), logger, now);
+        e.on_packet_from(packet(now, "G4XYZ").as_bytes(), second, now);
+        // Making up QSOs does not help, not even the same one.
+        e.on_packet_from(packet(now, "N0CALL").as_bytes(), other, now);
+        e.on_packet_from(packet(now, "W1AW").replace("1402547", "1402548").as_bytes(), other, now);
+        settle(&e);
+        std::fs::remove_file(
+            e.qso_clips().iter().rfind(|(_, p)| p.to_string_lossy().contains("W1AW")).unwrap().1.clone(),
+        )
+        .unwrap();
+        fix(other, "W1AW", "W1AX");
+        fix(other, "G4XYZ", "G4XYA");
+        fix(second, "W1AW", "W1AX");
+        fix("0.0.0.0".parse().unwrap(), "W1AW", "W1AX");
+        assert_eq!(calls(&e), ["G4XYZ", "N0CALL", "W1AW", "W1AW"], "{:?}", texts(&e));
+        assert_eq!(texts(&e).iter().filter(|t| t.contains("ignored: that is not")).count(), 1, "{:?}", texts(&e));
+
+        fix(logger, "W1AW", "W1AX");
+        fix(logger, "W1AX", "W1AY");
+        fix(second, "G4XYZ", "G4XYA");
+        fix(Ipv4Addr::LOCALHOST.into(), "G4XYA", "G4XYB");
+        assert_eq!(calls(&e), ["G4XYB", "N0CALL", "W1AW", "W1AY"], "{:?}", texts(&e));
+
+        // Of an earlier session: only the first one that sends QSOs now.
+        let e = quick_engine(&tmp, now);
+        let year = tmp.0.join(format!("OKOMDX_DX_{}", now.year()));
+        let has = |call: &str| {
+            std::fs::read_dir(&year).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().starts_with(call))
+        };
+        let fix = |from: IpAddr| {
+            e.on_packet_from(edit((now, "W1AY"), (now, "W1AZ")).as_bytes(), from, now);
+            corrected(&e);
+        };
+        fix(logger);
+        assert!(has("W1AY"), "it has not sent any yet");
+        e.on_packet_from(packet(now, "K1EL").as_bytes(), logger, now);
+        e.on_packet_from(packet(now, "K1EM").as_bytes(), other, now);
+        settle(&e);
+        fix(other);
+        assert!(has("W1AY"));
+        fix(logger);
+        assert!(!has("W1AY") && has("W1AZ"), "{:?}", texts(&e));
     }
 
     #[test]

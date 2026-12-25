@@ -75,6 +75,9 @@ opt-in uploader to qsorder.hamradiomap.com.
   right name from the start. The audio stays the span around the time first logged.
 - A clip on disk is found by its name: `<oldcall>_de_<mycall>_…_<oldtimestamp>Z_…`, among this session's
   clips, else in the contest's folder. It is renamed only if there is exactly one.
+- The packets carry no password, and a correction can also remove a copy from the site. So it counts only
+  from the address that sent the QSO, or from this computer. For QSOs of earlier sessions, it is the
+  address that sent the first QSO of this one. The log tells about others, once a minute at most.
 - One thread does the renaming, in the order of the edits: a QSO may be corrected more than once, and
   a rescored log may send thousands. Exit waits for it.
 - A renamed MP3 also gets new tags, if it has ours. LAME makes the tag block, and the MP3 frames after
@@ -141,6 +144,7 @@ opt-in uploader to qsorder.hamradiomap.com.
 - `credentials.json` (mode 0600 on Unix) holds the key. The key is never part of `Config` or
   `/api/status`, which remote viewers can read. A test server (`--upload-server`) gets its own key
   file and queue (`credentials-<host>.json`, `upload-queue-<host>.redb`).
+- The debug log never goes below the level "debug", whatever `RUST_LOG` says: `ureq` would write the key.
 - The GUI's sharing light (`Status::light`: off, on, live, quiet, waiting, stopped; live dims to
   quiet 30 min after the site last answered, and the site is never asked just for the light) and the shared count
   are all remote viewers get of the upload status.

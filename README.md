@@ -83,6 +83,10 @@ The audio stays as it is. If the recording was uploaded, it goes to the site aga
 name, and then the copy with the old name is removed there. Deleting a QSO from the log does not delete
 its recording.
 
+Corrections count only if they come from the computer that sent the QSO, or from the one that qsorder
+runs on. If N1MM runs on another computer, recordings from before qsorder was started can be corrected once it
+has sent a new QSO.
+
 ### Sampling rate
 
 Keep the default 11025 Hz. It records audio up to 5.5 kHz, while the filters usually pass 3 kHz or
