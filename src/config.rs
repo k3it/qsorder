@@ -22,6 +22,8 @@ const MAX_ROLL: u32 = 600;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Shown in the titles, to tell several copies of qsorder apart. Read at startup only.
+    pub name: String,
     /// Seconds of audio kept before the QSO timestamp.
     pub pre: u32,
     /// Seconds of audio kept after the QSO timestamp (the delay before writing).
@@ -90,6 +92,7 @@ pub fn default_dir() -> PathBuf {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            name: String::new(),
             pre: 25,
             post: 20,
             device: None,
@@ -116,6 +119,11 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The title of this copy's windows. The name comes first: taskbars cut off the end.
+    pub fn title(&self) -> String {
+        if self.name.is_empty() { "qsorder".into() } else { format!("{} - qsorder", self.name) }
+    }
+
     /// Ring length: the whole clip plus slack for late timers.
     pub fn buffer_secs(&self) -> u32 {
         self.pre + self.post + 10
@@ -136,7 +144,7 @@ impl Config {
 
     /// Whether going from `self` to `new` needs an app restart.
     pub fn needs_restart(&self, new: &Config) -> bool {
-        let startup = |c: &Config| (c.hot_key, c.gui_port, c.gui_lan, c.debug, c.remote_new_key);
+        let startup = |c: &Config| (c.name.clone(), c.hot_key, c.gui_port, c.gui_lan, c.debug, c.remote_new_key);
         startup(self) != startup(new)
     }
 
@@ -323,6 +331,10 @@ mod tests {
         let (s, _) = Store::load(file.clone(), Map::new());
         let c = s.effective().unwrap();
         assert_eq!((c.pre, c.post, c.station), (25, 5, None));
+        assert_eq!(
+            (c.title(), Config { name: "Radio 1".into(), ..c }.title()),
+            ("qsorder".into(), "Radio 1 - qsorder".into())
+        );
 
         std::fs::write(&file, "{ nope").unwrap();
         let (s, warn) = Store::load(file.clone(), Map::new());

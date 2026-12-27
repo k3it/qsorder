@@ -165,6 +165,7 @@ impl Gui {
                     "lan": self.started.gui_lan,
                     "remote": remote,
                     "host": self.host,
+                    "name": self.started.name,
                     "device": *lock(&self.capture.device),
                     "level_db": level_db,
                     "logger": self.engine.logger(),

@@ -42,7 +42,7 @@ fn setup(name: &str) -> Setup {
     std::fs::remove_dir_all(&dir).ok();
     let file = dir.join("config.json");
     let (store, _) = Store::load(file.clone(), Map::new());
-    let patch = json!({ "dir": dir.join("rec"), "remote_key": "remotekey123" });
+    let patch = json!({ "dir": dir.join("rec"), "remote_key": "remotekey123", "name": "Radio 1" });
     store.update(patch.as_object().unwrap()).unwrap();
     let engine = Engine::new(store.effective().unwrap(), Arc::new(Mutex::new(Ring::new(8000, 60))));
     let server = FakeServer::start();
@@ -204,6 +204,8 @@ fn other_computers_cannot_act() {
     // They may watch: the sharing light and the count, nothing about the account.
     assert_eq!(s.remote("/api/status")["upload"], json!({ "enabled": false, "light": "off", "shared": 0 }));
     assert_eq!(s.status()["upload"]["light"], "off", "this computer sees it all");
+    // Which copy it is, if there are several.
+    assert_eq!((&s.status()["name"], &s.remote("/api/status")["name"]), (&json!("Radio 1"), &json!("Radio 1")));
     assert!(s.status()["upload"]["limits"].is_null());
     assert!(s.server.state().seen.is_empty(), "nothing reached the site");
 }

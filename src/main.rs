@@ -17,6 +17,9 @@ use std::{path::PathBuf, sync::Arc, thread, time::Duration};
 #[derive(Parser)]
 #[command(version)]
 struct Args {
+    /// Name of this copy, shown in the window title and the GUI, to tell several copies apart.
+    #[arg(long)]
+    name: Option<String>,
     /// Seconds recorded after the QSO is logged (also the wait before saving) [default: 20].
     #[arg(short, long)]
     delay: Option<u32>,
@@ -91,6 +94,7 @@ impl Args {
     fn overrides(&self) -> Map<String, Value> {
         let flag = |on: bool| on.then_some(Value::Bool(true));
         let all = [
+            ("name", self.name.clone().map(Value::from)),
             ("post", self.delay.map(Value::from)),
             ("pre", self.pre.map(Value::from)),
             ("device", self.device.clone().map(Value::from)),
@@ -140,6 +144,10 @@ fn run(a: Args) -> Result<()> {
     }
     let c = store.effective()?;
     let debug_log = app::init_log(&store, c.debug);
+    #[cfg(windows)]
+    if !c.name.is_empty() {
+        set_console_title(&c.title());
+    }
 
     // First run: keep the folder found now (N1MM's, or Documents), even if N1MM moves later.
     let mut notes = vec![];
@@ -184,6 +192,13 @@ fn run(a: Args) -> Result<()> {
     loop {
         thread::park();
     }
+}
+
+#[cfg(windows)]
+fn set_console_title(title: &str) {
+    let text: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    // SAFETY: the text ends with a zero and outlives the call.
+    unsafe { windows_sys::Win32::System::Console::SetConsoleTitleW(text.as_ptr()) };
 }
 
 /// The UDP port is taken, most likely by another qsorder. Asks on the console whether to run

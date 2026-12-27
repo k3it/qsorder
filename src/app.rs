@@ -113,6 +113,9 @@ pub fn start(
         format!("  output     {}", std::path::absolute(&c.dir)?.display()),
         format!("  UDP port   {}", c.port),
     ];
+    if !c.name.is_empty() {
+        s.push(format!("  name       {}", c.name));
+    }
     if c.so2r {
         s.push("  SO2R       radio 1 = left, radio 2 = right".into());
     }

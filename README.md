@@ -62,7 +62,8 @@ override them for that run.
 | `-p, --path` | see below | output directory: on first run, N1MM's `QsoRecording` folder (in `Documents\N1MM Logger+`) if N1MM+ is installed, otherwise `Documents\qsorder`; saved, change it in Config |
 | `--gui-port` | 8873 | web GUI at http://127.0.0.1:8873 (next free port if taken; `0` disables it) |
 | `--gui-lan` | off | let other computers open the GUI with the secret link, to watch and listen (see [Remote listening](#remote-listening)) |
-| `--config` | per user | settings file; use separate files to run several copies |
+| `--config` | per user | settings file; to run several copies, give each one a folder of its own (see [Two radios on separate inputs](#two-radios-on-separate-inputs)) |
+| `--name` | — | name of this copy, shown in the window title, the browser tab and the top bar |
 | `-D, --debug` | off | write a debug log to `qsorder-debug-log.txt`, next to the settings file |
 | `--upload` | off | upload each QSO clip to qsorder.hamradiomap.com (see [Upload](#upload-to-qsorderhamradiomapcom)) |
 | `--upload-max-kbps` | no cap | cap the upload speed, for shared links |
@@ -132,7 +133,7 @@ properly. Set `--gui-port 0` to turn the GUI off.
   after half an hour without one), and red when the port cannot be used. Hold the mouse over it to see
   what to check.
 - **Config** (the gear in the top bar): every setting. Most apply as soon as they are saved; the
-  hotkey, GUI port, remote access and debug log need a restart, which the GUI offers. It waits for
+  name, hotkey, GUI port, remote access and debug log need a restart, which the GUI offers. It waits for
   unfinished clips first; a QSO logged meanwhile is saved with the audio recorded by then.
 - **Share QSOs** (the sharing light in the top bar): [uploading](#upload-to-qsorderhamradiomapcom)
   on and off, uploads left, the account and older recordings. The light shows whether sharing is
@@ -325,6 +326,28 @@ Give each networked station its own UDP port (Station 0 → 12060, Station 1 →
 qsorder with the matching `--port`, or run one port and filter with `--station-nr` / `--radio-nr`.
 Contacts that a networked N1MM computer passes on from another station (`IsOriginal` false) are
 skipped, so each qsorder records only QSOs logged on its own computer.
+
+### Two radios on separate inputs
+
+`--so2r` needs both radios on one stereo input. If each radio has an input of its own, as with a
+FlexRadio (DAX RX 1, DAX RX 2), run two copies of qsorder, each with its own settings folder, UDP port
+and name:
+
+```
+qsorder --name "Radio 1" --config C:\qsorder\r1\config.json -i "DAX RX 1" -r 1 -P 12060 --gui-port 8873 -k O
+qsorder --name "Radio 2" --config C:\qsorder\r2\config.json -i "DAX RX 2" -r 2 -P 12061 --gui-port 8874 -k P
+```
+
+In N1MM, send contacts to both: `127.0.0.1:12060 127.0.0.1:12061`.
+
+The **desktop app** takes only `--config`; the rest is set in the Config window of each copy. Make two
+shortcuts to it, and add `--config C:\qsorder\r1\config.json` to the target of one and
+`--config C:\qsorder\r2\config.json` to the other. Set up one copy at a time, and exit it before you
+start the other: while a copy has port 12060, another one that is not set up yet cannot save a port of
+its own.
+
+With **Continuous**, also give each copy its own output folder: the names of the hourly files do not
+tell which copy made them.
 
 ## Building from source
 

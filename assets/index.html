@@ -238,7 +238,7 @@ systemDark.onchange = applyTheme;
 <header class="warpcenter">
   <h1 class="brand">
     <img src="/qsorder-mark.png" alt="">
-    Qsorder
+    Qsorder <span id="name"></span>
   </h1>
   <span id="remote" hidden></span>
   <span id="conn" class="dim" role="status"></span>
@@ -787,7 +787,8 @@ async function pollStatus() {
         $('remote').hidden = !s.remote;
         $('remote').textContent = `REMOTE VIEW of ${host} · listen only`;
         $('remote').title = 'Watching and listening from another computer. Recording, settings and exit work only on the recording computer.';
-        document.title = s.remote ? `Qsorder · remote: ${host}` : 'Qsorder';
+        $('name').textContent = s.name && `· ${s.name}`;
+        document.title = [s.name, 'Qsorder', s.remote && `remote: ${host}`].filter(Boolean).join(' · ');
         if (!s.remote) await loadInputs();
         await loadConfig();
         continue;
@@ -866,6 +867,7 @@ const GROUPS = {
   ],
   'Files': [{ name: 'dir', label: 'Output folder', type: 'text', browse: true }],
   'Application': [
+    { name: 'name', label: 'Name', type: 'text', maxLength: 24, hint: 'Shown in the titles, to tell several copies apart.', restart: true },
     { name: 'hot_key', label: 'Hotkey', type: 'text', prefix: 'Ctrl+Alt+', maxLength: 1, restart: true },
     { ...num('gui_port', 'GUI port', '', '', 65535), restart: true },
     { name: 'gui_lan', label: 'Remote access', type: 'checkbox', hint: '', restart: true },

@@ -3222,6 +3222,7 @@ name = "qsorder-app"
 version = "4.2.0"
 dependencies = [
  "anyhow",
+ "clap",
  "log",
  "qsorder",
  "rfd",
