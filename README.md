@@ -308,9 +308,13 @@ still set to that, change it in Config. See also the
 ### Sharing the port with other programs
 
 qsorder opens the UDP port with `SO_REUSEADDR`, so another program can listen on the same port if it
-does so too. For both to get every contact, N1MM must send to a broadcast address, for example
-`192.168.1.255:12060` when the computer's address is 192.168.1.x. What is sent to `127.0.0.1` reaches
-only one of them.
+does so too.
+
+**N1MM's destination matters.** Both programs get every contact only if N1MM sends to a broadcast
+address, for example `192.168.1.255:12060` when the computer's address is 192.168.1.x. With
+`127.0.0.1`, only one of them gets each packet, and qsorder shows no error if it is the one missing
+out. Its QSOs are not recorded, and the only sign is the light beside the UDP port: it never turns
+green, or stops being green half an hour after the last QSO that qsorder got.
 
 If the other program does not share the port, give each one its own, with a space between them:
 `127.0.0.1:12060 127.0.0.1:12061`.
