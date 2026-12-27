@@ -29,9 +29,11 @@ pub fn open(port: u16) -> io::Result<Port> {
 
 /// Fails if another qsorder has `port`: opening a shared port does not tell. The system lets go of
 /// the lock when the program ends, however it ends.
+/// Not opened to append: Windows does not lock such a file.
 fn lock(port: u16) -> io::Result<Option<File>> {
     let file = std::env::temp_dir().join(format!("qsorder-udp-{port}.lock"));
-    let locked = File::options().create(true).append(true).open(&file).map(|f| (f.try_lock(), f));
+    let locked =
+        File::options().read(true).write(true).create(true).truncate(false).open(&file).map(|f| (f.try_lock(), f));
     match locked {
         Ok((Ok(()), f)) => Ok(Some(f)),
         Ok((Err(TryLockError::WouldBlock), _)) => Err(io::ErrorKind::AddrInUse.into()),
