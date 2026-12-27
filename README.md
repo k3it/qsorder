@@ -180,6 +180,8 @@ To work on the GUI without a radio: `cargo run --example gui_demo`.
 
 If the UDP port is already taken at startup (usually by another qsorder), qsorder asks whether to
 run on the next free port for this run, or to exit. N1MM must then also send contacts to that port.
+Other programs can use the same port as qsorder, see
+[Sharing the port with other programs](#sharing-the-port-with-other-programs).
 
 ## Upload to qsorder.hamradiomap.com
 
@@ -302,6 +304,16 @@ log window, recordings must be in `…\Documents\N1MM Logger+\QsoRecording`, whi
 output folder when N1MM+ is installed. Early 4.x betas used `Contest Recordings` instead: if yours is
 still set to that, change it in Config. See also the
 [N1MM third-party software notes](https://n1mmwp.hamdocs.com/appendices/third-party-software/#qsorder-by-vasily-k3it).
+
+### Sharing the port with other programs
+
+qsorder opens the UDP port with `SO_REUSEADDR`, so another program can listen on the same port if it
+does so too. For both to get every contact, N1MM must send to a broadcast address, for example
+`192.168.1.255:12060` when the computer's address is 192.168.1.x. What is sent to `127.0.0.1` reaches
+only one of them.
+
+If the other program does not share the port, give each one its own, with a space between them:
+`127.0.0.1:12060 127.0.0.1:12061`.
 
 ### Multi-station setups
 

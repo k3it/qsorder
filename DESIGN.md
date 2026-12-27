@@ -198,6 +198,7 @@ src/app.rs      startup shared by the CLI and the desktop app
 src-tauri/      desktop app: window, tray, first-start folder and port dialogs, installers
 src/ring.rs     frame ring + clock anchor
 src/n1mm.rs     packet + timestamp parsing
+src/udp.rs      the logger's UDP port: shared with other programs, but not with another qsorder
 src/logger.rs   the light that shows whether the logger is heard
 src/clock.rs    whether the clocks of the logger, this PC and the internet agree
 src/audio.rs    cpal capture, device listing, reconnect

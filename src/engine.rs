@@ -8,6 +8,7 @@ use crate::{
     logger::{self, Heard},
     n1mm::{self, Contact, Correction, Dedup, Packet},
     ring::{Frame, Ring, peak_db},
+    udp,
 };
 use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::Serialize;
@@ -795,18 +796,20 @@ impl Engine {
         let mut failed = None;
         loop {
             let port = self.cfg().port;
-            match UdpSocket::bind(("0.0.0.0", port)) {
-                Ok(sock) => {
+            match udp::open(port) {
+                Ok(open) => {
                     lock(&self.heard).port(port, true);
                     if failed.take().is_some() {
                         self.log(Level::Info, format!("listening on UDP port {port}"), None);
                     }
-                    self.listen(&sock, Some(port));
+                    self.listen(&open.sock, Some(port));
                 }
                 Err(e) => {
                     lock(&self.heard).port(port, false);
                     if failed != Some(port) {
-                        let text = format!("UDP port {port}: {e} (is another qsorder or N1MM plugin running?)");
+                        let text = format!(
+                            "UDP port {port}: {e} (is another qsorder running, or a program that does not share the port?)"
+                        );
                         self.alert(Alert::Port, Level::Error, text);
                         failed = Some(port);
                     }

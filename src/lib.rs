@@ -15,6 +15,7 @@ pub mod live;
 pub mod logger;
 pub mod n1mm;
 pub mod ring;
+pub mod udp;
 pub mod update;
 pub mod upload;
 pub mod waterfall;

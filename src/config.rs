@@ -1,13 +1,13 @@
 //! Settings: defaults, overlaid by the config file, overlaid by command-line flags.
 
-use crate::files;
+use crate::{files, udp};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     fs::File,
     io::Write,
-    net::{TcpListener, UdpSocket},
+    net::TcpListener,
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -216,7 +216,7 @@ impl Store {
         new.validate()?;
         std::fs::create_dir_all(&new.dir).with_context(|| format!("output folder {}", new.dir.display()))?;
         if new.port != old.port {
-            UdpSocket::bind(("0.0.0.0", new.port)).with_context(|| format!("UDP port {}", new.port))?;
+            udp::open(new.port).with_context(|| format!("UDP port {}", new.port))?;
         }
         if new.gui_port != old.gui_port {
             TcpListener::bind(("127.0.0.1", new.gui_port)).with_context(|| format!("GUI port {}", new.gui_port))?;

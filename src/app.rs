@@ -7,6 +7,7 @@ use crate::{
     engine::{Alert, Engine, Level, lock},
     hotkey,
     ring::Ring,
+    udp,
     update::Updates,
     upload::{self, Uploader},
     web::{self, Gui},
@@ -204,7 +205,10 @@ pub fn start(
         dir?;
         opened?;
         if !udp_port_free(c.port) {
-            bail!("UDP port {} is in use (another qsorder or N1MM plugin?), pick another with -P", c.port);
+            bail!(
+                "UDP port {} is in use (by another qsorder, or a program that does not share it?), pick another with -P",
+                c.port
+            );
         }
     }
     let e = Arc::clone(&engine);
@@ -242,15 +246,14 @@ fn input_notice(engine: &Engine, n: audio::Notice) {
     engine.alert(about, level, text);
 }
 
-/// True if nothing else listens on this UDP port. Binding is exclusive here: std sets no
-/// SO_REUSEADDR, so a second qsorder (or an N1MM plugin) on the port makes the bind fail.
+/// True if this UDP port can be used: no other qsorder has it, and no program that does not share it.
 pub fn udp_port_free(port: u16) -> bool {
-    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
+    udp::open(port).is_ok()
 }
 
-/// The first free UDP port after `port`, trying the next 20.
+/// The first UDP port after `port` that no program has, shared or not, trying the next 20.
 pub fn next_free_udp(port: u16) -> Option<u16> {
-    (port.checked_add(1)?..=port.saturating_add(20)).find(|&p| udp_port_free(p))
+    (port.checked_add(1)?..=port.saturating_add(20)).find(|&p| UdpSocket::bind((Ipv4Addr::UNSPECIFIED, p)).is_ok())
 }
 
 /// Like `udp_port_free`, but after a restart gives the previous process a few seconds to let go.
