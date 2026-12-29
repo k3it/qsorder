@@ -471,7 +471,7 @@ fn backfill_needs_uploads_on_and_keeps_live_clips_first() {
 #[test]
 fn older_recordings_wait_while_qsos_are_logged() {
     let s = Station::new("contest");
-    let quiet = Duration::from_millis(700);
+    let quiet = Duration::from_secs(2); // long enough to see the wait on a slow machine
     let u = s.uploader_timed(Some(4), |t| t.contest = quiet);
     until("the scan at start", || status(&u).older.done);
     log_qso(&s);
@@ -512,7 +512,7 @@ fn a_scan_pauses_while_qsos_are_logged() {
 #[test]
 fn the_backlog_goes_out_on_several_streams_unless_capped() {
     let s = Station::new("streams");
-    let delay = Duration::from_millis(300);
+    let delay = Duration::from_secs(1); // half of it is for a slow machine to start four
     s.server.state().put_delay = delay;
     let u = s.uploader_with(Some(4));
     let clips: Vec<PathBuf> = ["A1", "B2", "C3", "D4", "E5", "F6", "G7", "H8"].iter().map(|c| s.clip(c)).collect();
@@ -1173,7 +1173,10 @@ fn spaces_and_apostrophes_in_the_contest_go_out_as_they_are() {
 
 /// Makes a recording full or condensed, so that it has other audio.
 fn recut(u: &Uploader, path: &Path, how: &str) {
-    std::fs::write(path, format!("ID3 {how} {}", path.display())).unwrap();
+    // As qsorder does it: there is a whole file at any time.
+    let part = path.with_extension("part");
+    std::fs::write(&part, format!("ID3 {how} {}", path.display())).unwrap();
+    qsorder::files::rename(&part, path).unwrap();
     u.on_clip(ClipNews::Changed { path });
 }
 
@@ -1433,7 +1436,8 @@ fn recordings_changed_from_the_command_line() {
 #[test]
 fn a_recording_changed_and_corrected() {
     let s = Station::new("recut-corrected");
-    let u = s.uploader();
+    // A clip that gets shorter just when it is sent keeps its stream waiting for an answer.
+    let u = s.uploader_timed(Some(4), |t| t.answer = Duration::from_secs(2));
     let clips = ["W1AW", "G3AAA"].map(|c| s.clip(c));
     for c in &clips {
         u.enqueue(c, true);
@@ -1451,6 +1455,7 @@ fn a_recording_changed_and_corrected() {
     s.server.state().broken = None;
     until("both", || [&fixed, &right].iter().all(|c| done(&u, c) && on_site(&s, c) == Some(md5(c))));
     until("only these", || s.server.files().len() == 2);
+    until("an empty queue", || status(&u).queued == 0);
     let st = status(&u);
     assert_eq!((st.shared, st.queued, st.conflict, st.rejected), (2, 0, 0, 0));
     u.stop();

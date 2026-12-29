@@ -329,7 +329,7 @@ Notifications also tell about recordings that are silent or could not be saved, 
 not match the PC clock, and when the logger's port is taken, but not again and again. On first
 start it asks where to save recordings, and the same port check is a dialog. The installers are
 NSIS/MSI on Windows, .dmg on macOS, and .deb/AppImage on Linux. CI builds them for every pull
-request, and attaches them to each release.
+request (but the .dmg only after the merge), and attaches them to each release.
 
 ```
 cargo install tauri-cli --version "^2" --locked

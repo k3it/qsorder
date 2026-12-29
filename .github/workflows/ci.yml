@@ -10,12 +10,23 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels the run of the one before. Runs on master and of tags all finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Pull requests use an Intel Mac: GitHub is often short of Apple Silicon ones (macos-latest), and
+        # their jobs then wait, or are cancelled. It is slow, so it only checks and tests. Master and
+        # releases stay on Apple Silicon, and build there.
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -34,16 +45,18 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
-      - run: cargo build --release --locked
+      - run: cargo test --locked --no-fail-fast # one run shows all that fails
+      - if: matrix.os != 'macos-26-intel'
+        run: cargo build --release --locked
       - name: Universal macOS binary (Apple Silicon and Intel)
-        if: runner.os == 'macOS'
+        if: matrix.os == 'macos-latest'
         run: |
           cargo build --release --locked --target x86_64-apple-darwin
           lipo -create -output qsorder-universal target/release/qsorder target/x86_64-apple-darwin/release/qsorder
           mv qsorder-universal target/release/qsorder
           lipo -info target/release/qsorder
-      - uses: actions/upload-artifact@v4
+      - if: matrix.os != 'macos-26-intel'
+        uses: actions/upload-artifact@v4
         with:
           name: qsorder-${{ runner.os }}
           path: target/release/qsorder${{ runner.os == 'Windows' && '.exe' || '' }}
@@ -53,8 +66,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # ubuntu-22.04: an older glibc, so the AppImage runs on more distributions.
-        os: [windows-latest, macos-latest, ubuntu-22.04]
+        os:
+          - windows-latest
+          - ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }} # as above
+          - ubuntu-22.04 # an older glibc, so the AppImage runs on more distributions
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -76,6 +91,7 @@ jobs:
           sudo apt-get install -y libasound2-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
             librsvg2-dev libxdo-dev libssl-dev file
       - name: Tauri CLI
+        if: matrix.os != 'macos-26-intel'
         run: cargo install tauri-cli --version "^2" --locked
       - name: Check
         working-directory: src-tauri
@@ -83,6 +99,7 @@ jobs:
           cargo fmt --check
           cargo clippy --locked -- -D warnings
       - name: Build installers
+        if: matrix.os != 'macos-26-intel'
         working-directory: src-tauri
         run: cargo tauri build
       # Not signed and not attached to releases: it is uploaded to Partner Center, which signs it.
@@ -102,6 +119,7 @@ jobs:
           path: src-tauri/target/release/msix/*.msix
           if-no-files-found: error
       - name: Sizes
+        if: matrix.os != 'macos-26-intel'
         shell: bash
         run: |
           {
@@ -114,7 +132,8 @@ jobs:
               -exec ls -l {} \;
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - if: matrix.os != 'macos-26-intel'
+        uses: actions/upload-artifact@v4
         with:
           name: qsorder-app-${{ runner.os }}
           path: |
