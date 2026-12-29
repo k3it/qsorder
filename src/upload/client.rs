@@ -601,6 +601,24 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_is_gone_or_shorter_is_looked_at_again() {
+        let dir = std::env::temp_dir().join(format!("qsorder-put-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mp3");
+        let job = json!({ "path": path, "basename": "a.mp3", "size": 1000, "live": true, "state": "pending",
+            "attempts": 0, "created_at": 0, "updated_at": 0 });
+        let job: Job = serde_json::from_value(job).unwrap();
+        // It takes connections, and never answers.
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::new(agent(), &format!("http://{}", site.local_addr().unwrap()), "key");
+        let again = Err(Fail::Mismatch("length-mismatch".into()));
+        assert_eq!(client.put(&job, None, Duration::from_secs(5)), again, "gone");
+        std::fs::write(&path, "ID3 shorter").unwrap();
+        assert_eq!(client.put(&job, None, Duration::from_secs(5)), again, "shorter");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn throttle_paces_the_body() {
         let mut r = Throttled { inner: &[7u8; 3000][..], bytes_per_sec: 10_000, sent: 0, start: Instant::now() };
         let mut out = Vec::new();
