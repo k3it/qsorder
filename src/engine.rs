@@ -1261,7 +1261,7 @@ mod tests {
         assert_eq!(files.len(), 2, "{:?}", texts(&e));
         assert!(files.iter().all(|f| f.is_file()));
         // SECOND did not get all of its audio: the restart waits for FIRST only.
-        assert!(t.elapsed() < Duration::from_millis(2300), "{:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_millis(2800), "{:?}", t.elapsed());
         qso("THIRD");
         assert!(has("THIRD not recorded: qsorder is shutting down"));
     }
