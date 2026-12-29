@@ -24,12 +24,16 @@ pub struct Columns {
     pub next: u64,
     pub bins: usize,
     pub bin_hz: f32,
-    /// `bins` bytes per column, lowest frequency first, in 0.5 dB steps from -120 dBFS.
+    /// For each column, `bins` bytes for each of the `picks`: lowest frequency first, in 0.5 dB
+    /// steps from -120 dBFS.
     pub data: Vec<u8>,
 }
 
-/// Columns `from..` up to now, for 0 to `max_hz`.
-pub fn columns(ring: &Mutex<Ring>, from: u64, max_hz: f32, pick: fn(&Frame) -> f32) -> Columns {
+/// What a spectrum is made of: one channel, or a mix.
+pub type Pick = fn(&Frame) -> f32;
+
+/// Columns `from..` up to now, for 0 to `max_hz`, with a spectrum for each of `picks`.
+pub fn columns(ring: &Mutex<Ring>, from: u64, max_hz: f32, picks: &[Pick]) -> Columns {
     let (frames, rate, first, next, hop, win) = {
         let ring = lock(ring);
         let rate = ring.rate();
@@ -53,19 +57,21 @@ pub fn columns(ring: &Mutex<Ring>, from: u64, max_hz: f32, pick: fn(&Frame) -> f
     let scale = 2.0 / window.iter().sum::<f32>() / 32768.0; // full-scale sine = 0 dB
     let twiddles: Vec<(f32, f32)> = (0..n / 2).map(|i| (-TAU * i as f32 / n as f32).sin_cos()).collect();
 
-    let mut data = Vec::with_capacity((next - first) as usize * bins);
+    let mut data = Vec::with_capacity((next - first) as usize * bins * picks.len());
     let mut x = vec![(0.0, 0.0); n];
     for col in 0..(next - first) as usize {
         let block = &frames[col * hop..][..win];
-        x.fill((0.0, 0.0));
-        for ((x, f), w) in x.iter_mut().zip(block).zip(&window) {
-            x.0 = pick(f) * w * scale;
+        for pick in picks {
+            x.fill((0.0, 0.0));
+            for ((x, f), w) in x.iter_mut().zip(block).zip(&window) {
+                x.0 = pick(f) * w * scale;
+            }
+            fft(&mut x, &twiddles);
+            data.extend(x[..bins].iter().map(|(re, im)| {
+                let db = 10.0 * (re * re + im * im).max(1e-12).log10();
+                ((db + 120.0) * 2.0) as u8 // saturates
+            }));
         }
-        fft(&mut x, &twiddles);
-        data.extend(x[..bins].iter().map(|(re, im)| {
-            let db = 10.0 * (re * re + im * im).max(1e-12).log10();
-            ((db + 120.0) * 2.0) as u8 // saturates
-        }));
     }
     Columns { next, bins, bin_hz, data }
 }
@@ -104,6 +110,32 @@ mod tests {
         f[0] as f32
     }
 
+    fn right(f: &Frame) -> f32 {
+        f[1] as f32
+    }
+
+    #[test]
+    fn stereo_columns_hold_left_then_right() {
+        let rate = 48000;
+        let tone = |hz: f32, i: u32| ((TAU * hz * i as f32 / rate as f32).sin() * 8192.0) as i16;
+        let mut ring = Ring::new(rate, 1);
+        ring.push((0..rate / 4).map(|i| [tone(600.0, i), tone(1500.0, i)]), Utc::now());
+        let ring = Mutex::new(ring);
+        let both = columns(&ring, 0, 3000.0, &[left, right]);
+        let (l, r) = (columns(&ring, 0, 3000.0, &[left]), columns(&ring, 0, 3000.0, &[right]));
+        assert!(both.next > 0);
+        assert_eq!((both.next, both.bins), (l.next, l.bins));
+        let want: Vec<u8> =
+            l.data.chunks(l.bins).zip(r.data.chunks(r.bins)).flat_map(|(l, r)| [l, r].concat()).collect();
+        assert_eq!(both.data, want);
+        // Neither tone shows up in the other channel.
+        let at = |spectrum: &[u8], hz: f32| spectrum[(hz / both.bin_hz).round() as usize];
+        for col in both.data.chunks(both.bins * 2) {
+            let (l, r) = col.split_at(both.bins);
+            assert!(at(l, 600.0) > at(l, 1500.0) + 100 && at(r, 1500.0) > at(r, 600.0) + 100);
+        }
+    }
+
     #[test]
     fn keyed_tone_shows_at_its_frequency_and_time() {
         for rate in [8000, 11025, 44100, 48000, 96000] {
@@ -116,7 +148,7 @@ mod tests {
             let mut ring = Ring::new(rate, 2);
             ring.push(dots, Utc::now());
             let ring = Mutex::new(ring);
-            let c = columns(&ring, 0, 3000.0, left);
+            let c = columns(&ring, 0, 3000.0, &[left]);
             assert!((94..=97).contains(&c.next), "{rate}: {}", c.next);
             assert_eq!(c.data.len(), c.next as usize * c.bins);
 
@@ -131,11 +163,11 @@ mod tests {
             assert!((at as f32 * c.bin_hz - 600.0).abs() < 15.0, "{rate}");
 
             // Polling continues where it stopped, and a stale cursor starts over.
-            assert_eq!(columns(&ring, c.next, 3000.0, left).data.len(), 0);
-            assert_eq!(columns(&ring, c.next - 3, 3000.0, left).data, c.data[c.data.len() - 3 * c.bins..]);
-            assert_eq!(columns(&ring, 1 << 40, 3000.0, left).data, c.data);
+            assert_eq!(columns(&ring, c.next, 3000.0, &[left]).data.len(), 0);
+            assert_eq!(columns(&ring, c.next - 3, 3000.0, &[left]).data, c.data[c.data.len() - 3 * c.bins..]);
+            assert_eq!(columns(&ring, 1 << 40, 3000.0, &[left]).data, c.data);
         }
-        let empty = columns(&Mutex::new(Ring::new(48000, 1)), 0, 3000.0, left);
+        let empty = columns(&Mutex::new(Ring::new(48000, 1)), 0, 3000.0, &[left]);
         assert_eq!((empty.next, empty.data.len()), (0, 0));
     }
 }

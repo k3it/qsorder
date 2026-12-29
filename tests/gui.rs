@@ -2,11 +2,12 @@
 
 mod support;
 
+use chrono::Utc;
 use qsorder::{
     audio::Capture,
     config::Store,
     dropbox::Dropbox,
-    engine::{Clip, Engine, Level},
+    engine::{Clip, Engine, Level, lock},
     ring::Ring,
     upload::{Options, Timing, Uploader},
     web::Gui,
@@ -417,4 +418,26 @@ fn a_removed_folder_is_not_looked_through_any_more() {
     s.post("/api/upload/disable", json!({}));
     until("the end", || older()["scanning"] == false);
     assert_eq!((&older()["done"], &older()["error"]), (&json!(false), &Value::Null));
+}
+
+#[test]
+fn channels_are_shown_apart() {
+    let s = setup("stereo");
+    let tone = |i: i32| if i / 8 % 2 == 0 { 16384 } else { -16384 };
+    lock(&s.engine.ring).push((0..8000).map(|i| [tone(i), 0]), Utc::now());
+    let levels = s.status()["levels_db"].clone();
+    assert!((levels[0].as_f64().unwrap() + 6.0).abs() < 0.1 && levels[1].as_f64().unwrap() < -90.0, "{levels}");
+
+    let get = |ch: &str| {
+        let mut r = s.agent.get(format!("{}/api/waterfall?ch={ch}", s.url)).call().unwrap();
+        r.body_mut().read_to_vec().unwrap()
+    };
+    let (both, left, right) = (get("stereo"), get("left"), get("right"));
+    assert_eq!(both[..12], left[..12], "the same columns and bins");
+    let bins = u32::from_le_bytes(both[4..8].try_into().unwrap()) as usize;
+    assert!(both.len() > 12);
+    for (i, col) in both[12..].chunks(2 * bins).enumerate() {
+        let at = 12 + i * bins;
+        assert_eq!((&col[..bins], &col[bins..]), (&left[at..at + bins], &right[at..at + bins]));
+    }
 }

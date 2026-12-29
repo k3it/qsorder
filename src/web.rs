@@ -7,10 +7,9 @@ use crate::{
     config::{Config, Store},
     engine::{Engine, Event, lock},
     http, live,
-    ring::Frame,
     update::{self, Updates},
     upload::{CodeFail, Uploader},
-    waterfall,
+    waterfall::{self, Pick},
 };
 use axum::{
     body::Bytes,
@@ -150,9 +149,9 @@ impl Gui {
             (false, "/favicon.ico") => data("image/x-icon", ICON),
             (false, "/qsorder-mark.png") => data("image/png", MARK),
             (false, "/api/status") => {
-                let level_db = {
+                let levels_db = {
                     let ring = lock(&self.engine.ring);
-                    ring.level(ring.rate() as u64 / 10, Utc::now())
+                    ring.levels(ring.rate() as u64 / 10, Utc::now())
                 };
                 let events = self.engine.events_since(number("since"));
                 json(&json!({
@@ -167,7 +166,7 @@ impl Gui {
                     "host": self.host,
                     "name": self.started.name,
                     "device": *lock(&self.capture.device),
-                    "level_db": level_db,
+                    "levels_db": levels_db,
                     "logger": self.engine.logger(),
                     "clock": (!remote).then(|| self.engine.clock_trouble()).flatten(),
                     "update": (!remote).then(|| self.newer_version()).flatten(),
@@ -188,14 +187,16 @@ impl Gui {
                 }))
             }
             (false, "/api/waterfall") => {
-                let pick: fn(&Frame) -> f32 = match param("ch") {
-                    Some("left") => |f| f[0] as f32,
-                    Some("right") => |f| f[1] as f32,
-                    _ => |f| (f[0] as f32 + f[1] as f32) / 2.0,
+                let (left, right): (Pick, Pick) = (|f| f[0] as f32, |f| f[1] as f32);
+                let picks: &[Pick] = match param("ch") {
+                    Some("stereo") => &[left, right],
+                    Some("left") => &[left],
+                    Some("right") => &[right],
+                    _ => &[|f| (f[0] as f32 + f[1] as f32) / 2.0],
                 };
                 // Shows what ends up in the MP3: everything up to half its sample rate.
                 let max_hz = self.engine.cfg().rate as f32 / 2.0;
-                let c = waterfall::columns(&self.engine.ring, number("from"), max_hz, pick);
+                let c = waterfall::columns(&self.engine.ring, number("from"), max_hz, picks);
                 let mut body = Vec::with_capacity(12 + c.data.len());
                 body.extend((c.next as u32).to_le_bytes());
                 body.extend((c.bins as u32).to_le_bytes());

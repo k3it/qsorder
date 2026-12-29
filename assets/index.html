@@ -131,9 +131,12 @@ input[type=range] { accent-color: var(--ok); cursor: pointer; }
 .tools select { width: auto; min-height: 26px; padding: 0 4px; }
 .tools input { width: 90px; }
 .tools label svg { width: 16px; height: 16px; flex: none; }
-#peak { min-width: 12ch; font-weight: 700; }
-#peak.hot { color: var(--warn); }
-#peak.clip { color: var(--danger); }
+.peak { display: inline-block; min-width: 17ch; font-weight: 700; }
+.peak.hot { color: var(--warn); }
+.peak.clip { color: var(--danger); }
+.key { padding: 0 5px; color: #111; font-weight: 700; }
+.key.left { background: #3cafff; }
+.key.right { background: #ff961e; }
 
 /* recordings and player */
 h3 { margin: 0; font-size: 13px; }
@@ -271,10 +274,12 @@ systemDark.onchange = applyTheme;
 <main id="console">
       <div class="scope in"><canvas id="wf" role="img" aria-label="Audio spectrum waterfall: time runs left to right, frequency bottom to top"></canvas></div>
       <div class="row tools">
-        <span>Peak <span id="peak" class="mono"></span></span>
+        <span>Peak</span>
+        <span><span class="key left" title="Left channel">L</span> <span id="peak-left" class="mono peak"></span></span>
+        <span><span class="key right" title="Right channel">R</span> <span id="peak-right" class="mono peak"></span></span>
         <span class="grow"></span>
         <label>Spectrogram <select id="span" class="input"><option value="0">full</option><option value="3000">3 kHz</option><option value="1000">1 kHz</option></select></label>
-        <label>Channel <select id="ch" class="input"><option value="mix">L+R</option><option value="left">L</option><option value="right">R</option></select></label>
+        <label title="L and R: the left channel in blue and the right in orange, white where both have a signal. Normal colors mean that both channels are the same.">Channel <select id="ch" class="input"><option value="stereo">L and R</option><option value="mix">L+R</option><option value="left">L</option><option value="right">R</option></select></label>
         <label title="Brightness: shifts the noise floor darker or brighter (the floor is tracked automatically)"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M19.1 4.9l-1.8 1.8M6.7 17.3l-1.8 1.8"/></svg><input id="bright" type="range" min="-20" max="20" step="1" value="0" aria-label="Brightness"></label>
         <label title="Contrast: higher pulls weak signals just above the noise up to bright colors"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 010 18z" fill="currentColor"/></svg><input id="contrast" type="range" min="-10" max="10" step="1" value="0" aria-label="Contrast"></label>
       </div>
@@ -543,16 +548,18 @@ tick();
 // SkyRoof: a discrete color palette that spends many high-luminance steps just above the noise
 // floor (so faint keying envelopes stand out), a tracked reference level, and a dynamic-range
 // curve that lifts weak signals without strong ones blooming into neighboring bins.
-const PALETTE = (() => {
-  const stops = [[2, 6, 18], [10, 30, 92], [20, 96, 176], [34, 176, 200], [120, 224, 150], [248, 236, 120], [255, 255, 255]];
-  return Uint32Array.from({ length: 256 }, (_, i) => {
-    const p = i / 255 * (stops.length - 1), k = Math.min(Math.floor(p), stops.length - 2);
-    const [r, g, b] = stops[k].map((c, j) => Math.round(c + (stops[k + 1][j] - c) * (p - k)));
-    return 0xff000000 | b << 16 | g << 8 | r; // little-endian RGBA
-  });
-})();
+const palette = stops => Array.from({ length: 256 }, (_, i) => {
+  const p = i / 255 * (stops.length - 1), k = Math.min(Math.floor(p), stops.length - 2);
+  return stops[k].map((c, j) => Math.round(c + (stops[k + 1][j] - c) * (p - k)));
+});
+const rgba = (r, g, b) => 0xff000000 | b << 16 | g << 8 | r; // little-endian
+const PALETTE = Uint32Array.from(palette([[2, 6, 18], [10, 30, 92], [20, 96, 176], [34, 176, 200], [120, 224, 150], [248, 236, 120], [255, 255, 255]]), c => rgba(...c));
+// Both channels in one picture: their colors are added up. Blue and orange are complementary, so
+// a signal in both channels comes out white, and they stay apart for the color-blind.
+const LEFT_COLORS = palette([[1, 3, 9], [0, 34, 86], [0, 80, 165], [10, 125, 230], [60, 175, 255]]);
+const RIGHT_COLORS = palette([[3, 3, 5], [80, 28, 0], [165, 70, 0], [240, 110, 0], [255, 150, 30]]);
 const COLS_PER_SEC = 100, KEEP = 2600, RIGHT = 46, BOTTOM = 16;
-const wf = { next: 0, bins: 0, binHz: 0, shown: [], queue: [], lo: null, hi: null, credit: 0 };
+const wf = { next: 0, bins: 0, binHz: 0, shown: [], queue: [], levels: null, credit: 0 };
 const view = $('wf').getContext('2d'), store = document.createElement('canvas'), pic = store.getContext('2d');
 
 const kHz = hz => `${+(hz / 1000).toFixed(1)} kHz`;
@@ -564,7 +571,7 @@ async function pollWaterfall() {
     try {
       const ch = $('ch').value;
       const buf = await (await get(`/api/waterfall?from=${wf.next}&ch=${ch}`)).arrayBuffer();
-      if (ch === $('ch').value) addColumns(new DataView(buf), new Uint8Array(buf, 12));
+      if (ch === $('ch').value) addColumns(new DataView(buf), new Uint8Array(buf, 12), ch === 'stereo' ? 2 : 1);
       await sleep(40);
     } catch {
       await sleep(500);
@@ -572,44 +579,60 @@ async function pollWaterfall() {
   }
 }
 
-function addColumns(head, data) {
+/** A column holds one spectrum, or two (left, then right) in stereo. */
+function addColumns(head, data, spectra) {
   const next = head.getUint32(0, true), bins = head.getUint32(4, true), binHz = head.getFloat32(8, true);
   if (bins !== wf.bins || binHz !== wf.binHz || next < wf.next) {
-    Object.assign(wf, { bins, binHz, shown: [], queue: [], lo: null });
+    Object.assign(wf, { bins, binHz, shown: [], queue: [], levels: null });
     store.width = 0;
     $('span').options[0].text = kHz(bins * binHz); // the whole recorded band: half the sample rate
   }
   wf.next = next;
-  for (let i = 0; i < data.length; i += bins) wf.queue.push(data.subarray(i, i + bins));
+  const size = bins * spectra;
+  for (let i = 0; i < data.length; i += size) wf.queue.push(data.subarray(i, i + size));
 }
 
 function updateLevels() {
-  const n = rows(), hist = new Uint32Array(256), recent = wf.shown.slice(-500);
+  const recent = wf.shown.slice(-500), first = !wf.levels;
   if (!recent.length) return;
+  // Each channel has its own noise floor: with SO2R they are two radios.
+  wf.levels = Array.from({ length: recent[0].length / wf.bins }, (_, s) => trackLevels(wf.levels?.[s], recent, s * wf.bins));
+  if (first) store.width = 0; // repaint with proper colors
+}
+
+/** The levels `old` moved towards those of the spectra that start at `at` in the columns. */
+function trackLevels(old, recent, at) {
+  const n = rows(), hist = new Uint32Array(256);
   let total = 0;
-  for (let c = 0; c < recent.length; c += 4) for (let i = 1; i < n; i += 2) { hist[recent[c][i]]++; total++; }
+  for (let c = 0; c < recent.length; c += 4) for (let i = 1; i < n; i += 2) { hist[recent[c][at + i]]++; total++; }
   const percentile = p => { let sum = 0, v = 0; while (v < 255 && (sum += hist[v]) < total * p) v++; return v; };
   // Show at most the top 45 dB (a narrow receiver filter leaves most bins empty) and at least 25 dB.
   const top = percentile(.997), lo = Math.max(percentile(.5) - 3, top - 90), hi = Math.max(top, lo + 50);
-  const first = wf.lo === null, k = first ? 1 : .15;
-  wf.lo = first ? lo : wf.lo + (lo - wf.lo) * k;
-  wf.hi = first ? hi : wf.hi + (hi - wf.hi) * k;
-  if (first) store.width = 0; // repaint with proper colors
+  return old ? { lo: old.lo + (lo - old.lo) * .15, hi: old.hi + (hi - old.hi) * .15 } : { lo, hi };
 }
 
 function paint(columns, x) {
   const n = rows(), img = pic.createImageData(columns.length, n), px = new Uint32Array(img.data.buffer);
-  // Reference level: the tracked noise floor, shifted by Brightness (down = brighter).
-  const lo = wf.lo - (+$('bright').value) * 2;
-  // Dynamic range: Contrast narrows the span mapped to the palette, and the gamma curve lifts the
-  // lower end so signals just above the floor reach bright colors (VE3NEA).
-  const span = Math.max(4, (wf.hi - lo) * Math.pow(0.9, +$('contrast').value));
-  const gamma = 0.8;
+  const shades = wf.levels.map(({ lo, hi }) => {
+    // Reference level: the tracked noise floor, shifted by Brightness (down = brighter).
+    lo -= (+$('bright').value) * 2;
+    // Dynamic range: Contrast narrows the span mapped to the palette, and the gamma curve lifts the
+    // lower end so signals just above the floor reach bright colors (VE3NEA).
+    const span = Math.max(4, (hi - lo) * Math.pow(0.9, +$('contrast').value));
+    const gamma = 0.8;
+    return Uint8Array.from({ length: 256 }, (_, v) => Math.pow(Math.min(1, Math.max(0, (v - lo) / span)), gamma) * 255);
+  });
+  const [left, right] = shades, bins = wf.bins;
   columns.forEach((col, c) => {
+    // The same audio in both channels (a mono input) gets the normal, richer colors.
+    const stereo = right && col.subarray(0, bins).some((v, i) => v !== col[bins + i]);
     for (let i = 0; i < n; i++) {
-      let t = (col[i] - lo) / span;
-      t = t <= 0 ? 0 : t >= 1 ? 255 : Math.pow(t, gamma) * 255;
-      px[(n - 1 - i) * columns.length + c] = PALETTE[t | 0];
+      let color = PALETTE[left[col[i]]];
+      if (stereo) {
+        const l = LEFT_COLORS[left[col[i]]], r = RIGHT_COLORS[right[col[bins + i]]];
+        color = rgba(Math.min(255, l[0] + r[0]), Math.min(255, l[1] + r[1]), Math.min(255, l[2] + r[2]));
+      }
+      px[(n - 1 - i) * columns.length + c] = color;
     }
   });
   pic.putImageData(img, x, 0);
@@ -629,8 +652,8 @@ function drawWaterfall(now) {
   const fresh = wf.queue.splice(0, take);
   wf.shown.push(...fresh);
   if (wf.shown.length > KEEP) wf.shown.splice(0, wf.shown.length - KEEP);
-  if (wf.lo === null || now - (wf.levelled ?? 0) > 250) { updateLevels(); wf.levelled = now; }
-  if (wf.lo === null) return;
+  if (!wf.levels || now - (wf.levelled ?? 0) > 250) { updateLevels(); wf.levelled = now; }
+  if (!wf.levels) return;
 
   const canvas = $('wf'), dpr = devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
   if (!w) return;
@@ -679,12 +702,12 @@ for (const id of ['bright', 'contrast']) {
   remember(id, 'input');
   $(id).addEventListener('input', () => { store.width = 0; });
 }
-$('span').addEventListener('change', () => { wf.lo = null; });
-$('ch').addEventListener('change', () => Object.assign(wf, { next: 0, shown: [], queue: [], lo: null }));
+$('span').addEventListener('change', () => { wf.levels = null; });
+$('ch').addEventListener('change', () => Object.assign(wf, { next: 0, shown: [], queue: [], levels: null }));
 
-function showPeak(db) {
-  $('peak').className = 'mono' + (db > -1 ? ' clip' : db > -6 ? ' hot' : '');
-  $('peak').textContent = db <= -90 ? 'silence' : `${db.toFixed(0)} dBFS${db > -1 ? ' clipping' : ''}`;
+function showPeak(id, db) {
+  $(id).className = 'mono peak' + (db > -1 ? ' clip' : db > -6 ? ' hot' : '');
+  $(id).textContent = db <= -90 ? 'silence' : `${db.toFixed(0)} dBFS${db > -1 ? ' clipping' : ''}`;
 }
 
 /* ---------- recordings and player ---------- */
@@ -817,7 +840,7 @@ $('seek').oninput = () => { audio.currentTime = $('seek').value; };
 function reset() {
   audio.pause();
   audio.removeAttribute('src');
-  Object.assign(wf, { next: 0, shown: [], queue: [], lo: null });
+  Object.assign(wf, { next: 0, shown: [], queue: [], levels: null });
   clips = []; current = null; lastEvent = 0;
   $('player').hidden = true;
   $('clips').replaceChildren();
@@ -842,7 +865,7 @@ async function pollStatus() {
         await loadConfig();
         continue;
       }
-      showPeak(s.level_db);
+      ['peak-left', 'peak-right'].forEach((id, i) => showPeak(id, s.levels_db[i]));
       $('device').textContent = s.device.startsWith('error') ? s.device : `Recording from ${s.device}`;
       $('device').className = s.device.startsWith('error') ? 'error' : 'dim';
       $('pending').textContent = s.pending ? `${s.pending} clip${s.pending > 1 ? 's' : ''} waiting to be saved` : '';
