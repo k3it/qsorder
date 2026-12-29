@@ -596,12 +596,12 @@ function updateLevels() {
   const recent = wf.shown.slice(-500), first = !wf.levels;
   if (!recent.length) return;
   // Each channel has its own noise floor: with SO2R they are two radios.
-  wf.levels = Array.from({ length: recent[0].length / wf.bins }, (_, s) => follow(wf.levels?.[s], recent, s * wf.bins));
+  wf.levels = Array.from({ length: recent[0].length / wf.bins }, (_, s) => trackLevels(wf.levels?.[s], recent, s * wf.bins));
   if (first) store.width = 0; // repaint with proper colors
 }
 
 /** The levels `old` moved towards those of the spectra that start at `at` in the columns. */
-function follow(old, recent, at) {
+function trackLevels(old, recent, at) {
   const n = rows(), hist = new Uint32Array(256);
   let total = 0;
   for (let c = 0; c < recent.length; c += 4) for (let i = 1; i < n; i += 2) { hist[recent[c][at + i]]++; total++; }
