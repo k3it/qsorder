@@ -1173,7 +1173,10 @@ fn spaces_and_apostrophes_in_the_contest_go_out_as_they_are() {
 
 /// Makes a recording full or condensed, so that it has other audio.
 fn recut(u: &Uploader, path: &Path, how: &str) {
-    std::fs::write(path, format!("ID3 {how} {}", path.display())).unwrap();
+    // As qsorder does it: there is a whole file at any time.
+    let part = path.with_extension("part");
+    std::fs::write(&part, format!("ID3 {how} {}", path.display())).unwrap();
+    qsorder::files::rename(&part, path).unwrap();
     u.on_clip(ClipNews::Changed { path });
 }
 
