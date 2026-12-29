@@ -183,6 +183,7 @@ fieldset { margin: 0; padding: 2px 9px 6px; border: 1px solid var(--lo); box-sha
 legend { padding: 0 5px; font-weight: 700; color: var(--accent); }
 :root[data-theme="dark"] legend { color: #8bb8f5; }
 .field { display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 1px 8px; align-items: center; }
+.field.sub { margin-left: 16px; }
 .field .hint { grid-column: 2; font-size: 12px; line-height: 1.3; color: var(--dim); overflow-wrap: anywhere; }
 .field .hint.warn { color: var(--warn); }
 .field .unit { display: flex; align-items: center; gap: 6px; }
@@ -192,7 +193,6 @@ legend { padding: 0 5px; font-weight: 700; color: var(--accent); }
 .field .browse .input { flex: 1; min-width: 0; }
 .field .browse .btn { flex: 0 0 auto; padding-inline: 8px; display: inline-flex; align-items: center; }
 #groups { gap: 6px; }
-.actions { position: sticky; bottom: 0; padding: 8px 0; background: var(--face); }
 .notice { padding: 7px 10px; background: var(--face-2); border-left: 4px solid var(--ok); overflow-wrap: anywhere; }
 .notice.warn { border-color: #d9a820; color: inherit; }
 .notice.error { border-color: var(--danger); color: inherit; }
@@ -253,7 +253,7 @@ systemDark.onchange = applyTheme;
   <span id="conn" class="dim" role="status"></span>
   <span id="logger" role="img" data-light="off" hidden><span class="dot"></span></span>
   <span id="lan" class="dim" hidden>· Remote GUI (read only): <a id="url" class="mono" target="_blank" rel="noopener" title="The address without its key. Copy link gives the full secret link to pass on."></a><button id="copy" class="btn" type="button" title="Copy the secret link: anyone who has it can watch and listen">Copy link</button></span>
-  <a id="update" class="local-only" target="_blank" rel="noopener" title="Opens the download page. Nothing is installed by itself; Config turns this notice off." hidden></a>
+  <a id="update" class="local-only" target="_blank" rel="noopener" title="Opens the download page. Nothing is installed by itself." hidden></a>
   <button id="listen" class="btn remote-only" type="button" title="Listen to the station's audio as it happens"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12"/></svg><span>Listen live</span></button>
   <span id="listen-state" class="dim remote-only" role="status"></span>
   <span class="grow"></span>
@@ -276,7 +276,7 @@ systemDark.onchange = applyTheme;
         <label>Spectrogram <select id="span" class="input"><option value="0">full</option><option value="3000">3 kHz</option><option value="1000">1 kHz</option></select></label>
         <label>Channel <select id="ch" class="input"><option value="mix">L+R</option><option value="left">L</option><option value="right">R</option></select></label>
         <label title="Brightness: shifts the noise floor darker or brighter (the floor is tracked automatically)"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M19.1 4.9l-1.8 1.8M6.7 17.3l-1.8 1.8"/></svg><input id="bright" type="range" min="-20" max="20" step="1" value="0" aria-label="Brightness"></label>
-        <label title="Contrast: higher pulls weak signals just above the noise up to bright colours"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 010 18z" fill="currentColor"/></svg><input id="contrast" type="range" min="-10" max="10" step="1" value="0" aria-label="Contrast"></label>
+        <label title="Contrast: higher pulls weak signals just above the noise up to bright colors"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 010 18z" fill="currentColor"/></svg><input id="contrast" type="range" min="-10" max="10" step="1" value="0" aria-label="Contrast"></label>
       </div>
       <div class="row local-only">
         <label for="input">Input</label>
@@ -307,9 +307,6 @@ systemDark.onchange = applyTheme;
       <div id="groups" class="body" style="padding:0"></div>
       <div id="msg" class="notice" role="status" hidden></div>
       <div id="restart" class="notice warn row" hidden><span class="grow">Some changes need a restart to take effect.</span><button type="button" class="btn">Restart now</button></div>
-      <div class="row actions">
-        <button class="btn" type="button" id="defaults" title="Restore every setting to its default value">Restore defaults</button>
-      </div>
       <div class="dim" style="font-size:12px;overflow-wrap:anywhere">Changes save automatically to <span id="file"></span></div>
     </form>
 </section>
@@ -321,7 +318,7 @@ systemDark.onchange = applyTheme;
       <div class="hint">Makes individual QSO audio indexed and available at qsorder.hamradiomap.com. Hotkey, Snapped audio buffer and continuous recordings are not uploaded.</div>
       <div id="up-off" class="hint warn" hidden>Uploads are not possible this run; see the log.</div>
       <div id="up-lock" class="hint" hidden>Set on the command line for this run.</div>
-      <div id="up-dropbox" class="hint warn" hidden>The output folder is in the Dropbox folder that the site reads, so each QSO gets there two ways. It counts once, but one way is enough: untick this, or choose another output folder in Config. With both, a search box on your QRZ page shows only the Dropbox recordings, unless this PC and the Dropbox are connected to the same account.</div>
+      <div id="up-dropbox" class="hint warn" hidden>The output folder is in the Dropbox folder that the site reads, so each QSO gets there two ways. It counts once, but one way is enough: uncheck this, or choose another output folder in Config. With both, a search box on your QRZ page shows only the Dropbox recordings, unless this PC and the Dropbox are connected to the same account.</div>
       <div id="up-more" class="body" style="padding:0;gap:8px">
         <fieldset>
           <legend>This PC</legend>
@@ -539,13 +536,13 @@ tick();
 /* ---------- waterfall ---------- */
 
 // The server sends 100 spectra a second, one byte per frequency bin in 0.5 dB steps. Each one is
-// a pixel column. Colours stretch from around the noise floor to the strongest signals, so
+// a pixel column. Colors stretch from around the noise floor to the strongest signals, so
 // weak CW shows up without the noise (or the softer parts of speech) being cut away.
 //
 // Display enhancements follow the approach Alex Shovkoplyas VE3NEA describes for CW Skimmer /
-// SkyRoof: a discrete colour palette that spends many high-luminance steps just above the noise
+// SkyRoof: a discrete color palette that spends many high-luminance steps just above the noise
 // floor (so faint keying envelopes stand out), a tracked reference level, and a dynamic-range
-// curve that lifts weak signals without strong ones blooming into neighbouring bins.
+// curve that lifts weak signals without strong ones blooming into neighboring bins.
 const PALETTE = (() => {
   const stops = [[2, 6, 18], [10, 30, 92], [20, 96, 176], [34, 176, 200], [120, 224, 150], [248, 236, 120], [255, 255, 255]];
   return Uint32Array.from({ length: 256 }, (_, i) => {
@@ -597,7 +594,7 @@ function updateLevels() {
   const first = wf.lo === null, k = first ? 1 : .15;
   wf.lo = first ? lo : wf.lo + (lo - wf.lo) * k;
   wf.hi = first ? hi : wf.hi + (hi - wf.hi) * k;
-  if (first) store.width = 0; // repaint with proper colours
+  if (first) store.width = 0; // repaint with proper colors
 }
 
 function paint(columns, x) {
@@ -605,7 +602,7 @@ function paint(columns, x) {
   // Reference level: the tracked noise floor, shifted by Brightness (down = brighter).
   const lo = wf.lo - (+$('bright').value) * 2;
   // Dynamic range: Contrast narrows the span mapped to the palette, and the gamma curve lifts the
-  // lower end so signals just above the floor reach bright colours (VE3NEA).
+  // lower end so signals just above the floor reach bright colors (VE3NEA).
   const span = Math.max(4, (wf.hi - lo) * Math.pow(0.9, +$('contrast').value));
   const gamma = 0.8;
   columns.forEach((col, c) => {
@@ -906,9 +903,9 @@ const GROUPS = {
   'Record': [
     num('pre', 'Before the QSO log entry', 'seconds', '', 600),
     num('post', 'After the QSO log entry', 'seconds', 'Audio is saved after this delay.', 600),
-    { name: 'condensed', label: 'Condensed', type: 'checkbox', hint: 'Cut each recording to its own QSO. The times above are then the most that is kept.' },
-    { ...num('lead', 'Kept before its first sign', 'seconds', '', 600), condensed: true },
-    { ...num('tail', 'Kept after its log entry', 'seconds', 'Unless N1MM sends the TU: then it ends with that.', 600), condensed: true },
+    { name: 'condensed', label: 'Condensed', type: 'checkbox', hint: 'Detect start/end of the QSO and make the recording shorter when possible.' },
+    { ...num('lead', 'Short clip lead', 'seconds', '', 600), condensed: true },
+    { ...num('tail', 'Short clip tail', 'seconds', 'Logger TU ends the tail.', 600), condensed: true },
     { name: 'continuous', label: 'Continuous', type: 'checkbox', hint: 'Also record hourly files.' },
   ],
   'Audio': [
@@ -929,13 +926,19 @@ const GROUPS = {
     { name: 'gui_lan', label: 'Remote access', type: 'checkbox', hint: '', restart: true },
     { name: 'remote_new_key', label: 'New link', type: 'checkbox', hint: '', restart: true, beside: true,
       title: 'Make a new secret link at the restart; the current one then stops working' },
-    { name: 'debug', label: 'Debug log', type: 'checkbox', hint: 'Writes qsorder-debug-log.txt next to the settings file.', restart: true },
-    { name: 'check_updates', label: 'New versions', type: 'checkbox', hint: 'Looks on GitHub once a day and tells you. Installs nothing.' },
+    { name: 'debug', label: 'Debug log', type: 'checkbox', hint: 'Writes qsorder-debug-log.txt next to the config file.', restart: true },
   ],
 };
 const FIELDS = Object.values(GROUPS).flat();
 const RATES = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
 let config = {}, info = {}, inputs = [];
+
+/** A path with a button that opens the folder picker. */
+function withPicker(input, onclick) {
+  const pick = el('button', { type: 'button', className: 'btn', title: 'Browse for a folder', ariaLabel: 'Browse for a folder', onclick });
+  pick.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+  return [el('span', { className: 'browse' }, input, pick), pick];
+}
 
 for (const [title, fields] of Object.entries(GROUPS)) {
   const set = el('fieldset', {}, el('legend', {}, title));
@@ -954,19 +957,22 @@ for (const [title, fields] of Object.entries(GROUPS)) {
     }
     let control;
     if (f.type === 'checkbox') control = el('span', { className: 'unit' }, id, f.note);
-    else if (f.browse) {
-      const pick = el('button', { type: 'button', className: 'btn', title: 'Browse for a folder', ariaLabel: 'Browse for a folder' });
-      pick.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
-      pick.onclick = () => browse(f, pick);
-      f.pick = pick;
-      control = el('span', { className: 'browse' }, id, pick);
-    } else if (f.unit || f.prefix) control = el('span', { className: 'unit' }, f.prefix ?? '', id, f.unit ?? '');
+    else if (f.browse) [control, f.pick] = withPicker(id, () => browse(f.input, f.pick, autosave));
+    else if (f.unit || f.prefix) control = el('span', { className: 'unit' }, f.prefix ?? '', id, f.unit ?? '');
     else control = el('span', {}, id);
-    f.row = el('div', { className: 'field' }, el('label', { htmlFor: id.id }, f.label), control, ...(f.type === 'checkbox' ? [] : [f.note]));
+    f.row = el('div', { className: f.condensed ? 'field sub' : 'field' }, el('label', { htmlFor: id.id }, f.label), control, ...(f.type === 'checkbox' ? [] : [f.note]));
     set.append(f.row);
   }
   $('groups').append(set);
 }
+// Not settings, but in the Application group: the file that holds them, and the button that resets them.
+const fileInput = el('input', { id: 'f-file', className: 'input', type: 'text', spellcheck: false });
+const [fileControl, filePick] = withPicker(fileInput, () => browse(fileInput, filePick, chooseFile, 'config'));
+const fileNote = el('span', { className: 'hint' });
+$('groups').lastChild.append(
+  el('div', { className: 'field' }, el('label', { htmlFor: 'f-file' }, 'Config file'), fileControl, fileNote),
+  el('div', { className: 'field' }, el('span'), el('span', {},
+    el('button', { id: 'defaults', className: 'btn', type: 'button', title: 'Restore every setting to its default value' }, 'Restore defaults'))));
 
 const group = (label, rates) => {
   const g = el('optgroup', { label });
@@ -1022,8 +1028,6 @@ function showConfig(next, keepEdits = false) {
     const locked = info.locked.includes(f.name);
     f.input.disabled = locked;
     if (f.pick) f.pick.disabled = locked;
-    // The Microsoft Store updates its own copies.
-    if (f.name === 'check_updates') f.input.closest('.field').hidden = !info.updates;
     f.note.textContent = [locked ? 'Set on the command line for this run.' : f.hint, f.restart && !locked && 'Needs a restart.'].filter(Boolean).join(' ');
     fill(f, f.name in edits ? edits[f.name] : config[f.name]);
   }
@@ -1035,7 +1039,9 @@ function showConfig(next, keepEdits = false) {
   showCondensed();
   setDevice($('input'), config.device);
   $('input').disabled = info.locked.includes('device');
-  $('file').textContent = info.file;
+  $('file').textContent = fileInput.value = fileInput.title = info.file;
+  fileInput.disabled = filePick.disabled = info.file_locked;
+  fileNote.textContent = info.file_locked ? 'Set on the command line for this run.' : 'Changing it restarts qsorder. Leave empty for the default file.';
   $('restart').hidden = !info.restart;
   const upLocked = info.locked.includes('upload');
   $('up-on').checked = !!config.upload;
@@ -1051,8 +1057,8 @@ function showCondensed() {
   for (const f of FIELDS) if (f.condensed) f.row.hidden = !on;
   f.warn ??= f.row.appendChild(el('span', { className: 'hint warn' }));
   f.warn.textContent = !on ? '' : [
-    !radioHeard && 'N1MM has not told yet when it transmits: tick Radio in Config > Configure Ports > Broadcast Data, or recordings stay longer.',
-    !config.continuous && 'Without Continuous, a condensed recording cannot be made full again.',
+    !radioHeard && 'No Radio packets from N1MM yet. To get shorter clips, check Radio in Config > Configure Ports > Broadcast Data.',
+    !config.continuous && 'Turn on Continuous if you want to be able to get the full recording back.',
   ].filter(Boolean).join(' ');
 }
 const loadConfig = async () => showConfig(await (await get('/api/config')).json());
@@ -1078,19 +1084,58 @@ async function autosave() {
   if (await save(patch)) flash('Saved.');
 }
 // Opens the native folder picker (served by this local app) and saves the chosen folder.
-async function browse(f, pick) {
+async function browse(input, pick, save, what) {
   pick.disabled = true;
   try {
-    const r = await post('/api/browse');
-    if (r.status === 204) return; // cancelled, or no picker on this machine
+    const r = await post('/api/browse', what);
+    if (r.status === 204) return; // canceled, or no picker on this machine
     if (!r.ok) throw new Error(await r.text());
     const { dir } = await r.json();
-    f.input.value = dir;
-    await autosave();
+    input.value = dir;
+    await save();
   } catch (e) {
     message(`Could not open the folder picker — type the path instead. (${e.message})`, 'error');
   } finally {
-    pick.disabled = f.input.disabled;
+    pick.disabled = input.disabled;
+  }
+}
+/** Goes on with another config file, after a question: qsorder restarts with the settings in it. */
+async function chooseFile() {
+  const send = async body => {
+    const r = await post('/api/config-file', JSON.stringify(body));
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  };
+  fileInput.disabled = true;
+  try {
+    const found = await send({ file: fileInput.value });
+    if (found.in_use) return message();
+    const text = [
+      found.exists ? `Switch to ${found.file}? qsorder will restart with the settings in that file.`
+        : `${found.file} does not exist yet. Create it with your current settings? qsorder will restart and use it from now on.`,
+      found.new_key && 'The upload key stays in the old folder, so uploads will start over with a new one. If you have a registration code, enter it again in Share QSOs.',
+    ].filter(Boolean).join(' ');
+    if (!await ask('Config file', text, found.exists ? 'Switch and restart' : 'Create and restart')) return;
+    const next = await send({ file: found.file, restart: true });
+    message(); // the top bar tells about the restart
+    if (next.gui_moved) await follow(next.gui_port);
+  } catch (e) {
+    message(`Config file not changed: ${e.message}`, 'error');
+  } finally {
+    fileInput.disabled = info.file_locked;
+    fileInput.value = info.file;
+  }
+}
+fileInput.addEventListener('change', chooseFile);
+/** Goes to the GUI of the restarted qsorder, on another port, once it is up. */
+async function follow(port) {
+  while (true) {
+    await sleep(500);
+    try {
+      await fetch(`http://127.0.0.1:${port}/`, { mode: 'no-cors' });
+      location.href = `http://127.0.0.1:${port}/`;
+      return;
+    } catch { /* not up yet */ }
   }
 }
 $('form').addEventListener('change', autosave);
@@ -1113,14 +1158,7 @@ $('restart').querySelector('button').onclick = async e => {
     const port = config.gui_port, moved = info.gui_moved;
     await post('/api/restart');
     // On the same port the status polling notices the new process by itself.
-    while (moved) {
-      await sleep(500);
-      try {
-        await fetch(`http://127.0.0.1:${port}/`, { mode: 'no-cors' });
-        location.href = `http://127.0.0.1:${port}/`;
-        return;
-      } catch { /* not up yet */ }
-    }
+    if (moved) await follow(port);
   } finally { e.target.disabled = false; }
 };
 
@@ -1196,8 +1234,8 @@ function showUpload(u, states) {
   }
 }
 
-// "1 January 2027", in UTC like the site.
-const day = secs => new Date(secs * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+// "January 1, 2027", in UTC like the site.
+const day = secs => new Date(secs * 1000).toLocaleDateString('en-US', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
 const callName = c => c.replaceAll('-', '/').toUpperCase();
 
 /** What this PC holds: its account (or none) and each backfill code. */
@@ -1254,7 +1292,7 @@ $('up-on').addEventListener('change', async e => {
   box.disabled = true;
   try {
     await (want ? turnOn() : uploadAction('disable'));
-    await loadConfig(); // ticks or unticks the box, whatever was answered
+    await loadConfig(); // checks or unchecks the box, whatever was answered
   } catch (err) {
     box.checked = !want;
     upMsg(err.message, true);
@@ -1339,7 +1377,7 @@ async function setFolders(dirs) {
 
 $('up-add-folder').onclick = async () => {
   const r = await post('/api/browse');
-  if (r.status === 204) return; // cancelled, or no folder picker here
+  if (r.status === 204) return; // canceled, or no folder picker here
   if (!r.ok) return upMsg(await r.text(), true);
   const { dir } = await r.json();
   if (dir !== config.dir && !(config.upload_folders ?? []).includes(dir)) setFolders([...(config.upload_folders ?? []), dir]);

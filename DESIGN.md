@@ -18,7 +18,7 @@ opt-in uploader to qsorder.hamradiomap.com.
 | Web server | `axum` on `hyper`, on one tokio thread (`src/http.rs`); answers are made on threads of their own, since some block; at most 100 connections for this computer and 100 for others; limits on the size and the time of a request (hyper's), and on the time a client takes nothing (`tokio-io-timeout`) | widely used and maintained, and goes on after an accept error; it runs in the recorder's process and may face the internet, so a flood, a stalled client or a lack of file handles must not stop the recording or lock out the local GUI |
 | Live listening | `src/live.rs`: Opus (libopus via `opusic-c`, 24/32 kbps, 20 ms) in a WebM stream, sent every 20 ms; the page plays it with Media Source Extensions, which work on plain HTTP (WebCodecs needs HTTPS); about 0.3 s behind; 10 listeners at most; ends after 5 s without audio, so that a listener who left is noticed | any current browser plays it, and a slow link is enough |
 | Bugs | a panic unwinds and is caught at the edge of each part (`src/crash.rs`): the listener, the audio input, the continuous recording, the uploader and the GUI start again; a clip, a request or an upload fails alone. A hook writes it to `qsorder-errors.txt` next to the settings | one bad index must not end a contest recording, and the desktop app has no console to show it |
-| Settings | JSON in the user's settings folder, read value by value: one that cannot be used goes back to its default, and the old file is kept as `config.json.bad`. A file that cannot be read is never overwritten. Saved through a temporary file | a typo or a half-written file must not cost the input device and the output folder just before a contest |
+| Settings | JSON in the user's settings folder, read value by value: one that cannot be used goes back to its default, and the old file is kept as `config.json.bad`. A file that cannot be read is never overwritten. Saved through a temporary file. Another file can be chosen in the GUI: its path is in `config-file.txt` next to the default file (not in that file, whose settings do not apply then), and qsorder restarts, since the upload queue, the key and the logs are next to the config file. If the chosen file cannot be opened, the default one is used for that run | a typo, a half-written file or a missing drive must not cost the input device and the output folder just before a contest |
 | Two inputs | two copies, each with its own settings folder (`--config`) and a `name` for the titles | the ring, levels, waterfall, live audio and hourly files all follow one stereo input; a second one in the same process would touch all of them |
 | Hotkey | `global-hotkey` (default feature); Windows thread with its own message loop, Linux X11; not macOS | macOS needs the main-thread run loop |
 | CLI | `clap` derive, same short flags as 2.x where meaning is unchanged | migration is easy for users |
@@ -37,7 +37,7 @@ opt-in uploader to qsorder.hamradiomap.com.
   written. This matches the audio to the log the way N1MM does, and timer lateness has no effect.
 - Timestamp parsing is locale-proof: take the six numbers. A 4-digit first number means Y-M-D.
   Otherwise try both M/D/Y and D/M/Y and keep the one closest to now. Any separator works, and
-  AM/PM is honoured. N1MM's timestamp has 1 s resolution, so sub-second precision is not a goal.
+  AM/PM is honored. N1MM's timestamp has 1 s resolution, so sub-second precision is not a goal.
 - A QSO is rejected if `|now − ts| > post + 2 s` (2.x used `post`; the slack covers whole-second
   timestamps and small clock differences).
 - `src/clock.rs` compares the clocks and warns (log, the GUI's clock, for the first case also a
@@ -242,7 +242,7 @@ opt-in uploader to qsorder.hamradiomap.com.
   version is optional, so older servers still work.
 - Tests run against a scripted fake server (`tests/support/fake_server.rs`), never a real one.
 
-## Behaviour carried over from 2.13
+## Behavior carried over from 2.13
 Delay (= post-roll), buffer, device selection (index **or name substring**), port, output path,
 SO2R (radio 1 → left channel mono, radio 2 → right channel mono), station/radio filters,
 duplicate-packet suppression, hotkey dump, continuous hourly recording, same file and folder
@@ -268,7 +268,7 @@ src/cut.rs      where a condensed recording begins and ends
 src/full.rs     makes it full from the hourly files, and condensed again
 src/dropbox.rs  whether the site gets the recordings through Dropbox too
 src/engine.rs   QSO filters and scheduling, hotkey/record-now, continuous writer, shutdown
-src/config.rs   settings: defaults < config file < command line
+src/config.rs   settings: defaults < config file < command line; which config file
 src/console.rs  what goes to the console, by a thread of its own
 src/crash.rs    panics: caught, written to a file, and the part starts again
 src/files.rs    renames and reads that try again while another program has the file open

@@ -33,14 +33,15 @@ struct Args {
     /// Seconds recorded before the QSO is logged [default: 25].
     #[arg(short = 'b', long)]
     pre: Option<u32>,
-    /// Cut each recording to its own QSO, with what N1MM tells about its radio (tick Radio in its
-    /// Broadcast Data). --pre and --delay are then the most that is kept.
+    /// Detect the start and end of each QSO and make the recording shorter when possible (check Radio
+    /// in N1MM's Broadcast Data). --pre and --delay are then the limits.
     #[arg(long)]
     condensed: bool,
-    /// Seconds kept before the first sign of a QSO in a condensed recording [default: 4].
+    /// Short clip lead: seconds kept before the start of the QSO with --condensed [default: 4].
     #[arg(long)]
     lead: Option<u32>,
-    /// Seconds kept after the log entry in a condensed recording, if N1MM does not send the TU [default: 5].
+    /// Short clip tail: seconds kept after the log entry with --condensed. A TU sent by the logger ends
+    /// the tail [default: 5].
     #[arg(long)]
     tail: Option<u32>,
     /// Deprecated 2.x option: total clip length (sets --pre to this minus --delay).
@@ -82,7 +83,8 @@ struct Args {
     /// Let other computers open the GUI with its secret link, to watch and play recordings only.
     #[arg(long)]
     gui_lan: bool,
-    /// Config file [default: qsorder/config.json in the user's application data folder].
+    /// Config file for this run [default: the one chosen in the GUI, or qsorder/config.json in the user's
+    /// application data folder].
     #[arg(long)]
     config: Option<PathBuf>,
     /// Write a debug log to qsorder-debug-log.txt, next to the config file.
@@ -153,7 +155,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if let Some(path) = a.full.as_ref().or(a.short.as_ref()) {
-        let config = a.config.clone().unwrap_or_else(config::default_file);
+        let config = config::file(a.config.clone());
         return switch(path, a.full.is_some(), &config, a.upload_server.as_deref());
     }
     let result = run(a);
@@ -196,9 +198,8 @@ fn run(a: Args) -> Result<()> {
     let gui = a.gui_port != Some(0);
     let restarted = std::env::var_os(RESTARTED).is_some();
 
-    let file = a.config.clone().unwrap_or_else(config::default_file);
-    let first_run = !file.exists();
-    let (mut store, warning) = Store::load(file, a.overrides());
+    let (mut store, mut warnings) = Store::open(a.config.clone(), a.overrides());
+    let first_run = !store.file.exists();
     if let Some(len) = a.buffer_length {
         let pre = len.saturating_sub(store.effective()?.post);
         store.overrides.insert("pre".into(), pre.into());
@@ -225,7 +226,6 @@ fn run(a: Args) -> Result<()> {
         store.overrides.insert("port".into(), port.into());
     }
 
-    let mut warnings: Vec<String> = warning.into_iter().collect();
     warnings.extend(debug_log.as_ref().err().cloned());
     let upload = app::UploadArgs {
         server: a.upload_server.clone(),

@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use qsorder::{
     app,
-    config::{self, Store},
+    config::Store,
     engine::{Alert, Engine},
     web::{RESTARTED, RESTARTED_IN_TRAY, WINDOW_HIDDEN},
 };
@@ -31,7 +31,7 @@ const TITLE: &str = "qsorder";
 
 #[derive(Parser)]
 struct Args {
-    /// Settings file, to run several copies with settings of their own.
+    /// Config file for this run, to give each of several copies its own settings.
     #[arg(long)]
     config: Option<PathBuf>,
 }
@@ -51,16 +51,14 @@ fn run() -> Result<()> {
     let in_tray = restarted.as_deref().is_some_and(|v| v == RESTARTED_IN_TRAY);
     WINDOW_HIDDEN.store(in_tray, Ordering::SeqCst);
     let restarted = restarted.is_some();
-    let file = args.config.unwrap_or_else(config::default_file);
-    let first_run = !file.exists();
-    let (mut store, warning) = Store::load(file, Map::new());
+    let (mut store, mut warnings) = Store::open(args.config, Map::new());
+    let first_run = !store.file.exists();
     let debug_log = app::init_log(&store, store.effective()?.debug);
     if first_run {
         choose_folder(&store)?;
     }
     check_port(&mut store, restarted)?;
 
-    let mut warnings: Vec<String> = warning.into_iter().collect();
     warnings.extend(debug_log.err());
     let started = app::start(store, true, restarted, warnings, app::UploadArgs::default())?;
     let url = started.gui_url.context("the GUI did not start")?;

@@ -215,6 +215,10 @@ impl Gui {
                 Ok(()) => json(&self.config()),
                 Err(e) => text(400, format!("{e:#}")),
             },
+            (true, "/api/config-file") => match self.config_file(req.body()) {
+                Ok(v) => json(&v),
+                Err(e) => text(400, format!("{e:#}")),
+            },
             (true, p) if p.starts_with("/api/upload/") => {
                 let Some(u) = self.uploader.clone() else {
                     return text(503, "uploads are not possible this run, see the log");
@@ -240,11 +244,15 @@ impl Gui {
                 empty(204)
             }
             (true, "/api/browse") => {
-                // Opens a native folder picker on this machine (remote POSTs are refused above).
-                let start = self.engine.cfg().dir.to_string_lossy().into_owned();
-                match pick_folder(&start) {
+                // Opens a native folder picker on this machine (remote POSTs are refused above), in the
+                // output folder or, for the config file, in that one's.
+                let dir = match req.body().as_ref() {
+                    b"config" => self.store.file.parent().unwrap_or(&self.store.file).to_owned(),
+                    _ => self.engine.cfg().dir,
+                };
+                match pick_folder(&dir.to_string_lossy()) {
                     Some(dir) => json(&json!({ "dir": dir })),
-                    None => empty(204), // cancelled, or no picker available
+                    None => empty(204), // canceled, or no picker available
                 }
             }
             (true, "/api/exit") => {
@@ -258,10 +266,7 @@ impl Gui {
                 empty(204)
             }
             (true, "/api/restart") => {
-                if !self.restarting.swap(true, Ordering::SeqCst) {
-                    let me = Arc::clone(self);
-                    thread::spawn(move || me.restart());
-                }
+                self.start_again();
                 empty(204)
             }
             (false, p) if p.starts_with("/clip/") => {
@@ -291,7 +296,7 @@ impl Gui {
 
     /// A newer release to tell the user about, and where to get it.
     fn newer_version(&self) -> Option<Value> {
-        let version = self.updates.get().filter(|_| self.engine.cfg().check_updates)?.newer()?;
+        let version = self.updates.get()?.newer()?;
         Some(json!({ "version": version, "url": update::PAGE }))
     }
 
@@ -303,8 +308,8 @@ impl Gui {
             "locked": self.store.overrides.keys().collect::<Vec<_>>(),
             "restart": self.started.needs_restart(&cfg),
             "gui_moved": self.started.gui_port != cfg.gui_port,
-            "updates": self.updates.get().is_some(),
             "file": self.store.file,
+            "file_locked": !self.store.can_choose(),
             "dir": std::path::absolute(&cfg.dir).unwrap_or(cfg.dir.clone()),
             "dropbox": self.engine.in_dropbox(&cfg.dir),
         })
@@ -314,9 +319,11 @@ impl Gui {
     /// name) shortened to `…`.
     fn without_folders(&self, mut events: Vec<Event>) -> Vec<Event> {
         let cfg = self.engine.cfg();
-        let known = [std::path::absolute(&cfg.dir).ok(), self.store.file.parent().map(Into::into), dirs::home_dir()];
+        let files = [Some(&self.store.file), self.store.missing.as_ref()];
+        let known = [std::path::absolute(&cfg.dir).ok(), dirs::home_dir()];
         let mut folders: Vec<PathBuf> =
-            known.into_iter().flatten().chain([cfg.dir]).chain(cfg.upload_folders).collect();
+            files.into_iter().flatten().filter_map(|f| f.parent()).map(Into::into).collect();
+        folders.extend(known.into_iter().flatten().chain([cfg.dir]).chain(cfg.upload_folders));
         folders.retain(|d| d.is_absolute() && d.parent().is_some());
         folders.sort_by_key(|d| std::cmp::Reverse(d.as_os_str().len()));
         for e in &mut events {
@@ -400,6 +407,27 @@ impl Gui {
         self.apply(&patch)
     }
 
+    /// Looks at the config file that the user wants, and with `restart` goes on with it: the page asks in
+    /// between, because everything can be different then.
+    fn config_file(self: &Arc<Self>, body: &[u8]) -> anyhow::Result<Value> {
+        let body: Value = serde_json::from_slice(body)?;
+        let (file, exists) = self.store.look_up(body["file"].as_str().unwrap_or_default())?;
+        let in_use = file == self.store.file;
+        let mut answer = json!({ "file": file, "exists": exists, "in_use": in_use });
+        if in_use {
+            // Nothing changes now, but it may have been used only because the chosen one was missing.
+            self.store.choose(&file)?;
+        } else if body["restart"] == true {
+            let next = self.store.choose(&file)?;
+            answer["gui_port"] = next.gui_port.into();
+            answer["gui_moved"] = (next.gui_port != self.started.gui_port).into();
+            self.start_again();
+        } else if let Some(u) = &self.uploader {
+            answer["new_key"] = u.key_stays_behind(&file).into();
+        }
+        Ok(answer)
+    }
+
     fn apply(&self, patch: &Map<String, Value>) -> anyhow::Result<()> {
         let _one_at_a_time = lock(&self.saving);
         let old = self.engine.cfg();
@@ -415,6 +443,14 @@ impl Gui {
             self.capture.tx.send(Msg::Select(d)).ok();
         }
         Ok(())
+    }
+
+    /// Restarts in the background, unless that is already on its way.
+    fn start_again(self: &Arc<Self>) {
+        if !self.restarting.swap(true, Ordering::SeqCst) {
+            let me = Arc::clone(self);
+            thread::spawn(move || me.restart());
+        }
     }
 
     /// Replaces this process with a fresh one, once waiting clips are written and the hourly
@@ -476,7 +512,7 @@ fn replace_process(mut cmd: std::process::Command) -> std::io::Error {
 }
 
 /// Opens the OS folder picker, starting at `start`, and returns the chosen path.
-/// `None` means the user cancelled or no picker is available on this machine.
+/// `None` means the user canceled or no picker is available on this machine.
 #[cfg(windows)]
 fn pick_folder(start: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
@@ -549,7 +585,7 @@ fn pick_folder(start: &str) -> Option<String> {
     for (cmd, args) in tries {
         if let Ok(out) = std::process::Command::new(cmd).args(&args).output() {
             let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            // The picker ran: a path means a choice, empty means the user cancelled.
+            // The picker ran: a path means a choice, empty means the user canceled.
             return (!path.is_empty()).then_some(path);
         }
     }

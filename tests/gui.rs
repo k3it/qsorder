@@ -42,7 +42,7 @@ fn setup(name: &str) -> Setup {
     let dir = std::env::temp_dir().join(format!("qsorder-gui-{name}-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     let file = dir.join("config.json");
-    let (store, _) = Store::load(file.clone(), Map::new());
+    let (store, _) = Store::open_chosen(file.clone(), Map::new());
     let patch = json!({ "dir": dir.join("rec"), "remote_key": "remotekey123", "name": "Radio 1" });
     store.update(patch.as_object().unwrap()).unwrap();
     let engine = Engine::new(store.effective().unwrap(), Arc::new(Mutex::new(Ring::new(8000, 60))));
@@ -108,7 +108,7 @@ fn turning_uploads_on_needs_the_confirmation() {
     let (status, _) = s.post("/api/upload/disable", json!({}));
     assert_eq!(status, 200);
     until("the uploader to stop", || s.status()["upload"]["state"] == "Off");
-    // Turning them off keeps the confirmation, so the next tick needs no new one.
+    // Turning them off keeps the confirmation, so the next time needs no new one.
     let (status, _) = s.post("/api/config", json!({ "upload": true }));
     assert_eq!(status, 200);
 }
@@ -323,11 +323,41 @@ fn a_recording_that_cannot_be_made_full_says_why() {
 
 #[test]
 fn no_update_notice_in_a_copy_that_does_not_look() {
-    // As in a Microsoft Store copy: no notice, and the page hides the setting.
+    // As in a Microsoft Store copy.
     let s = setup("updates");
     assert_eq!(s.status()["update"], Value::Null);
-    let info: Value = serde_json::from_str(&s.get("/api/config")).unwrap();
-    assert_eq!((&info["updates"], &info["config"]["check_updates"]), (&json!(false), &json!(true)));
+}
+
+#[test]
+fn another_config_file_is_looked_at_before_the_restart() {
+    let s = setup("config-file");
+    let info = || -> Value { serde_json::from_str(&s.get("/api/config")).unwrap() };
+    let look = |file: &str| {
+        let (status, text) = s.post("/api/config-file", json!({ "file": file }));
+        (status, serde_json::from_str::<Value>(&text).unwrap_or(text.into()))
+    };
+    let (usual, note) = (s.dir.join("config.json"), s.dir.join("config-file.txt"));
+    assert_eq!((&info()["file"], &info()["file_locked"]), (&json!(usual), &json!(false)));
+
+    let (status, found) = look(s.dir.join("contest").to_str().unwrap());
+    assert_eq!(status, 200);
+    let file = s.dir.join("contest/config.json");
+    assert_eq!(found, json!({ "file": file, "exists": false, "in_use": false, "new_key": false }));
+    assert!(!file.exists() && !note.exists(), "only a question so far");
+
+    // The file in use needs no question, however it is written.
+    for same in ["", s.dir.to_str().unwrap(), usual.to_str().unwrap()] {
+        assert_eq!(look(same), (200, json!({ "file": usual, "exists": true, "in_use": true })), "{same}");
+    }
+    std::fs::write(s.dir.join("log.txt"), "73").unwrap();
+    let (status, why) = look(s.dir.join("log.txt").to_str().unwrap());
+    assert!(status == 400 && why.as_str().unwrap().ends_with("is not a qsorder config file"), "{why}");
+    assert_eq!(std::fs::read(s.dir.join("log.txt")).unwrap(), b"73");
+
+    // Not from other computers.
+    let r = s.agent.post(format!("{}/api/config-file?key=remotekey123", s.url)).header("X-Qsorder", "1");
+    let r = r.header("X-Forwarded-For", "192.0.2.7").send(json!({ "file": "" }).to_string()).unwrap();
+    assert_eq!(r.status().as_u16(), 403);
 }
 
 /// An older recording in `folder` of the test's directory.

@@ -51,9 +51,9 @@ override them for that run.
 |---|---|---|
 | `-b, --pre` | 25 | seconds before the QSO (replaces 2.x `-l`, which still works) |
 | `-d, --delay` | 20 | seconds after the QSO |
-| `--condensed` | off | cut each recording to its own QSO (see [Condensed recordings](#condensed-recordings)); `--pre` and `--delay` are then the most that is kept |
-| `--lead` | 4 | seconds that a condensed recording keeps before the first sign of its QSO |
-| `--tail` | 5 | seconds that a condensed recording keeps after the log entry, if N1MM does not send the TU |
+| `--condensed` | off | detect the start and end of each QSO and make the recording shorter when possible (see [Condensed recordings](#condensed-recordings)); `--pre` and `--delay` are then the limits |
+| `--lead` | 4 | short clip lead: seconds kept before the start of the QSO |
+| `--tail` | 5 | short clip tail: seconds kept after the log entry; a TU sent by the logger ends the tail |
 | `-i, --device` | system default | input index or part of its name |
 | `-q, --query-inputs` | — | list input devices and exit |
 | `-R, --sample-rate` | 11025 | MP3 sample rate (32 kbps CBR); [higher is not better](#sampling-rate) |
@@ -65,9 +65,9 @@ override them for that run.
 | `-p, --path` | see below | output directory: on first run, N1MM's `QsoRecording` folder (in `Documents\N1MM Logger+`) if N1MM+ is installed, otherwise `Documents\qsorder`; saved, change it in Config |
 | `--gui-port` | 8873 | web GUI at http://127.0.0.1:8873 (next free port if taken; `0` disables it) |
 | `--gui-lan` | off | let other computers open the GUI with the secret link, to watch and listen (see [Remote listening](#remote-listening)) |
-| `--config` | per user | settings file; to run several copies, give each one a folder of its own (see [Two radios on separate inputs](#two-radios-on-separate-inputs)) |
+| `--config` | see [Config file](#config-file) | config file for this run; to run several copies, give each one its own folder (see [Two radios on separate inputs](#two-radios-on-separate-inputs)) |
 | `--name` | — | name of this copy, shown in the window title, the browser tab and the top bar |
-| `-D, --debug` | off | write a debug log to `qsorder-debug-log.txt`, next to the settings file |
+| `-D, --debug` | off | write a debug log to `qsorder-debug-log.txt`, next to the config file |
 | `--upload` | off | upload each QSO clip to qsorder.hamradiomap.com (see [Upload](#upload-to-qsorderhamradiomapcom)) |
 | `--upload-max-kbps` | no cap | cap the upload speed, for shared links |
 | `--registration-code` | — | enter a registration or backfill code, once (never saved) |
@@ -95,9 +95,9 @@ has sent a new QSO.
 ### Condensed recordings
 
 In a good run, 45 seconds around each QSO also hold parts of the QSOs before and after it. With
-**Condensed** ticked in Config, or `--condensed`, qsorder cuts each recording to its own QSO. It does
+**Condensed** checked in Config, or `--condensed`, qsorder cuts each recording to its own QSO. It does
 not look for this in the audio: N1MM tells when it transmits, when the radio changes frequency and, in assisted
-categories, when a call is entered. So tick **Radio** in N1MM's Broadcast Data as well (see
+categories, when a call is entered. So check **Radio** in N1MM's Broadcast Data as well (see
 [Set up N1MM+](#set-up-n1mm-to-broadcast-contacts)). Without it, a recording begins at the log entry of the QSO
 before, but at most `--pre` seconds before its own, and ends 5 seconds after its own.
 
@@ -183,10 +183,22 @@ properly. Set `--gui-port 0` to turn the GUI off.
   off, live (bright green; dark green after half an hour with nothing sent), waiting for the network
   or stopped, with how many QSOs this PC has shared.
 
+#### Config file
+
 Settings are saved in `%APPDATA%\qsorder\config.json` on Windows, `~/.config/qsorder/config.json` on
 Linux and `~/Library/Application Support/qsorder/config.json` on macOS. A
 value in it that cannot be used goes back to its default, and a damaged file means defaults for
 all. The log says so, and the old file is kept as `config.json.bad`.
+
+To use another file, enter it under **Config file** in Config, or browse to its folder. If the file does not
+exist yet, it is created with your current settings. qsorder then restarts, and uses that file from now
+on. Leave the field empty to go back to the default file. `--config` does the same for one run, and the field is
+locked then. If the file you chose cannot be opened at startup, for example because its drive is not connected,
+qsorder uses the default file and says so in the log; the next start tries yours again.
+
+The upload key, the upload queue and the debug log are in the same folder as the config file. With a file in
+another folder, uploads start over with a new key, so enter your registration code again in Share QSOs.
+Recordings that were still waiting to upload stay in the old queue; **Rescan** in Share QSOs finds them again.
 
 If a part of qsorder fails because of a bug, that part starts again and the recording goes on;
 `qsorder-errors.txt` next to the settings says what happened. Please send it along with a bug
@@ -194,11 +206,11 @@ report.
 
 ### Remote listening
 
-Start with `--gui-lan`, or tick **Remote access** in Config and restart, to open the GUI
+Start with `--gui-lan`, or check **Remote access** in Config and restart, to open the GUI
 from another computer, for example so the team lead can replay a recent QSO or listen in. Other
 computers need the **secret link**: the address with a key at the end, such as
 `http://192.168.1.5:8873/?key=k7f3q9…`. qsorder prints it at startup, and **Copy link** in the top
-bar copies it. The key is made once and kept in the settings; tick **New link** beside Remote access
+bar copies it. The key is made once and kept in the settings; check **New link** beside Remote access
 in Config and restart to replace it, and the old link stops working. A visitor's browser keeps the key
 in a cookie, so it can drop it from the address afterwards. Allow qsorder through the Windows
 Firewall if asked.
@@ -230,7 +242,7 @@ Other programs can use the same port as qsorder, see
 ## Upload to qsorder.hamradiomap.com
 
 qsorder can upload each QSO clip to [qsorder.hamradiomap.com](https://qsorder.hamradiomap.com),
-where the station you worked can find and play it. Uploading is off until you tick
+where the station you worked can find and play it. Uploading is off until you check
 **Share QSO recordings on qsorder.hamradiomap.com** in the Share QSOs window (click the sharing
 light in the top bar), or start with `--upload`.
 
@@ -298,7 +310,7 @@ Nothing is ever sent twice.
 Files that are empty or not really MP3 or WAV are skipped and counted separately: many of them can
 mean that a copy of the recordings failed.
 
-**Files.** Two things live next to the settings file:
+**Files.** Two things live next to the config file:
 
 - `credentials.json` holds this PC's upload key. It is never shown in the GUI, also not to remote
   viewers. Keep it private: whoever has it can upload as this PC. If it is deleted, the PC
@@ -347,8 +359,8 @@ GUI:
 1. Launch N1MM+.
 2. On the entry window choose **Config → Configure Ports, Mode Control, Audio, Other…**
 3. Open the **Broadcast Data** tab.
-4. Tick the **Contact** box.
-5. For [condensed recordings](#condensed-recordings), tick **Radio** too. **External Callsign Lookup**
+4. Check the **Contact** box.
+5. For [condensed recordings](#condensed-recordings), check **Radio** too. **External Callsign Lookup**
    makes their beginning more exact, but N1MM offers it only in assisted categories; leave it if it is gray.
    Both go to the same address as Contact.
 

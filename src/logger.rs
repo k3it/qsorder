@@ -89,14 +89,14 @@ impl Heard {
             (None, Some((t, name))) => (
                 Light::On,
                 format!(
-                    "The logger is heard ({name}, {}), but no QSO yet. If one was logged, tick Contact in N1MM+: {SETUP}",
+                    "The logger is heard ({name}, {}), but no QSO yet. If one was logged, check Contact in N1MM+: {SETUP}",
                     ago(*t)
                 ),
             ),
             (None, None) => (
                 Light::Off,
                 format!(
-                    "Nothing heard from the logger yet. In N1MM+, tick Contact in {SETUP}, sent to this computer and \
+                    "Nothing heard from the logger yet. In N1MM+, check Contact in {SETUP}, sent to this computer and \
                      port {port}"
                 ),
             ),
@@ -122,7 +122,7 @@ mod tests {
         };
         let (light, text) = status(&heard, start);
         assert_eq!(light, Light::Off);
-        assert!(text.contains("tick Contact") && text.ends_with("port 12060"), "{text}");
+        assert!(text.contains("check Contact") && text.ends_with("port 12060"), "{text}");
 
         let packet = |xml: &str| read(xml, Utc::now()).unwrap();
         heard.packet(&packet("<RadioInfo><Freq>1402500</Freq></RadioInfo>"), start);

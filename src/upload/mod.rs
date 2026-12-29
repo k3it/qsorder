@@ -650,6 +650,13 @@ impl Uploader {
         Ok(Client::new(self.agent.clone(), &self.server, &c.key))
     }
 
+    /// Whether qsorder would need a new upload key with this config file: the key is in the folder of the
+    /// config file that is used now, and there is none in the other one's.
+    pub fn key_stays_behind(&self, config_file: &Path) -> bool {
+        let there = self.cred_file.file_name().map(|name| config_file.with_file_name(name));
+        self.has_key() && there.is_some_and(|f| !f.exists())
+    }
+
     fn has_key(&self) -> bool {
         lock(&self.creds).is_some()
     }
