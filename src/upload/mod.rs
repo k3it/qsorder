@@ -40,6 +40,9 @@ const REMOVE: usize = 10;
 /// The longest that a stream waits because the site wants no questions about recordings.
 const PATIENCE: Duration = Duration::from_secs(5);
 
+/// How long after a file is gone the news may come that it has another name.
+const NEWS: Duration = Duration::from_millis(500);
+
 /// How long the uploader waits for things. Tests shorten all of it.
 #[derive(Clone, Debug)]
 pub struct Timing {
@@ -981,11 +984,17 @@ impl Uploader {
         };
         let max = self.max_bytes();
         let Ok(file) = queue::read_file(&job.path) else {
-            if self.queue.to_be_removed(&job.basename) {
-                return set(&job, State::Replaced, None); // it goes under its new name
+            // Perhaps its QSO was just corrected in the log: the file has its new name a moment before
+            // the queue is told.
+            let until = Instant::now() + NEWS;
+            while !self.queue.to_be_removed(&job.basename) && Instant::now() < until {
+                thread::sleep(Duration::from_millis(20));
             }
-            set(&job, State::Rejected, Some(queue::FILE_MISSING.into()));
-            self.log(Level::Warn, format!("{name} not uploaded: the file is gone"));
+            match self.queue.set(&job, State::Rejected, Some(queue::FILE_MISSING.into())) {
+                Ok(State::Rejected) => self.log(Level::Warn, format!("{name} not uploaded: the file is gone")),
+                Ok(_) => {} // it goes under its new name
+                Err(e) => self.log(Level::Error, format!("upload: {e:#}")),
+            }
             return;
         };
         if file.size > max {

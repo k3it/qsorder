@@ -1460,3 +1460,50 @@ fn a_recording_changed_and_corrected() {
     assert_eq!((st.shared, st.queued, st.conflict, st.rejected), (2, 0, 0, 0));
     u.stop();
 }
+
+#[test]
+fn a_clip_that_gets_shorter_while_it_is_sent_goes_again_at_once() {
+    let s = Station::new("shorter");
+    let mut cfg = s.engine.cfg();
+    cfg.upload_max_kbps = Some(8); // 3000 bytes take 3 s
+    s.engine.set_cfg(cfg);
+    let u = s.uploader();
+    let clip = s.clip("W1AW");
+    let start = Instant::now();
+    u.enqueue(&clip, true);
+    until("the start", || u.state_of(&clip) == Some(State::Uploading));
+    thread::sleep(Duration::from_millis(300));
+    std::fs::write(&clip, "ID3 a shorter one").unwrap();
+    u.on_clip(ClipNews::Changed { path: &clip });
+    until("the new one", || done(&u, &clip) && on_site(&s, &clip) == Some(md5(&clip)));
+    // Not after the 30 s that the site has to answer.
+    assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+    assert_eq!((status(&u).queued, status(&u).rejected), (0, 0));
+    u.stop();
+}
+
+#[test]
+fn a_clip_whose_new_name_is_not_known_yet_is_not_missing() {
+    let s = Station::new("name-later");
+    s.server.state().broken = Some("w1aw".into());
+    let u = s.uploader();
+    let old = s.clip("W1AW");
+    u.enqueue(&old, true);
+    until("a try", || !s.server.seen("put").is_empty());
+    // It has its new name for a moment before the uploads are told.
+    let new = s.clip("W1AX");
+    std::fs::remove_file(&old).unwrap();
+    thread::sleep(Duration::from_millis(250));
+    u.on_clip(ClipNews::Renamed { from: &old, to: &new });
+    until("the new name", || done(&u, &new) && status(&u).queued == 0);
+    assert_eq!((status(&u).rejected, s.log_has("the file is gone")), (0, 0));
+    // Without news it is missing after all.
+    let gone = s.clip("G3AAA");
+    s.server.state().broken = Some("g3aaa".into());
+    u.enqueue(&gone, true);
+    until("a try", || s.server.seen("put").iter().any(|p| p.path.contains("g3aaa")));
+    std::fs::remove_file(&gone).unwrap();
+    until("the end", || u.state_of(&gone) == Some(State::Rejected));
+    until("the message", || s.log_has("the file is gone") == 1);
+    u.stop();
+}
