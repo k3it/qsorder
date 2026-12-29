@@ -44,7 +44,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast # one run shows all that fails
       - run: cargo build --release --locked
       - name: Universal macOS binary (Apple Silicon and Intel)
         if: runner.os == 'macOS'

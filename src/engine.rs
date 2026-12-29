@@ -1615,7 +1615,12 @@ mod tests {
         let until = Instant::now() + Duration::from_secs(10);
         while !done() {
             assert!(Instant::now() < until, "timed out waiting for {what}: {:?}", texts(e));
-            lock(&e.ring).push((0..80).map(|n| [(n % 20) * 1000; 2]), Utc::now());
+            // As much as was heard since the last time, which on a slow machine is more than 10 ms.
+            let (mut ring, now) = (lock(&e.ring), Utc::now());
+            let since = ring.time_at(ring.written()).map_or(10_000, |at| (now - at).num_microseconds().unwrap_or(0));
+            let frames = since.max(0) * i64::from(ring.rate()) / 1_000_000;
+            ring.push((0..frames).map(|n| [(n % 20) as i16 * 1000; 2]), now);
+            drop(ring);
             thread::sleep(Duration::from_millis(10));
         }
     }
