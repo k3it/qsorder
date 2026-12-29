@@ -1,7 +1,7 @@
 //! Fixed-size stereo audio ring indexed by an absolute frame counter, with a wall-clock anchor
 //! that maps UTC time to frame numbers.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub type Frame = [i16; 2];
@@ -105,6 +105,12 @@ impl Ring {
         Some((frame as i64 + delta).max(0) as u64)
     }
 
+    /// When a frame was (or will be) captured. `None` until audio has arrived.
+    pub fn time_at(&self, frame: u64) -> Option<DateTime<Utc>> {
+        let (at, anchor) = self.anchor?;
+        Some(at + frames_to_time(frame as i64 - anchor as i64, self.rate))
+    }
+
     /// Copies frames `[from, to)`, clamped to what the ring holds.
     pub fn read(&self, from: u64, to: u64) -> Vec<Frame> {
         let (from, to) = (from.max(self.oldest()), to.min(self.written));
@@ -132,6 +138,11 @@ impl Ring {
         let frames = self.read(from, self.written);
         [0, 1].map(|ch| peak_db(frames.iter().map(|f| &f[ch])))
     }
+}
+
+/// How long this many frames take.
+pub fn frames_to_time(frames: i64, rate: u32) -> TimeDelta {
+    TimeDelta::microseconds(frames * 1_000_000 / rate as i64)
 }
 
 /// Copies `src` into `buf` from index `at`, wrapping around; `src` must fit.

@@ -11,7 +11,7 @@ use serde::Deserialize;
 use std::{
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const LATEST: &str = "https://api.github.com/repos/k3it/qsorder/releases/latest";
@@ -33,8 +33,8 @@ pub struct Updates {
 }
 
 impl Updates {
-    /// Starts looking, while `check_updates` is on. `None` where it makes no sense: the Microsoft
-    /// Store updates its own copies, and a build without a CI build number is a developer's.
+    /// Starts looking. `None` where it makes no sense: the Microsoft Store updates its own copies, and
+    /// a build without a CI build number is a developer's.
     pub fn spawn(engine: Arc<Engine>) -> Option<Arc<Self>> {
         let this = parse(env!("CARGO_PKG_VERSION")).filter(|v| v[2] != 0)?;
         if from_store() {
@@ -44,23 +44,18 @@ impl Updates {
         let updates = Arc::clone(&me);
         crash::keep_running(&Arc::clone(&engine), "looking for a newer release", move || {
             let agent = crate::upload::client::agent();
-            let mut next = Instant::now() + FIRST;
+            thread::sleep(FIRST);
             loop {
-                thread::sleep(Duration::from_secs(5)); // so that turning it on or off needs no restart
-                if !engine.cfg().check_updates || Instant::now() < next {
-                    continue;
-                }
-                next = Instant::now()
-                    + match latest(&agent, &engine) {
-                        Ok(v) => {
-                            updates.found(&engine, this, v);
-                            DAILY
-                        }
-                        Err(e) => {
-                            log::debug!("update check: {e:#}");
-                            RETRY
-                        }
-                    };
+                thread::sleep(match latest(&agent, &engine) {
+                    Ok(v) => {
+                        updates.found(&engine, this, v);
+                        DAILY
+                    }
+                    Err(e) => {
+                        log::debug!("update check: {e:#}");
+                        RETRY
+                    }
+                });
             }
         });
         Some(me)

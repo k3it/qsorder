@@ -47,9 +47,13 @@ fn main() -> anyhow::Result<()> {
     // QSORDER_DEMO_LAN=1: remote access on, to try the secret link and live listening.
     let lan = std::env::var_os("QSORDER_DEMO_LAN").is_some();
     let remote_key = if lan { qsorder::config::new_key() } else { String::new() };
+    let condensed = std::env::var_os("QSORDER_DEMO_CONDENSED").is_some();
     let cfg = Config {
-        pre: 6,
-        post: 2,
+        pre: if condensed { 12 } else { 6 },
+        post: if condensed { 8 } else { 2 },
+        // QSORDER_DEMO_CONDENSED=1: condensed recordings, and the hourly files to make them full again.
+        condensed,
+        continuous: condensed,
         dir: dir.join("clips"),
         gui_port: 8099,
         port: 12099,
@@ -112,13 +116,25 @@ fn main() -> anyhow::Result<()> {
 
     let e = Arc::clone(&engine);
     thread::spawn(move || {
-        let xml = include_str!("../tests/udp-test-packet.xml");
+        let xml = include_str!("../tests/udp-test-packet.xml").replace("<IsRunQSO>0", "<IsRunQSO>1");
+        let radio = |sending: &str, key: &str| {
+            let xml = format!(
+                "<RadioInfo><StationName>POBEGUNCHIK</StationName><RadioNr>1</RadioNr><Freq>1402500</Freq>\
+                 <IsTransmitting>{sending}</IsTransmitting><FunctionKeyCaption>{key}</FunctionKeyCaption></RadioInfo>"
+            );
+            e.on_packet(xml.as_bytes(), Utc::now());
+        };
         for call in ["UT0UM", "DL1ABC", "W1AW/4", "JA1NUT", "G4XYZ"].into_iter().cycle() {
             thread::sleep(Duration::from_secs(3));
+            radio("True", "F2 Exch");
+            thread::sleep(Duration::from_secs(3));
+            radio("True", "F3 Tu");
             let now = Utc::now();
             let ts = now.format("%Y-%m-%d %H:%M:%S").to_string();
             e.on_packet(xml.replace("2016-04-15 02:47:45", &ts).replace("UT0UM", call).as_bytes(), now);
-            thread::sleep(Duration::from_secs(20));
+            thread::sleep(Duration::from_secs(2));
+            radio("False", "");
+            thread::sleep(Duration::from_secs(15));
         }
     });
     let e = Arc::clone(&engine);

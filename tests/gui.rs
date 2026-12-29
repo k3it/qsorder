@@ -6,6 +6,7 @@ use chrono::Utc;
 use qsorder::{
     audio::Capture,
     config::Store,
+    dropbox::Dropbox,
     engine::{Clip, Engine, Level, lock},
     ring::Ring,
     upload::{Options, Timing, Uploader},
@@ -42,8 +43,8 @@ fn setup(name: &str) -> Setup {
     let dir = std::env::temp_dir().join(format!("qsorder-gui-{name}-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     let file = dir.join("config.json");
-    let (store, _) = Store::load(file.clone(), Map::new());
-    let patch = json!({ "dir": dir.join("rec"), "remote_key": "remotekey123" });
+    let (store, _) = Store::open_chosen(file.clone(), Map::new());
+    let patch = json!({ "dir": dir.join("rec"), "remote_key": "remotekey123", "name": "Radio 1" });
     store.update(patch.as_object().unwrap()).unwrap();
     let engine = Engine::new(store.effective().unwrap(), Arc::new(Mutex::new(Ring::new(8000, 60))));
     let server = FakeServer::start();
@@ -108,9 +109,47 @@ fn turning_uploads_on_needs_the_confirmation() {
     let (status, _) = s.post("/api/upload/disable", json!({}));
     assert_eq!(status, 200);
     until("the uploader to stop", || s.status()["upload"]["state"] == "Off");
-    // Turning them off keeps the confirmation, so the next tick needs no new one.
+    // Turning them off keeps the confirmation, so the next time needs no new one.
     let (status, _) = s.post("/api/config", json!({ "upload": true }));
     assert_eq!(status, 200);
+}
+
+#[test]
+fn turning_uploads_on_asks_about_dropbox_first() {
+    let s = setup("dropbox");
+    let (inside, outside) = (s.dir.join("Dropbox/Apps/QsoRecording"), s.dir.join("rec"));
+    std::fs::create_dir_all(&inside).unwrap();
+    let info = s.dir.join("info.json");
+    std::fs::write(&info, json!({ "personal": { "path": s.dir.join("Dropbox") } }).to_string()).unwrap();
+    s.engine.dropbox.set(Dropbox::at(info)).ok().unwrap();
+    let set = |patch: Value| s.post("/api/config", patch).0;
+    let config = || -> Value { serde_json::from_str(&s.get("/api/config")).unwrap() };
+    let told = || s.engine.events_since(0).iter().filter(|e| e.text.contains("the Dropbox folder")).count();
+    assert_eq!(config()["dropbox"], false);
+
+    assert_eq!(set(json!({ "dir": inside })), 200);
+    assert_eq!(config()["dropbox"], true);
+    let (status, text) = s.post("/api/upload/enable", json!({}));
+    assert_eq!((status, text.as_str()), (409, "dropbox"));
+    assert_eq!((config()["config"]["upload"].clone(), told()), (json!(false), 0));
+
+    // Another folder, or turned on all the same.
+    assert_eq!(set(json!({ "dir": outside })), 200);
+    assert_eq!(s.post("/api/upload/enable", json!({})).0, 200);
+    s.post("/api/upload/disable", json!({}));
+    assert_eq!(set(json!({ "dir": inside })), 200);
+    assert_eq!(set(json!({ "upload": true })), 400, "no way around the question");
+    assert_eq!(s.post("/api/upload/enable", json!({ "anyway": true })).0, 200);
+    assert_eq!(config()["config"]["upload"], true);
+
+    // Uploads that are on stay on, and the log tells once.
+    for dir in [&outside, &inside, &outside, &inside] {
+        assert_eq!(set(json!({ "dir": dir })), 200);
+        assert_eq!(config()["config"]["upload"], true);
+    }
+    assert_eq!(told(), 1);
+    let log = s.remote("/api/status")["events"].to_string();
+    assert!(!log.contains(&*s.dir.to_string_lossy()), "{log}");
 }
 
 #[test]
@@ -193,10 +232,13 @@ fn codes_switch_accounts_only_when_asked_and_add_backfill() {
 #[test]
 fn other_computers_cannot_act() {
     let s = setup("remote");
-    for action in ["enable", "disable", "connect", "disconnect", "buy", "rescan", "queue-older", "contact"] {
+    let uploads = ["enable", "disable", "connect", "disconnect", "buy", "rescan", "queue-older", "contact"];
+    for action in
+        uploads.map(|a| format!("upload/{a}")).into_iter().chain(["clip/1/full".into(), "clip/1/short".into()])
+    {
         let r = s
             .agent
-            .post(format!("{}/api/upload/{action}?key=remotekey123", s.url))
+            .post(format!("{}/api/{action}?key=remotekey123", s.url))
             .header("X-Forwarded-For", "192.0.2.7")
             .send("{}")
             .unwrap();
@@ -205,6 +247,8 @@ fn other_computers_cannot_act() {
     // They may watch: the sharing light and the count, nothing about the account.
     assert_eq!(s.remote("/api/status")["upload"], json!({ "enabled": false, "light": "off", "shared": 0 }));
     assert_eq!(s.status()["upload"]["light"], "off", "this computer sees it all");
+    // Which copy it is, if there are several.
+    assert_eq!((&s.status()["name"], &s.remote("/api/status")["name"]), (&json!("Radio 1"), &json!("Radio 1")));
     assert!(s.status()["upload"]["limits"].is_null());
     assert!(s.server.state().seen.is_empty(), "nothing reached the site");
 }
@@ -238,7 +282,7 @@ fn a_player_can_seek_in_a_recording() {
     s.engine.log(
         Level::Info,
         "saved".into(),
-        Some(Clip { call, band, mode, contest, secs: Some(1.0), peak_db: Some(0.0), path }),
+        Some(Clip { call, band, mode, contest, secs: Some(1.0), peak_db: Some(0.0), full: None, path }),
     );
     let id = s.engine.events_since(0)[0].id;
     let get = |range: &str| {
@@ -260,12 +304,61 @@ fn a_player_can_seek_in_a_recording() {
 }
 
 #[test]
+fn a_recording_that_cannot_be_made_full_says_why() {
+    let s = setup("switch");
+    let path = s.dir.join("a.mp3");
+    std::fs::write(&path, "0123456789").unwrap();
+    let word = String::new;
+    let (call, band, mode, contest) = ("DL1ABC".into(), word(), word(), word());
+    let clip = Clip { call, band, mode, contest, secs: Some(1.0), peak_db: Some(0.0), full: None, path: path.clone() };
+    s.engine.log(Level::Info, "saved".into(), Some(clip));
+    assert_eq!(s.status()["events"][0]["clip"]["full"], Value::Null, "the page shows no icon");
+    let post = |what: &str| s.post(&format!("/api/clip/{what}"), json!({}));
+    assert_eq!(post("1/full"), (409, "this recording was never condensed".into()));
+    assert_eq!(post("2/short"), (409, "this recording is not in the list any more".into()));
+    for nonsense in ["1/longer", "1", "x/full", "1/full/2"] {
+        assert_eq!(post(nonsense).0, 404, "{nonsense}");
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
+}
+
+#[test]
 fn no_update_notice_in_a_copy_that_does_not_look() {
-    // As in a Microsoft Store copy: no notice, and the page hides the setting.
+    // As in a Microsoft Store copy.
     let s = setup("updates");
     assert_eq!(s.status()["update"], Value::Null);
-    let info: Value = serde_json::from_str(&s.get("/api/config")).unwrap();
-    assert_eq!((&info["updates"], &info["config"]["check_updates"]), (&json!(false), &json!(true)));
+}
+
+#[test]
+fn another_config_file_is_looked_at_before_the_restart() {
+    let s = setup("config-file");
+    let info = || -> Value { serde_json::from_str(&s.get("/api/config")).unwrap() };
+    let look = |file: &str| {
+        let (status, text) = s.post("/api/config-file", json!({ "file": file }));
+        (status, serde_json::from_str::<Value>(&text).unwrap_or(text.into()))
+    };
+    let (usual, note) = (s.dir.join("config.json"), s.dir.join("config-file.txt"));
+    assert_eq!((&info()["file"], &info()["file_locked"]), (&json!(usual), &json!(false)));
+
+    let (status, found) = look(s.dir.join("contest").to_str().unwrap());
+    assert_eq!(status, 200);
+    let file = s.dir.join("contest/config.json");
+    assert_eq!(found, json!({ "file": file, "exists": false, "in_use": false, "new_key": false }));
+    assert!(!file.exists() && !note.exists(), "only a question so far");
+
+    // The file in use needs no question, however it is written.
+    for same in ["", s.dir.to_str().unwrap(), usual.to_str().unwrap()] {
+        assert_eq!(look(same), (200, json!({ "file": usual, "exists": true, "in_use": true })), "{same}");
+    }
+    std::fs::write(s.dir.join("log.txt"), "73").unwrap();
+    let (status, why) = look(s.dir.join("log.txt").to_str().unwrap());
+    assert!(status == 400 && why.as_str().unwrap().ends_with("is not a qsorder config file"), "{why}");
+    assert_eq!(std::fs::read(s.dir.join("log.txt")).unwrap(), b"73");
+
+    // Not from other computers.
+    let r = s.agent.post(format!("{}/api/config-file?key=remotekey123", s.url)).header("X-Qsorder", "1");
+    let r = r.header("X-Forwarded-For", "192.0.2.7").send(json!({ "file": "" }).to_string()).unwrap();
+    assert_eq!(r.status().as_u16(), 403);
 }
 
 /// An older recording in `folder` of the test's directory.

@@ -2,7 +2,7 @@
 //!
 //! One setting serves CW and SSB: a 46 ms Blackman-Harris window. Its ~-92 dB sidelobes keep a
 //! strong signal (a loud contest station) from splattering into a vertical smear across the
-//! display, the way a Hann window's -31 dB sidelobes would, and its tight central taper localises
+//! display, the way a Hann window's -31 dB sidelobes would, and its tight central taper localizes
 //! the keying in time so CW dits and the gaps between them stay crisp. The main lobe is still
 //! narrow enough (~-3 dB at ~40 Hz) to separate CW signals and voice harmonics. The FFT is
 //! zero-padded to bins of 12 Hz or less, with 100 columns a second.

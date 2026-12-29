@@ -1,4 +1,5 @@
-//! N1MM Logger+ UDP packets: `<contactinfo>` for a new contact, `<contactreplace>` for an edited one.
+//! N1MM Logger+ UDP packets: `<contactinfo>` for a new contact, `<contactreplace>` for an edited one,
+//! `<lookupinfo>` for a call entered, and `<RadioInfo>` about a radio.
 
 use chrono::{DateTime, NaiveDate, Utc};
 use std::path::{Path, PathBuf};
@@ -37,6 +38,31 @@ pub struct Contact {
     pub original: bool,
     /// Logged while running (calling CQ), or in search and pounce; `None` if the logger does not say.
     pub run: Option<bool>,
+    /// The name of the computer it was logged on; empty from loggers without one.
+    pub computer: String,
+}
+
+/// What `<RadioInfo>` tells: sent at every change, and every 10 s.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RadioInfo {
+    pub computer: String,
+    pub radio: u32,
+    /// In units of 10 Hz; 0 if it is not told.
+    pub freq: i64,
+    /// A message that N1MM sends is on air. It does not know of a microphone or a paddle.
+    pub sending: bool,
+    /// The function key that was pressed last, such as "F1 Cq". It may stay for minutes after one
+    /// that sent nothing.
+    pub message: String,
+}
+
+/// A call was entered: N1MM looks it up. Only in assisted categories, and it may come seconds late.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lookup {
+    pub computer: String,
+    pub radio: u32,
+    /// When it was entered, in whole seconds.
+    pub time: DateTime<Utc>,
 }
 
 /// A contact that was edited in the log.
@@ -70,7 +96,9 @@ pub enum Packet {
     /// N1MM's `<contactreplace>`, if it has the old call and time: without them there is no telling
     /// which contact it is about.
     Corrected(Correction),
-    /// Anything else, with its name: deletes, lookups, scores, spots, radio info...
+    Lookup(Lookup),
+    Radio(RadioInfo),
+    /// Anything else, with its name: deletes, scores, spots...
     Other(String),
 }
 
@@ -81,6 +109,10 @@ pub fn read(xml: &str, now: DateTime<Utc>) -> Option<Packet> {
     let name = root.tag_name().name();
     let known = if name.eq_ignore_ascii_case("contactreplace") {
         correction(root, now).map(Packet::Corrected)
+    } else if name.eq_ignore_ascii_case("lookupinfo") {
+        lookup(root, now).map(Packet::Lookup)
+    } else if name.eq_ignore_ascii_case("radioinfo") {
+        radio(root).map(Packet::Radio)
     } else if NOT_CONTACTS.iter().any(|t| name.eq_ignore_ascii_case(t)) {
         None
     } else {
@@ -99,6 +131,26 @@ fn correction(packet: roxmltree::Node, now: DateTime<Utc>) -> Option<Correction>
     let old_call = Some(text(packet, "oldcall")).filter(|c| !c.is_empty())?;
     let old_time = parse_time(&text(packet, "oldtimestamp"), now)?;
     Some(Correction { contact: contact(packet, now)?, old_call, old_time })
+}
+
+fn lookup(packet: roxmltree::Node, now: DateTime<Utc>) -> Option<Lookup> {
+    let radio = text(packet, "radionr").parse().ok()?;
+    Some(Lookup { computer: text(packet, "StationName"), radio, time: parse_time(&text(packet, "timestamp"), now)? })
+}
+
+fn radio(packet: roxmltree::Node) -> Option<RadioInfo> {
+    let sending = match text(packet, "IsTransmitting").to_ascii_lowercase().as_str() {
+        "true" | "1" => true,
+        "false" | "0" => false,
+        _ => return None,
+    };
+    Some(RadioInfo {
+        computer: text(packet, "StationName"),
+        radio: text(packet, "RadioNr").parse().ok()?,
+        freq: text(packet, "Freq").parse().unwrap_or(0),
+        sending,
+        message: text(packet, "FunctionKeyCaption"),
+    })
 }
 
 /// The text of a field; empty if there is none.
@@ -130,6 +182,7 @@ fn contact(packet: roxmltree::Node, now: DateTime<Utc>) -> Option<Contact> {
             "0" | "false" => Some(false),
             _ => None,
         },
+        computer: get("StationName"),
     })
 }
 
@@ -228,6 +281,26 @@ mod tests {
         assert_eq!(read("garbage", now), None);
         assert!(parse(&PACKET.replace("2016-04-15 02:47:45", "blah"), now).is_none());
         assert!(parse(&PACKET.replace("<mycall>K3IT</mycall>", "<mycall></mycall>"), now).is_none());
+    }
+
+    #[test]
+    fn parses_lookups_and_radio_info() {
+        let now = at("2016-04-15T02:47:46Z");
+        let lookup = PACKET.replace("contactinfo", "lookupinfo").replace("<radionr>1", "<radionr>2");
+        let time = at("2016-04-15T02:47:45Z");
+        let computer = "POBEGUNCHIK".to_owned();
+        assert_eq!(parse(PACKET, now).unwrap().computer, computer);
+        assert_eq!(read(&lookup, now), Some(Packet::Lookup(Lookup { computer, radio: 2, time })));
+
+        let xml = "<RadioInfo><app>N1MM</app><StationName>SHACK</StationName><RadioNr>1</RadioNr><Freq>1402500</Freq>\
+                   <IsTransmitting>True</IsTransmitting><FunctionKeyCaption>F1 Cq</FunctionKeyCaption></RadioInfo>";
+        let on =
+            RadioInfo { computer: "SHACK".into(), radio: 1, freq: 1402500, sending: true, message: "F1 Cq".into() };
+        assert_eq!(read(xml, now), Some(Packet::Radio(on.clone())));
+        let off = xml.replace("True", "False").replace("F1 Cq", "");
+        assert_eq!(read(&off, now), Some(Packet::Radio(RadioInfo { sending: false, message: "".into(), ..on })));
+        // From a version that does not tell.
+        assert_eq!(read(&xml.replace("IsTransmitting", "X"), now), Some(Packet::Other("RadioInfo".into())));
     }
 
     #[test]

@@ -109,10 +109,18 @@ pub fn start(
         format!("qsorder {} - QSO recorder for N1MM Logger+", env!("CARGO_PKG_VERSION")),
         format!("  settings   {}", store.file.display()),
         format!("  input      {}", lock(&capture.device)),
-        format!("  clip       {}s before + {}s after each QSO, {} Hz mp3", c.pre, c.post, c.rate),
+        if c.condensed {
+            let (pre, post) = (c.pre, c.post);
+            format!("  clip       cut to each QSO, at most {pre}s before + {post}s after it, {} Hz mp3", c.rate)
+        } else {
+            format!("  clip       {}s before + {}s after each QSO, {} Hz mp3", c.pre, c.post, c.rate)
+        },
         format!("  output     {}", std::path::absolute(&c.dir)?.display()),
         format!("  UDP port   {}", c.port),
     ];
+    if !c.name.is_empty() {
+        s.push(format!("  name       {}", c.name));
+    }
     if c.so2r {
         s.push("  SO2R       radio 1 = left, radio 2 = right".into());
     }
@@ -156,6 +164,7 @@ pub fn start(
     };
     if c.upload {
         s.push(format!("  upload     QSO clips to {server}"));
+        engine.warn_of_dropbox();
     }
     if let (Some(u), Some(code)) = (&uploader, upload_args.code) {
         let u = Arc::clone(u);

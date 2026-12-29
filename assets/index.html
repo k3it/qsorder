@@ -149,6 +149,15 @@ h3 { margin: 0; font-size: 13px; }
   background: none; border: 0; border-bottom: 1px solid var(--face); cursor: pointer;
 }
 .card:hover { background: var(--face-2); }
+#clips li { display: flex; }
+#clips .card { flex: 1; min-width: 0; }
+/* Condensed or full; the column is there only if a recording has one. */
+.cut { display: none; flex: none; place-items: center; width: 34px; padding: 0; background: none; border: 0; border-bottom: 1px solid var(--face); color: var(--dim); }
+.cuts .cut { display: grid; }
+.cut svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+button.cut { cursor: pointer; }
+button.cut:hover:not(:disabled) { background: var(--face-2); color: var(--text); }
+button.cut:disabled { cursor: default; opacity: .4; }
 .card:focus-visible { outline-offset: -3px; }
 .card.current { background: var(--current); }
 .card b { min-width: 9ch; }
@@ -177,6 +186,7 @@ fieldset { margin: 0; padding: 2px 9px 6px; border: 1px solid var(--lo); box-sha
 legend { padding: 0 5px; font-weight: 700; color: var(--accent); }
 :root[data-theme="dark"] legend { color: #8bb8f5; }
 .field { display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 1px 8px; align-items: center; }
+.field.sub { margin-left: 16px; }
 .field .hint { grid-column: 2; font-size: 12px; line-height: 1.3; color: var(--dim); overflow-wrap: anywhere; }
 .field .hint.warn { color: var(--warn); }
 .field .unit { display: flex; align-items: center; gap: 6px; }
@@ -186,7 +196,6 @@ legend { padding: 0 5px; font-weight: 700; color: var(--accent); }
 .field .browse .input { flex: 1; min-width: 0; }
 .field .browse .btn { flex: 0 0 auto; padding-inline: 8px; display: inline-flex; align-items: center; }
 #groups { gap: 6px; }
-.actions { position: sticky; bottom: 0; padding: 8px 0; background: var(--face); }
 .notice { padding: 7px 10px; background: var(--face-2); border-left: 4px solid var(--ok); overflow-wrap: anywhere; }
 .notice.warn { border-color: #d9a820; color: inherit; }
 .notice.error { border-color: var(--danger); color: inherit; }
@@ -224,7 +233,7 @@ legend { padding: 0 5px; font-weight: 700; color: var(--accent); }
 #ask { max-width: min(440px, calc(100vw - 20px)); padding: 0; color: var(--text); }
 #ask::backdrop { background: rgba(0,0,0,.35); }
 #ask p { margin: 4px 2px 8px; }
-#ask .row { justify-content: flex-end; }
+#ask .row { justify-content: flex-end; flex-wrap: wrap; }
 </style>
 <script>
 // Before first paint, so the theme never flashes.
@@ -241,13 +250,13 @@ systemDark.onchange = applyTheme;
 <header class="warpcenter">
   <h1 class="brand">
     <img src="/qsorder-mark.png" alt="">
-    Qsorder
+    Qsorder <span id="name"></span>
   </h1>
   <span id="remote" hidden></span>
   <span id="conn" class="dim" role="status"></span>
   <span id="logger" role="img" data-light="off" hidden><span class="dot"></span></span>
   <span id="lan" class="dim" hidden>· Remote GUI (read only): <a id="url" class="mono" target="_blank" rel="noopener" title="The address without its key. Copy link gives the full secret link to pass on."></a><button id="copy" class="btn" type="button" title="Copy the secret link: anyone who has it can watch and listen">Copy link</button></span>
-  <a id="update" class="local-only" target="_blank" rel="noopener" title="Opens the download page. Nothing is installed by itself; Config turns this notice off." hidden></a>
+  <a id="update" class="local-only" target="_blank" rel="noopener" title="Opens the download page. Nothing is installed by itself." hidden></a>
   <button id="listen" class="btn remote-only" type="button" title="Listen to the station's audio as it happens"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12"/></svg><span>Listen live</span></button>
   <span id="listen-state" class="dim remote-only" role="status"></span>
   <span class="grow"></span>
@@ -270,9 +279,9 @@ systemDark.onchange = applyTheme;
         <span><span class="key right" title="Right channel">R</span> <span id="peak-right" class="mono peak"></span></span>
         <span class="grow"></span>
         <label>Spectrogram <select id="span" class="input"><option value="0">full</option><option value="3000">3 kHz</option><option value="1000">1 kHz</option></select></label>
-        <label title="L and R: the left channel in blue and the right in orange, white where both have a signal. Normal colours mean that both channels are the same.">Channel <select id="ch" class="input"><option value="stereo">L and R</option><option value="mix">L+R</option><option value="left">L</option><option value="right">R</option></select></label>
+        <label title="L and R: the left channel in blue and the right in orange, white where both have a signal. Normal colors mean that both channels are the same.">Channel <select id="ch" class="input"><option value="stereo">L and R</option><option value="mix">L+R</option><option value="left">L</option><option value="right">R</option></select></label>
         <label title="Brightness: shifts the noise floor darker or brighter (the floor is tracked automatically)"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M19.1 4.9l-1.8 1.8M6.7 17.3l-1.8 1.8"/></svg><input id="bright" type="range" min="-20" max="20" step="1" value="0" aria-label="Brightness"></label>
-        <label title="Contrast: higher pulls weak signals just above the noise up to bright colours"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 010 18z" fill="currentColor"/></svg><input id="contrast" type="range" min="-10" max="10" step="1" value="0" aria-label="Contrast"></label>
+        <label title="Contrast: higher pulls weak signals just above the noise up to bright colors"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 010 18z" fill="currentColor"/></svg><input id="contrast" type="range" min="-10" max="10" step="1" value="0" aria-label="Contrast"></label>
       </div>
       <div class="row local-only">
         <label for="input">Input</label>
@@ -303,9 +312,6 @@ systemDark.onchange = applyTheme;
       <div id="groups" class="body" style="padding:0"></div>
       <div id="msg" class="notice" role="status" hidden></div>
       <div id="restart" class="notice warn row" hidden><span class="grow">Some changes need a restart to take effect.</span><button type="button" class="btn">Restart now</button></div>
-      <div class="row actions">
-        <button class="btn" type="button" id="defaults" title="Restore every setting to its default value">Restore defaults</button>
-      </div>
       <div class="dim" style="font-size:12px;overflow-wrap:anywhere">Changes save automatically to <span id="file"></span></div>
     </form>
 </section>
@@ -317,6 +323,7 @@ systemDark.onchange = applyTheme;
       <div class="hint">Makes individual QSO audio indexed and available at qsorder.hamradiomap.com. Hotkey, Snapped audio buffer and continuous recordings are not uploaded.</div>
       <div id="up-off" class="hint warn" hidden>Uploads are not possible this run; see the log.</div>
       <div id="up-lock" class="hint" hidden>Set on the command line for this run.</div>
+      <div id="up-dropbox" class="hint warn" hidden>The output folder is in the Dropbox folder that the site reads, so each QSO gets there two ways. It counts once, but one way is enough: uncheck this, or choose another output folder in Config. With both, a search box on your QRZ page shows only the Dropbox recordings, unless this PC and the Dropbox are connected to the same account.</div>
       <div id="up-more" class="body" style="padding:0;gap:8px">
         <fieldset>
           <legend>This PC</legend>
@@ -401,18 +408,25 @@ addEventListener('keydown', e => {
 });
 
 /** Asks a question in the page: true for `yes`. The browser's own confirm() and prompt() do
-    nothing in the desktop app on macOS. With `value`, shows a text to copy instead. */
-function ask(title, text, yes, value) {
+    nothing in the desktop app on macOS. With `value`, shows a text to copy instead. `more` puts
+    other answers in place of Cancel, `{ answer: button }`, and one of them may be the result. With
+    `tell`, there is nothing to answer. */
+function ask(title, text, yes, { value, more = {}, tell } = {}) {
   const d = $('ask');
+  const others = Object.entries(more).map(([answer, t]) => el('button', { className: 'btn', value: answer }, t));
   $('ask-title').textContent = title;
   $('ask-text').textContent = text;
   $('ask-value').hidden = value === undefined;
   $('ask-value').value = value ?? '';
   $('ask-yes').textContent = yes;
-  $('ask-no').hidden = value !== undefined;
+  $('ask-no').hidden = tell || value !== undefined || others.length > 0;
+  $('ask-yes').after(...others);
   return new Promise(done => {
     d.returnValue = '';
-    d.addEventListener('close', () => done(d.returnValue === 'yes'), { once: true });
+    d.addEventListener('close', () => {
+      others.forEach(b => b.remove());
+      done(d.returnValue in more ? d.returnValue : d.returnValue === 'yes');
+    }, { once: true });
     d.showModal();
     if (value !== undefined) $('ask-value').select();
   });
@@ -432,7 +446,7 @@ $('copy').onclick = async () => {
     $('copy').textContent = 'Copied';
     setTimeout(() => $('copy').textContent = 'Copy link', 1500);
   } catch {
-    ask('Secret link', 'Copy this link. Anyone who has it can watch and listen.', 'Close', secretLink);
+    ask('Secret link', 'Copy this link. Anyone who has it can watch and listen.', 'Close', { value: secretLink });
   }
 };
 
@@ -527,23 +541,23 @@ tick();
 /* ---------- waterfall ---------- */
 
 // The server sends 100 spectra a second, one byte per frequency bin in 0.5 dB steps. Each one is
-// a pixel column. Colours stretch from around the noise floor to the strongest signals, so
+// a pixel column. Colors stretch from around the noise floor to the strongest signals, so
 // weak CW shows up without the noise (or the softer parts of speech) being cut away.
 //
 // Display enhancements follow the approach Alex Shovkoplyas VE3NEA describes for CW Skimmer /
-// SkyRoof: a discrete colour palette that spends many high-luminance steps just above the noise
+// SkyRoof: a discrete color palette that spends many high-luminance steps just above the noise
 // floor (so faint keying envelopes stand out), a tracked reference level, and a dynamic-range
-// curve that lifts weak signals without strong ones blooming into neighbouring bins.
+// curve that lifts weak signals without strong ones blooming into neighboring bins.
 const palette = stops => Array.from({ length: 256 }, (_, i) => {
   const p = i / 255 * (stops.length - 1), k = Math.min(Math.floor(p), stops.length - 2);
   return stops[k].map((c, j) => Math.round(c + (stops[k + 1][j] - c) * (p - k)));
 });
 const rgba = (r, g, b) => 0xff000000 | b << 16 | g << 8 | r; // little-endian
 const PALETTE = Uint32Array.from(palette([[2, 6, 18], [10, 30, 92], [20, 96, 176], [34, 176, 200], [120, 224, 150], [248, 236, 120], [255, 255, 255]]), c => rgba(...c));
-// Both channels in one picture: their colours are added up. Blue and orange are complementary, so
-// a signal in both channels comes out white, and they stay apart for the colour-blind.
-const LEFT_COLOURS = palette([[1, 3, 9], [0, 34, 86], [0, 80, 165], [10, 125, 230], [60, 175, 255]]);
-const RIGHT_COLOURS = palette([[3, 3, 5], [80, 28, 0], [165, 70, 0], [240, 110, 0], [255, 150, 30]]);
+// Both channels in one picture: their colors are added up. Blue and orange are complementary, so
+// a signal in both channels comes out white, and they stay apart for the color-blind.
+const LEFT_COLORS = palette([[1, 3, 9], [0, 34, 86], [0, 80, 165], [10, 125, 230], [60, 175, 255]]);
+const RIGHT_COLORS = palette([[3, 3, 5], [80, 28, 0], [165, 70, 0], [240, 110, 0], [255, 150, 30]]);
 const COLS_PER_SEC = 100, KEEP = 2600, RIGHT = 46, BOTTOM = 16;
 const wf = { next: 0, bins: 0, binHz: 0, shown: [], queue: [], levels: null, credit: 0 };
 const view = $('wf').getContext('2d'), store = document.createElement('canvas'), pic = store.getContext('2d');
@@ -583,7 +597,7 @@ function updateLevels() {
   if (!recent.length) return;
   // Each channel has its own noise floor: with SO2R they are two radios.
   wf.levels = Array.from({ length: recent[0].length / wf.bins }, (_, s) => follow(wf.levels?.[s], recent, s * wf.bins));
-  if (first) store.width = 0; // repaint with proper colours
+  if (first) store.width = 0; // repaint with proper colors
 }
 
 /** The levels `old` moved towards those of the spectra that start at `at` in the columns. */
@@ -603,22 +617,22 @@ function paint(columns, x) {
     // Reference level: the tracked noise floor, shifted by Brightness (down = brighter).
     lo -= (+$('bright').value) * 2;
     // Dynamic range: Contrast narrows the span mapped to the palette, and the gamma curve lifts the
-    // lower end so signals just above the floor reach bright colours (VE3NEA).
+    // lower end so signals just above the floor reach bright colors (VE3NEA).
     const span = Math.max(4, (hi - lo) * Math.pow(0.9, +$('contrast').value));
     const gamma = 0.8;
     return Uint8Array.from({ length: 256 }, (_, v) => Math.pow(Math.min(1, Math.max(0, (v - lo) / span)), gamma) * 255);
   });
   const [left, right] = shades, bins = wf.bins;
   columns.forEach((col, c) => {
-    // The same audio in both channels (a mono input) gets the normal, richer colours.
+    // The same audio in both channels (a mono input) gets the normal, richer colors.
     const stereo = right && col.subarray(0, bins).some((v, i) => v !== col[bins + i]);
     for (let i = 0; i < n; i++) {
-      let colour = PALETTE[left[col[i]]];
+      let color = PALETTE[left[col[i]]];
       if (stereo) {
-        const l = LEFT_COLOURS[left[col[i]]], r = RIGHT_COLOURS[right[col[bins + i]]];
-        colour = rgba(Math.min(255, l[0] + r[0]), Math.min(255, l[1] + r[1]), Math.min(255, l[2] + r[2]));
+        const l = LEFT_COLORS[left[col[i]]], r = RIGHT_COLORS[right[col[bins + i]]];
+        color = rgba(Math.min(255, l[0] + r[0]), Math.min(255, l[1] + r[1]), Math.min(255, l[2] + r[2]));
       }
-      px[(n - 1 - i) * columns.length + c] = colour;
+      px[(n - 1 - i) * columns.length + c] = color;
     }
   });
   pic.putImageData(img, x, 0);
@@ -701,6 +715,8 @@ function showPeak(id, db) {
 const ICON = {
   play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>',
   pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>',
+  condensed: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h7M6 8.5 9.5 12 6 15.5M22 12h-7M18 8.5 14.5 12 18 15.5M12 5v14"/></svg>',
+  full: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 12H3M6 8.5 2.5 12 6 15.5M14 12h7M18 8.5 21.5 12 18 15.5"/></svg>',
 };
 const NAMES = { HOTKEY: 'Manual', CONTINUOUS: 'Continuous' };
 const audio = $('audio');
@@ -715,27 +731,57 @@ function label(clip) {
   if (clip.peak_db !== null && clip.peak_db < -60) badges.push(el('span', { className: 'badge warn', title: 'Check the input device' }, 'silent?'));
   if (!(clip.call in NAMES)) badges.push(...[`${clip.band} MHz`, clip.mode, clip.contest].map(t => el('span', { className: 'badge' }, t)));
   clip.name.textContent = callOf(clip);
+  clip.len.textContent = clip.secs === null ? 'hourly file' : `${Math.round(clip.secs)} s`;
   clip.badges.replaceChildren(...badges);
+  showCut(clip);
   clip.up = null; // showUpload adds it
+}
+
+/** The icon of a recording that was condensed: on this computer, a button that makes it full or condensed. */
+function showCut(clip) {
+  const { cut, full } = clip, button = cut.tagName === 'BUTTON';
+  if (full === null) return;
+  $('clips').classList.add('cuts');
+  cut.innerHTML = ICON[full ? 'full' : 'condensed'];
+  cut.title = [full ? 'Full recording' : 'Condensed recording', button && (full ? 'Click to condense it again' : 'Click for the full one'),
+    button && info.dropbox && 'The site keeps the version that it got first through Dropbox'].filter(Boolean).join('. ') + '.';
+  cut.ariaLabel = `${callOf(clip)}: ${button ? (full ? 'condense it again' : 'make it full') : cut.title}`;
+}
+
+async function switchCut(clip) {
+  clip.cut.disabled = true;
+  try {
+    const r = await post(`/api/clip/${clip.id}/${clip.full ? 'short' : 'full'}`);
+    // The new length and icon come with the status.
+    if (!r.ok) await ask(callOf(clip), `Not changed: ${await r.text()}.`, 'Close', { tell: true });
+  } catch { /* the status line shows it */ } finally {
+    clip.cut.disabled = false;
+  }
 }
 
 function correctClip({ id, clip }) {
   const c = clips.find(c => c.id === id);
   if (!c) return;
+  const other = c.full !== clip.full;
   label(Object.assign(c, clip));
-  if (c === current) showNow();
+  if (c !== current) return;
+  showNow();
+  if (other) load(c, !audio.paused); // another file now
 }
 
 function addClip(e) {
   const badges = el('span', { className: 'badges grow' }), name = el('b'), disc = el('span', { className: 'disc' });
-  const card = el('button', { className: 'card', type: 'button' }, disc, name, badges,
-    el('span', { className: 'len mono' }, e.clip.secs === null ? 'hourly file' : `${Math.round(e.clip.secs)} s`),
+  const len = el('span', { className: 'len mono' });
+  const card = el('button', { className: 'card', type: 'button' }, disc, name, badges, len,
     el('time', { className: 'mono' }, e.time.slice(6) + 'Z'));
-  const clip = { ...e.clip, id: e.id, card, disc, name, badges };
+  const may = e.clip.full !== null && !document.body.classList.contains('remote');
+  const cut = may ? el('button', { className: 'cut', type: 'button' }) : el('span', { className: 'cut' });
+  const clip = { ...e.clip, id: e.id, card, disc, name, badges, len, cut };
   label(clip);
   card.onclick = () => current === clip ? toggle() : play(clip);
+  if (may) cut.onclick = () => switchCut(clip);
   clips.unshift(clip);
-  $('clips').prepend(el('li', {}, card));
+  $('clips').prepend(el('li', {}, card, cut));
   if (clips.length > 500) { clips.pop(); $('clips').lastChild.remove(); }
 }
 
@@ -746,12 +792,15 @@ function showNow() {
 
 function play(clip) {
   current = clip;
-  audio.src = `/clip/${clip.id}?b=${boot}`;
   $('player').hidden = false;
   showNow();
-  $('seek').value = 0;
-  audio.play().catch(() => {});
+  load(clip, true);
   showPlayer();
+}
+function load(clip, playing) {
+  audio.src = `/clip/${clip.id}?b=${boot}&full=${clip.full}`;
+  $('seek').value = 0;
+  if (playing) audio.play().catch(() => {});
 }
 function toggle() {
   audio.paused ? audio.play().catch(() => {}) : audio.pause();
@@ -810,7 +859,8 @@ async function pollStatus() {
         $('remote').hidden = !s.remote;
         $('remote').textContent = `REMOTE VIEW of ${host} · listen only`;
         $('remote').title = 'Watching and listening from another computer. Recording, settings and exit work only on the recording computer.';
-        document.title = s.remote ? `Qsorder · remote: ${host}` : 'Qsorder';
+        $('name').textContent = s.name && `· ${s.name}`;
+        document.title = [s.name, 'Qsorder', s.remote && `remote: ${host}`].filter(Boolean).join(' · ');
         if (!s.remote) await loadInputs();
         await loadConfig();
         continue;
@@ -852,6 +902,7 @@ async function pollStatus() {
       const logger = $('logger');
       logger.hidden = s.exiting || s.restarting;
       logger.dataset.light = s.logger.light;
+      if (radioHeard !== s.logger.radio) { radioHeard = s.logger.radio; showCondensed(); }
       if (logger.title !== s.logger.text) logger.title = logger.ariaLabel = s.logger.text;
       if (clockTrouble !== s.clock) { clockTrouble = s.clock; tick(); }
     } catch {
@@ -875,6 +926,9 @@ const GROUPS = {
   'Record': [
     num('pre', 'Before the QSO log entry', 'seconds', '', 600),
     num('post', 'After the QSO log entry', 'seconds', 'Audio is saved after this delay.', 600),
+    { name: 'condensed', label: 'Condensed', type: 'checkbox', hint: 'Detect start/end of the QSO and make the recording shorter when possible.' },
+    { ...num('lead', 'Short clip lead', 'seconds', '', 600), condensed: true },
+    { ...num('tail', 'Short clip tail', 'seconds', 'Logger TU ends the tail.', 600), condensed: true },
     { name: 'continuous', label: 'Continuous', type: 'checkbox', hint: 'Also record hourly files.' },
   ],
   'Audio': [
@@ -889,18 +943,25 @@ const GROUPS = {
   ],
   'Files': [{ name: 'dir', label: 'Output folder', type: 'text', browse: true }],
   'Application': [
+    { name: 'name', label: 'Name', type: 'text', maxLength: 24, hint: 'Shown in the titles, to tell several copies apart.', restart: true },
     { name: 'hot_key', label: 'Hotkey', type: 'text', prefix: 'Ctrl+Alt+', maxLength: 1, restart: true },
     { ...num('gui_port', 'GUI port', '', '', 65535), restart: true },
     { name: 'gui_lan', label: 'Remote access', type: 'checkbox', hint: '', restart: true },
     { name: 'remote_new_key', label: 'New link', type: 'checkbox', hint: '', restart: true, beside: true,
       title: 'Make a new secret link at the restart; the current one then stops working' },
-    { name: 'debug', label: 'Debug log', type: 'checkbox', hint: 'Writes qsorder-debug-log.txt next to the settings file.', restart: true },
-    { name: 'check_updates', label: 'New versions', type: 'checkbox', hint: 'Looks on GitHub once a day and tells you. Installs nothing.' },
+    { name: 'debug', label: 'Debug log', type: 'checkbox', hint: 'Writes qsorder-debug-log.txt next to the config file.', restart: true },
   ],
 };
 const FIELDS = Object.values(GROUPS).flat();
 const RATES = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
 let config = {}, info = {}, inputs = [];
+
+/** A path with a button that opens the folder picker. */
+function withPicker(input, onclick) {
+  const pick = el('button', { type: 'button', className: 'btn', title: 'Browse for a folder', ariaLabel: 'Browse for a folder', onclick });
+  pick.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+  return [el('span', { className: 'browse' }, input, pick), pick];
+}
 
 for (const [title, fields] of Object.entries(GROUPS)) {
   const set = el('fieldset', {}, el('legend', {}, title));
@@ -919,18 +980,22 @@ for (const [title, fields] of Object.entries(GROUPS)) {
     }
     let control;
     if (f.type === 'checkbox') control = el('span', { className: 'unit' }, id, f.note);
-    else if (f.browse) {
-      const pick = el('button', { type: 'button', className: 'btn', title: 'Browse for a folder', ariaLabel: 'Browse for a folder' });
-      pick.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
-      pick.onclick = () => browse(f, pick);
-      f.pick = pick;
-      control = el('span', { className: 'browse' }, id, pick);
-    } else if (f.unit || f.prefix) control = el('span', { className: 'unit' }, f.prefix ?? '', id, f.unit ?? '');
+    else if (f.browse) [control, f.pick] = withPicker(id, () => browse(f.input, f.pick, autosave));
+    else if (f.unit || f.prefix) control = el('span', { className: 'unit' }, f.prefix ?? '', id, f.unit ?? '');
     else control = el('span', {}, id);
-    set.append(el('div', { className: 'field' }, el('label', { htmlFor: id.id }, f.label), control, ...(f.type === 'checkbox' ? [] : [f.note])));
+    f.row = el('div', { className: f.condensed ? 'field sub' : 'field' }, el('label', { htmlFor: id.id }, f.label), control, ...(f.type === 'checkbox' ? [] : [f.note]));
+    set.append(f.row);
   }
   $('groups').append(set);
 }
+// Not settings, but in the Application group: the file that holds them, and the button that resets them.
+const fileInput = el('input', { id: 'f-file', className: 'input', type: 'text', spellcheck: false });
+const [fileControl, filePick] = withPicker(fileInput, () => browse(fileInput, filePick, chooseFile, 'config'));
+const fileNote = el('span', { className: 'hint' });
+$('groups').lastChild.append(
+  el('div', { className: 'field' }, el('label', { htmlFor: 'f-file' }, 'Config file'), fileControl, fileNote),
+  el('div', { className: 'field' }, el('span'), el('span', {},
+    el('button', { id: 'defaults', className: 'btn', type: 'button', title: 'Restore every setting to its default value' }, 'Restore defaults'))));
 
 const group = (label, rates) => {
   const g = el('optgroup', { label });
@@ -986,8 +1051,6 @@ function showConfig(next, keepEdits = false) {
     const locked = info.locked.includes(f.name);
     f.input.disabled = locked;
     if (f.pick) f.pick.disabled = locked;
-    // The Microsoft Store updates its own copies.
-    if (f.name === 'check_updates') f.input.closest('.field').hidden = !info.updates;
     f.note.textContent = [locked ? 'Set on the command line for this run.' : f.hint, f.restart && !locked && 'Needs a restart.'].filter(Boolean).join(' ');
     fill(f, f.name in edits ? edits[f.name] : config[f.name]);
   }
@@ -996,15 +1059,30 @@ function showConfig(next, keepEdits = false) {
   const rate = FIELDS.find(f => f.name === 'rate'), high = config.rate > info.defaults.rate;
   rate.note.classList.toggle('warn', high);
   if (high) rate.note.textContent = `Higher than needed: radio filters pass 3 kHz or less, and ${info.defaults.rate} Hz already records up to 5.5 kHz. The MP3 bitrate is fixed, so a higher rate can make clips sound worse. ${info.locked.includes('rate') ? rate.note.textContent : ''}`;
+  showCondensed();
   setDevice($('input'), config.device);
   $('input').disabled = info.locked.includes('device');
-  $('file').textContent = info.file;
+  $('file').textContent = fileInput.value = fileInput.title = info.file;
+  fileInput.disabled = filePick.disabled = info.file_locked;
+  fileNote.textContent = info.file_locked ? 'Set on the command line for this run.' : 'Changing it restarts qsorder. Leave empty for the default file.';
   $('restart').hidden = !info.restart;
   const upLocked = info.locked.includes('upload');
   $('up-on').checked = !!config.upload;
   showFolders();
   $('up-on').disabled = upLocked;
   $('up-lock').hidden = !upLocked;
+  $('up-dropbox').hidden = !(config.upload && info.dropbox);
+}
+let radioHeard = true; // whether N1MM tells when it transmits
+/** Shows the settings of condensed recordings when they are on, and what they lack. */
+function showCondensed() {
+  const f = FIELDS.find(f => f.name === 'condensed'), on = config.condensed;
+  for (const f of FIELDS) if (f.condensed) f.row.hidden = !on;
+  f.warn ??= f.row.appendChild(el('span', { className: 'hint warn' }));
+  f.warn.textContent = !on ? '' : [
+    !radioHeard && 'No Radio packets from N1MM yet. To get shorter clips, check Radio in Config > Configure Ports > Broadcast Data.',
+    !config.continuous && 'Turn on Continuous if you want to be able to get the full recording back.',
+  ].filter(Boolean).join(' ');
 }
 const loadConfig = async () => showConfig(await (await get('/api/config')).json());
 const loadInputs = async () => { inputs = await (await get('/api/inputs')).json(); };
@@ -1029,19 +1107,58 @@ async function autosave() {
   if (await save(patch)) flash('Saved.');
 }
 // Opens the native folder picker (served by this local app) and saves the chosen folder.
-async function browse(f, pick) {
+async function browse(input, pick, save, what) {
   pick.disabled = true;
   try {
-    const r = await post('/api/browse');
-    if (r.status === 204) return; // cancelled, or no picker on this machine
+    const r = await post('/api/browse', what);
+    if (r.status === 204) return; // canceled, or no picker on this machine
     if (!r.ok) throw new Error(await r.text());
     const { dir } = await r.json();
-    f.input.value = dir;
-    await autosave();
+    input.value = dir;
+    await save();
   } catch (e) {
     message(`Could not open the folder picker — type the path instead. (${e.message})`, 'error');
   } finally {
-    pick.disabled = f.input.disabled;
+    pick.disabled = input.disabled;
+  }
+}
+/** Goes on with another config file, after a question: qsorder restarts with the settings in it. */
+async function chooseFile() {
+  const send = async body => {
+    const r = await post('/api/config-file', JSON.stringify(body));
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  };
+  fileInput.disabled = true;
+  try {
+    const found = await send({ file: fileInput.value });
+    if (found.in_use) return message();
+    const text = [
+      found.exists ? `Switch to ${found.file}? qsorder will restart with the settings in that file.`
+        : `${found.file} does not exist yet. Create it with your current settings? qsorder will restart and use it from now on.`,
+      found.new_key && 'The upload key stays in the old folder, so uploads will start over with a new one. If you have a registration code, enter it again in Share QSOs.',
+    ].filter(Boolean).join(' ');
+    if (!await ask('Config file', text, found.exists ? 'Switch and restart' : 'Create and restart')) return;
+    const next = await send({ file: found.file, restart: true });
+    message(); // the top bar tells about the restart
+    if (next.gui_moved) await follow(next.gui_port);
+  } catch (e) {
+    message(`Config file not changed: ${e.message}`, 'error');
+  } finally {
+    fileInput.disabled = info.file_locked;
+    fileInput.value = info.file;
+  }
+}
+fileInput.addEventListener('change', chooseFile);
+/** Goes to the GUI of the restarted qsorder, on another port, once it is up. */
+async function follow(port) {
+  while (true) {
+    await sleep(500);
+    try {
+      await fetch(`http://127.0.0.1:${port}/`, { mode: 'no-cors' });
+      location.href = `http://127.0.0.1:${port}/`;
+      return;
+    } catch { /* not up yet */ }
   }
 }
 $('form').addEventListener('change', autosave);
@@ -1064,14 +1181,7 @@ $('restart').querySelector('button').onclick = async e => {
     const port = config.gui_port, moved = info.gui_moved;
     await post('/api/restart');
     // On the same port the status polling notices the new process by itself.
-    while (moved) {
-      await sleep(500);
-      try {
-        await fetch(`http://127.0.0.1:${port}/`, { mode: 'no-cors' });
-        location.href = `http://127.0.0.1:${port}/`;
-        return;
-      } catch { /* not up yet */ }
-    }
+    if (moved) await follow(port);
   } finally { e.target.disabled = false; }
 };
 
@@ -1147,8 +1257,8 @@ function showUpload(u, states) {
   }
 }
 
-// "1 January 2027", in UTC like the site.
-const day = secs => new Date(secs * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+// "January 1, 2027", in UTC like the site.
+const day = secs => new Date(secs * 1000).toLocaleDateString('en-US', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
 const callName = c => c.replaceAll('-', '/').toUpperCase();
 
 /** What this PC holds: its account (or none) and each backfill code. */
@@ -1176,6 +1286,24 @@ async function uploadAction(action, body = {}) {
   return r.json();
 }
 
+/** Turns uploads on, unless the recordings go to the site through Dropbox and that is to stay so. */
+async function turnOn(body) {
+  try {
+    return await uploadAction('enable', body);
+  } catch (err) {
+    if (err.status !== 409) throw err;
+  }
+  const way = await ask('Share QSOs', 'The site gets your recordings already: the output folder is in the Dropbox folder that it reads. One way is enough. With both, a search box on your QRZ page shows only the Dropbox recordings, unless this PC and the Dropbox are connected to the same account.',
+    'Stay with Dropbox', { more: { folder: 'Choose another output folder…', anyway: 'Turn on anyway' } });
+  if (way === 'anyway') return turnOn({ anyway: true });
+  if (way !== 'folder') return;
+  const r = await post('/api/browse');
+  if (r.status === 204) return upMsg('No folder was chosen, so uploads stay off. The output folder can also be changed in Config.');
+  if (!r.ok) throw new Error(await r.text());
+  if (!await save({ dir: (await r.json()).dir })) throw new Error($('msg').textContent);
+  return turnOn();
+}
+
 $('up-on').addEventListener('change', async e => {
   const box = $('up-on'), want = box.checked;
   upMsg();
@@ -1186,8 +1314,8 @@ $('up-on').addEventListener('change', async e => {
   }
   box.disabled = true;
   try {
-    await uploadAction(want ? 'enable' : 'disable');
-    await loadConfig();
+    await (want ? turnOn() : uploadAction('disable'));
+    await loadConfig(); // checks or unchecks the box, whatever was answered
   } catch (err) {
     box.checked = !want;
     upMsg(err.message, true);
@@ -1272,7 +1400,7 @@ async function setFolders(dirs) {
 
 $('up-add-folder').onclick = async () => {
   const r = await post('/api/browse');
-  if (r.status === 204) return; // cancelled, or no folder picker here
+  if (r.status === 204) return; // canceled, or no folder picker here
   if (!r.ok) return upMsg(await r.text(), true);
   const { dir } = await r.json();
   if (dir !== config.dir && !(config.upload_folders ?? []).includes(dir)) setFolders([...(config.upload_folders ?? []), dir]);
