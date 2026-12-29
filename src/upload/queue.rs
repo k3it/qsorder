@@ -632,23 +632,26 @@ impl Queue {
         Some(open.clone())
     }
 
-    /// Saves an unfinished `job` (its attempts and retry time as given) in `state`.
-    pub fn set(&self, job: &Job, state: State, err: Option<String>) -> Result<()> {
+    /// Saves an unfinished `job` (its attempts and retry time as given) in `state`. Returns its state, which
+    /// is `Replaced` for one that has another name meanwhile.
+    pub fn set(&self, job: &Job, state: State, err: Option<String>) -> Result<State> {
         let mut mem = lock(&self.mem);
         anyhow::ensure!(mem.open.contains_key(&job.id), "upload job {} is finished already", job.id);
         let mut job = job.clone();
-        // Corrected in the log while it was on its way.
-        let replaced = state == State::Done && mem.removals.contains_key(&job.basename);
+        // Corrected in the log while it was on its way, or before its file was opened.
+        let missing = state == State::Rejected && err.as_deref() == Some(FILE_MISSING);
+        let replaced = (state == State::Done || missing) && mem.removals.contains_key(&job.basename);
         job.state = if replaced { State::Replaced } else { state };
-        job.last_error = err;
+        job.last_error = err.filter(|_| !replaced);
         job.updated_at = ms(Utc::now());
         if state != State::Uploading {
             let tx = self.db.begin_write()?;
             tx.open_table(JOBS)?.insert(job.id, serde_json::to_vec(&job)?.as_slice())?;
             tx.commit().context("saving the upload queue")?;
         }
+        let state = job.state;
         mem.put(job);
-        Ok(())
+        Ok(state)
     }
 
     pub fn counts(&self) -> Counts {
@@ -1044,6 +1047,22 @@ mod tests {
         twice(&t, q, |q| {
             assert_eq!((waiting(q), q.counts().done), ((vec![], vec!["W1AW".into()]), 1), "it does not count");
         });
+    }
+
+    #[test]
+    fn a_clip_corrected_while_it_is_looked_for_is_not_missing() {
+        let t = Tmp::new("renamed-missing");
+        let q = t.queue();
+        q.enqueue(&t.clip("W1AW", "W1AW"), true).unwrap();
+        let job = q.claim(Utc::now() + TimeDelta::minutes(1), false).unwrap();
+        correct(&t, &q, "W1AW", "W1AX", true);
+        let state = q.set(&job, State::Rejected, Some(FILE_MISSING.into())).unwrap();
+        assert_eq!((state, q.counts().rejected), (State::Replaced, 0));
+        let job = q.claim(Utc::now() + TimeDelta::minutes(1), false).unwrap();
+        assert_eq!(job.basename, site_name("W1AX"));
+        // One that nobody gave another name.
+        let state = q.set(&job, State::Rejected, Some(FILE_MISSING.into())).unwrap();
+        twice(&t, q, |q| assert_eq!((state, q.counts().rejected), (State::Rejected, 1)));
     }
 
     #[test]

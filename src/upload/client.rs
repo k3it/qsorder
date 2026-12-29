@@ -349,6 +349,26 @@ impl<R: Read> Read for Throttled<R> {
     }
 }
 
+/// Reads a file that is to have `left` more bytes. If it has fewer, that is an error: the site would wait
+/// for the rest of them.
+struct Whole<R> {
+    inner: R,
+    left: u64,
+    short: bool,
+}
+
+impl<R: Read> Read for Whole<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 && self.left > 0 && !buf.is_empty() {
+            self.short = true;
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        self.left = self.left.saturating_sub(n as u64);
+        Ok(n)
+    }
+}
+
 impl Client {
     pub fn new(agent: ureq::Agent, server: &str, key: &str) -> Client {
         Client { agent, server: server.trim_end_matches('/').to_owned(), key: key.to_owned() }
@@ -373,9 +393,14 @@ impl Client {
     }
 
     /// Sends a clip, at most `max_kbps` fast. The site has `answer` to reply, besides the time for
-    /// sending the file. Returns what is left afterwards.
+    /// sending the file. Returns what is left afterwards. A file that is gone or shorter now is a
+    /// `Mismatch`, so it is looked at again at once.
     pub fn put(&self, job: &Job, max_kbps: Option<u32>, answer: Duration) -> Result<Option<Left>, Fail> {
-        let file = std::fs::File::open(&job.path).map_err(|e| Fail::Offline(format!("{}: {e}", job.path.display())))?;
+        let changed = || Fail::Mismatch("length-mismatch".into());
+        let file = std::fs::File::open(&job.path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => changed(),
+            _ => Fail::Offline(format!("{}: {e}", job.path.display())),
+        })?;
         let mut slowest = SLOWEST;
         let mut body: Box<dyn Read> = Box::new(file);
         if let Some(kbps) = max_kbps.filter(|k| *k > 0) {
@@ -393,7 +418,11 @@ impl Client {
             .header("Content-Type", "audio/mpeg")
             .header("Content-Length", &job.size.to_string())
             .header("X-Content-MD5", &job.md5);
+        let mut body = Whole { inner: body, left: job.size, short: false };
         let r = r.send(ureq::SendBody::from_reader(&mut body));
+        if r.is_err() && body.short {
+            return Err(changed());
+        }
         if let Err(ureq::Error::Timeout(ureq::Timeout::Global)) = r {
             return Err(Fail::Slow);
         }
