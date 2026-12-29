@@ -22,10 +22,18 @@ const MAX_ROLL: u32 = 600;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Shown in the titles, to tell several copies of qsorder apart. Read at startup only.
+    pub name: String,
     /// Seconds of audio kept before the QSO timestamp.
     pub pre: u32,
     /// Seconds of audio kept after the QSO timestamp (the delay before writing).
     pub post: u32,
+    /// Cut each recording to its own QSO, as far as the logger tells where that begins and ends.
+    /// Then `pre` and `post` are only the most that is kept.
+    pub condensed: bool,
+    /// Seconds kept before the first sign of a QSO, and after its log entry, when it is condensed.
+    pub lead: u32,
+    pub tail: u32,
     /// Input device: index, name or part of the name. `None` is the system default.
     pub device: Option<String>,
     pub so2r: bool,
@@ -59,8 +67,6 @@ pub struct Config {
     pub upload_consent: Option<String>,
     /// More folders to look for older QSO recordings in, besides the output folder.
     pub upload_folders: Vec<PathBuf>,
-    /// Look for a newer release on GitHub once a day (not the Microsoft Store version).
-    pub check_updates: bool,
 }
 
 /// A new secret for the remote access link: 22 random letters and digits (about 128 bits).
@@ -90,8 +96,12 @@ pub fn default_dir() -> PathBuf {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            name: String::new(),
             pre: 25,
             post: 20,
+            condensed: false,
+            lead: 4,
+            tail: 5,
             device: None,
             so2r: false,
             continuous: false,
@@ -110,19 +120,24 @@ impl Default for Config {
             upload_max_kbps: None,
             upload_consent: None,
             upload_folders: vec![],
-            check_updates: true,
         }
     }
 }
 
 impl Config {
+    /// The title of this copy's windows. The name comes first: taskbars cut off the end.
+    pub fn title(&self) -> String {
+        if self.name.is_empty() { "qsorder".into() } else { format!("{} - qsorder", self.name) }
+    }
+
     /// Ring length: the whole clip plus slack for late timers.
     pub fn buffer_secs(&self) -> u32 {
         self.pre + self.post + 10
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.pre <= MAX_ROLL && self.post <= MAX_ROLL, "recording times are limited to {MAX_ROLL} s");
+        let times = [self.pre, self.post, self.lead, self.tail];
+        ensure!(times.iter().all(|t| *t <= MAX_ROLL), "recording times are limited to {MAX_ROLL} s");
         ensure!(self.pre + self.post > 0, "the clip length is zero");
         ensure!(RATES.contains(&self.rate), "MP3 sample rate must be one of {RATES:?}");
         ensure!(self.hot_key.is_ascii_alphanumeric(), "the hotkey must be a letter or digit");
@@ -136,7 +151,7 @@ impl Config {
 
     /// Whether going from `self` to `new` needs an app restart.
     pub fn needs_restart(&self, new: &Config) -> bool {
-        let startup = |c: &Config| (c.hot_key, c.gui_port, c.gui_lan, c.debug, c.remote_new_key);
+        let startup = |c: &Config| (c.name.clone(), c.hot_key, c.gui_port, c.gui_lan, c.debug, c.remote_new_key);
         startup(self) != startup(new)
     }
 
@@ -161,9 +176,37 @@ pub fn default_file() -> PathBuf {
     dir.unwrap_or_default().join("qsorder").join("config.json")
 }
 
+/// Remembers the config file chosen in the GUI. It is next to the default config file, and holds the path.
+fn note(default: &Path) -> PathBuf {
+    default.with_file_name("config-file.txt")
+}
+
+/// The config file for a copy started without `--config`: the one chosen in the GUI, else the default. Also
+/// returns a chosen one that cannot be opened (on a drive that is not connected, for example), and why.
+fn find(default: &Path) -> (PathBuf, Option<(PathBuf, String)>) {
+    let text = files::patiently(|| std::fs::read_to_string(note(default))).unwrap_or_default();
+    let chosen = PathBuf::from(text.trim_start_matches('\u{feff}').trim());
+    if !chosen.is_absolute() {
+        return (default.into(), None);
+    }
+    match files::patiently(|| File::open(&chosen)) {
+        Ok(_) => (chosen, None),
+        Err(e) => (default.into(), Some((chosen, e.to_string()))),
+    }
+}
+
+/// The config file to use: the one given with `--config`, else as chosen in the GUI, else the default.
+pub fn file(given: Option<PathBuf>) -> PathBuf {
+    given.unwrap_or_else(|| find(&default_file()).0)
+}
+
 /// The config file plus this run's command-line overrides, which are never written to the file.
 pub struct Store {
     pub file: PathBuf,
+    /// The default config file, if another one can be chosen in the GUI: not after `--config`.
+    default: Option<PathBuf>,
+    /// The file chosen in the GUI, if it could not be opened, so `file` is the default one.
+    pub missing: Option<PathBuf>,
     pub overrides: Map<String, Value>,
     saved: Mutex<Config>,
     /// The file is there but could not be read, so `saved` holds defaults. It is read again before
@@ -172,6 +215,32 @@ pub struct Store {
 }
 
 impl Store {
+    /// The settings in the file given with `--config`, else in the one chosen in the GUI, else in the default
+    /// one, and warnings about them.
+    pub fn open(given: Option<PathBuf>, overrides: Map<String, Value>) -> (Self, Vec<String>) {
+        match given {
+            Some(file) => {
+                let (store, warning) = Self::load(file, overrides);
+                (store, warning.into_iter().collect())
+            }
+            None => Self::open_chosen(default_file(), overrides),
+        }
+    }
+
+    /// Like `open` without a given file, for a default file anywhere.
+    pub fn open_chosen(default: PathBuf, overrides: Map<String, Value>) -> (Self, Vec<String>) {
+        let default = std::path::absolute(&default).unwrap_or(default);
+        let (file, missing) = find(&default);
+        let mut warnings = vec![];
+        if let Some((file, why)) = &missing {
+            let (file, used) = (file.display(), default.display());
+            warnings.push(format!("config file {file} could not be opened, so {used} is used this time: {why}"));
+        }
+        let (store, warning) = Self::load(file, overrides);
+        warnings.extend(warning);
+        (Self { default: Some(default), missing: missing.map(|(file, _)| file), ..store }, warnings)
+    }
+
     /// Also returns a warning when the file, or some settings in it, could not be used.
     pub fn load(file: PathBuf, overrides: Map<String, Value>) -> (Self, Option<String>) {
         let (saved, warning, unread) = match read(&file) {
@@ -185,7 +254,75 @@ impl Store {
                 (Config::default(), Some(text), true)
             }
         };
-        (Self { file, overrides, saved: Mutex::new(saved), unread: AtomicBool::new(unread) }, warning)
+        let (saved, unread) = (Mutex::new(saved), AtomicBool::new(unread));
+        (Self { file, default: None, missing: None, overrides, saved, unread }, warning)
+    }
+
+    /// Whether another config file can be chosen: not when `--config` was given.
+    pub fn can_choose(&self) -> bool {
+        self.default.is_some()
+    }
+
+    /// The config file that is meant by `text`, as typed in the GUI, and whether it exists. Nothing means the
+    /// default one, and a folder means `config.json` in it. A file that is not qsorder's is refused: saving
+    /// settings would overwrite it.
+    pub fn look_up(&self, text: &str) -> Result<(PathBuf, bool)> {
+        let default = self.default.as_ref().context("the config file is set on the command line for this run")?;
+        let text = text.trim().trim_matches('"'); // Windows copies a path with quotes
+        let file = if text.is_empty() { default.clone() } else { PathBuf::from(text) };
+        ensure!(file.is_absolute(), "enter the full path of the config file");
+        let file = std::path::absolute(file)?;
+        let folder = file.is_dir() || file.extension().is_none() && !file.exists();
+        let file = if folder { file.join("config.json") } else { file };
+        let bytes = match files::patiently(|| std::fs::read(&file)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((file, false)),
+            r => r.with_context(|| format!("{} cannot be read", file.display()))?,
+        };
+        let settings = serde_json::to_value(Config::default())?;
+        let ours = parse(&bytes).is_ok_and(|map| {
+            // Most of them, since another version may have some that this one does not know.
+            map.keys().filter(|k| settings.get(k).is_some()).count() * 2 > map.len()
+        });
+        ensure!(ours, "{} is not a qsorder config file", file.display());
+        Ok((file, true))
+    }
+
+    /// Uses this config file (from `look_up`) from the next start on, and returns the settings that will
+    /// apply then. If it does not exist, it is made, with the settings of the current one.
+    pub fn choose(&self, file: &Path) -> Result<Config> {
+        let default = self.default.as_ref().context("the config file is set on the command line for this run")?;
+        if !file.exists() {
+            let mut saved = crate::engine::lock(&self.saved);
+            self.read_again(&mut saved)?;
+            write(file, &saved).with_context(|| format!("creating {}", file.display()))?;
+        }
+        let next = read(file).with_context(|| format!("{} cannot be read", file.display()))?.0;
+        let note = note(default);
+        if file == default {
+            match files::remove(&note) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+            .with_context(|| format!("removing {}", note.display()))?;
+        } else {
+            let path = file.to_str().context("the path has characters that cannot be saved")?;
+            save(&note, path.as_bytes()).with_context(|| format!("saving {}", note.display()))?;
+        }
+        next.with(&self.overrides)
+    }
+
+    /// Reads the file now, if that was not possible before.
+    fn read_again(&self, saved: &mut Config) -> Result<()> {
+        if self.unread.load(Ordering::SeqCst) {
+            let (c, problem) = read(&self.file)
+                .with_context(|| format!("{} cannot be read, and is not overwritten", self.file.display()))?;
+            if problem.is_some() {
+                keep_bad(&self.file, &c);
+            }
+            *saved = c;
+            self.unread.store(false, Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     /// The settings this run should use.
@@ -201,15 +338,7 @@ impl Store {
             bail!("{k} is set on the command line for this run");
         }
         let mut saved = crate::engine::lock(&self.saved);
-        if self.unread.load(Ordering::SeqCst) {
-            let (c, problem) = read(&self.file)
-                .with_context(|| format!("{} cannot be read, and is not overwritten", self.file.display()))?;
-            if problem.is_some() {
-                keep_bad(&self.file, &c);
-            }
-            *saved = c;
-            self.unread.store(false, Ordering::SeqCst);
-        }
+        self.read_again(&mut saved)?;
         let old = saved.with(&self.overrides)?;
         let next = saved.with(patch)?;
         let new = next.with(&self.overrides)?;
@@ -227,6 +356,12 @@ impl Store {
     }
 }
 
+/// The values in a config file.
+fn parse(bytes: &[u8]) -> serde_json::Result<Map<String, Value>> {
+    // Edited by hand, it may start with a byte order mark (Notepad).
+    serde_json::from_str(String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}'))
+}
+
 /// The settings in `file`, and what is wrong with it, if anything: settings that cannot be used
 /// are at their defaults. An error means that the file could not be read at all.
 fn read(file: &Path) -> std::io::Result<(Config, Option<String>)> {
@@ -234,9 +369,7 @@ fn read(file: &Path) -> std::io::Result<(Config, Option<String>)> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Config::default(), None)),
         r => r?,
     };
-    // Edited by hand, it may start with a byte order mark (Notepad).
-    let text = String::from_utf8_lossy(&bytes);
-    let map: Map<String, Value> = match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+    let map = match parse(&bytes) {
         Ok(map) => map,
         Err(e) => return Ok((Config::default(), Some(format!("the file is damaged, back to the defaults: {e}")))),
     };
@@ -263,15 +396,19 @@ fn keep_bad(file: &Path, usable: &Config) -> String {
     }
 }
 
-/// Writes a temporary file first, all the way to the disk, so that neither a crash nor a power cut
-/// leaves half a config.
 fn write(file: &Path, c: &Config) -> Result<()> {
+    save(file, &serde_json::to_vec_pretty(c)?)
+}
+
+/// Writes a temporary file first, all the way to the disk, so that neither a crash nor a power cut
+/// leaves half a file.
+fn save(file: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = file.with_extension("json.tmp");
     let mut f = File::create(&tmp)?;
-    f.write_all(&serde_json::to_vec_pretty(c)?)?;
+    f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
     Ok(files::rename(&tmp, file)?)
@@ -323,6 +460,10 @@ mod tests {
         let (s, _) = Store::load(file.clone(), Map::new());
         let c = s.effective().unwrap();
         assert_eq!((c.pre, c.post, c.station), (25, 5, None));
+        assert_eq!(
+            (c.title(), Config { name: "Radio 1".into(), ..c }.title()),
+            ("qsorder".into(), "Radio 1 - qsorder".into())
+        );
 
         std::fs::write(&file, "{ nope").unwrap();
         let (s, warn) = Store::load(file.clone(), Map::new());
@@ -371,6 +512,59 @@ mod tests {
         std::fs::write(&file, r#"{ "pre": 33, "device": "USB" }"#).unwrap();
         let c = s.update(&change).unwrap();
         assert_eq!((c.pre, c.post, c.device.as_deref()), (33, 5, Some("USB")));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn another_config_file_can_be_chosen() {
+        let dir = std::env::temp_dir().join(format!("qsorder-cfg-choice-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let (default, note) = (dir.join("usual/config.json"), dir.join("usual/config-file.txt"));
+        let open = || Store::open_chosen(default.clone(), map(json!({ "port": 12070 })));
+        let (s, warnings) = open();
+        assert!(warnings.is_empty() && s.file == default && s.can_choose());
+        s.update(&map(json!({ "pre": 33, "dir": dir.join("out") }))).unwrap();
+
+        // A new one, by its folder: it gets the current settings, without those of the command line.
+        let path = |p: &str| dir.join(p).to_str().unwrap().to_owned();
+        let (other, there) = s.look_up(&format!(" \"{}\" ", path("contest"))).unwrap();
+        assert_eq!((&other, there), (&dir.join("contest/config.json"), false));
+        assert!(!dir.join("contest").exists(), "looking changes nothing");
+        let c = s.choose(&other).unwrap();
+        assert_eq!((c.pre, c.port), (33, 12070));
+        assert_eq!(read(&other).unwrap().0.port, 12060);
+        assert_eq!(s.file, default, "until the next start");
+
+        let (s, warnings) = open();
+        assert!(warnings.is_empty() && s.file == other);
+        s.update(&map(json!({ "pre": 11 }))).unwrap();
+        assert_eq!((read(&other).unwrap().0.pre, read(&default).unwrap().0.pre), (11, 33));
+
+        // One that exists keeps its settings.
+        assert_eq!(s.look_up("").unwrap(), (default.clone(), true));
+        assert_eq!(s.choose(&default).unwrap().pre, 33);
+        assert!(!note.exists() && open().0.file == default);
+
+        // Not there: the default one is used, and the choice stays.
+        s.choose(&other).unwrap();
+        std::fs::rename(dir.join("contest"), dir.join("unplugged")).unwrap();
+        let (s, warnings) = open();
+        assert!(warnings[0].contains("could not be opened") && warnings.len() == 1, "{warnings:?}");
+        assert_eq!((&s.file, s.missing.as_ref()), (&default, Some(&other)));
+        std::fs::rename(dir.join("unplugged"), dir.join("contest")).unwrap();
+        assert_eq!(open().0.file, other);
+
+        // Nothing else is ever taken for a config file.
+        for (name, text) in [("notes.txt", "73"), ("package.json", r#"{ "name": "x", "version": "1", "main": "y" }"#)] {
+            std::fs::write(dir.join(name), text).unwrap();
+            let e = s.look_up(&path(name)).unwrap_err().to_string();
+            assert!(e.ends_with("is not a qsorder config file"), "{e}");
+        }
+        assert!(s.look_up("contest/config.json").unwrap_err().to_string().contains("full path"));
+
+        // Nor is there a choice with `--config`.
+        let (s, _) = Store::open(Some(other.clone()), Map::new());
+        assert!(!s.can_choose() && s.look_up("").is_err() && s.choose(&default).is_err());
         std::fs::remove_dir_all(dir).ok();
     }
 

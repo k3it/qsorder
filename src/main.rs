@@ -1,14 +1,21 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use qsorder::{
     app, audio,
     config::{self, Store},
     console,
     engine::Level,
+    full::{self, Hours},
+    upload,
     web::RESTARTED,
 };
 use serde_json::{Map, Value};
-use std::{path::PathBuf, sync::Arc, thread, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 
 /// Records N1MM Logger+ contest QSOs: keeps a rolling audio buffer and saves an MP3 around each
 /// logged contact.
@@ -17,12 +24,26 @@ use std::{path::PathBuf, sync::Arc, thread, time::Duration};
 #[derive(Parser)]
 #[command(version)]
 struct Args {
+    /// Name of this copy, shown in the window title and the GUI, to tell several copies apart.
+    #[arg(long)]
+    name: Option<String>,
     /// Seconds recorded after the QSO is logged (also the wait before saving) [default: 20].
     #[arg(short, long)]
     delay: Option<u32>,
     /// Seconds recorded before the QSO is logged [default: 25].
     #[arg(short = 'b', long)]
     pre: Option<u32>,
+    /// Detect the start and end of each QSO and make the recording shorter when possible (check Radio
+    /// in N1MM's Broadcast Data). --pre and --delay are then the limits.
+    #[arg(long)]
+    condensed: bool,
+    /// Short clip lead: seconds kept before the start of the QSO with --condensed [default: 4].
+    #[arg(long)]
+    lead: Option<u32>,
+    /// Short clip tail: seconds kept after the log entry with --condensed. A TU sent by the logger ends
+    /// the tail [default: 5].
+    #[arg(long)]
+    tail: Option<u32>,
     /// Deprecated 2.x option: total clip length (sets --pre to this minus --delay).
     #[arg(short = 'l', long, hide = true)]
     buffer_length: Option<u32>,
@@ -62,7 +83,8 @@ struct Args {
     /// Let other computers open the GUI with its secret link, to watch and play recordings only.
     #[arg(long)]
     gui_lan: bool,
-    /// Config file [default: qsorder/config.json in the user's application data folder].
+    /// Config file for this run [default: the one chosen in the GUI, or qsorder/config.json in the user's
+    /// application data folder].
     #[arg(long)]
     config: Option<PathBuf>,
     /// Write a debug log to qsorder-debug-log.txt, next to the config file.
@@ -81,6 +103,13 @@ struct Args {
     /// Also upload the older QSO recordings in this folder that the site does not have yet.
     #[arg(long, value_name = "DIR")]
     upload_backfill: Option<PathBuf>,
+    /// Make condensed recordings full again, from the hourly files of --continuous, and exit: a file, or a
+    /// folder with all in it.
+    #[arg(long, value_name = "PATH", conflicts_with = "short")]
+    full: Option<PathBuf>,
+    /// Make them condensed again, and exit.
+    #[arg(long, value_name = "PATH")]
+    short: Option<PathBuf>,
     /// Upload server, for testing (its key and queue are kept apart from the real ones).
     #[arg(long, hide = true)]
     upload_server: Option<String>,
@@ -91,8 +120,12 @@ impl Args {
     fn overrides(&self) -> Map<String, Value> {
         let flag = |on: bool| on.then_some(Value::Bool(true));
         let all = [
+            ("name", self.name.clone().map(Value::from)),
             ("post", self.delay.map(Value::from)),
             ("pre", self.pre.map(Value::from)),
+            ("condensed", flag(self.condensed)),
+            ("lead", self.lead.map(Value::from)),
+            ("tail", self.tail.map(Value::from)),
             ("device", self.device.clone().map(Value::from)),
             ("hot_key", self.hot_key.map(|c| c.to_string().into())),
             ("continuous", flag(self.continuous)),
@@ -121,9 +154,43 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if let Some(path) = a.full.as_ref().or(a.short.as_ref()) {
+        let config = config::file(a.config.clone());
+        return switch(path, a.full.is_some(), &config, a.upload_server.as_deref());
+    }
     let result = run(a);
     console::flush(Duration::from_secs(1)); // what led to the error, before the error
     result
+}
+
+/// Makes the recordings in `path` full, or condensed again, and leaves word for the uploader of the qsorder
+/// with this config file.
+fn switch(path: &Path, full: bool, config: &Path, server: Option<&str>) -> Result<()> {
+    let files = full::condensed_in(path).with_context(|| path.display().to_string())?;
+    let (mut hours, mut done, mut failed) = (Hours::default(), vec![], 0);
+    for file in &files {
+        match hours.switch(file, full) {
+            Ok(Some(secs)) => {
+                println!("{secs:4.0} s  {}", file.display());
+                done.push(file.clone());
+            }
+            Ok(None) => {}
+            Err(e) => {
+                failed += 1;
+                println!("not changed: {}: {e:#}", file.display());
+            }
+        }
+    }
+    let how = if full { "full" } else { "condensed" };
+    let (count, kept) = (done.len(), files.len() - done.len() - failed);
+    println!("{count} recordings are {how} now, {kept} were before, {failed} could not be changed");
+    match upload::tell_changed(config, server, &done) {
+        Ok(true) => println!("If they are on the site, qsorder replaces them there while it runs with uploads on"),
+        Ok(false) => {}
+        Err(e) => println!("The copies on the site stay as they are: {e:#}"),
+    }
+    anyhow::ensure!(failed == 0, "{failed} of {} recordings stay as they were", files.len());
+    Ok(())
 }
 
 /// Records until the program is stopped; returns only when it could not start.
@@ -131,15 +198,18 @@ fn run(a: Args) -> Result<()> {
     let gui = a.gui_port != Some(0);
     let restarted = std::env::var_os(RESTARTED).is_some();
 
-    let file = a.config.clone().unwrap_or_else(config::default_file);
-    let first_run = !file.exists();
-    let (mut store, warning) = Store::load(file, a.overrides());
+    let (mut store, mut warnings) = Store::open(a.config.clone(), a.overrides());
+    let first_run = !store.file.exists();
     if let Some(len) = a.buffer_length {
         let pre = len.saturating_sub(store.effective()?.post);
         store.overrides.insert("pre".into(), pre.into());
     }
     let c = store.effective()?;
     let debug_log = app::init_log(&store, c.debug);
+    #[cfg(windows)]
+    if !c.name.is_empty() {
+        set_console_title(&c.title());
+    }
 
     // First run: keep the folder found now (N1MM's, or Documents), even if N1MM moves later.
     let mut notes = vec![];
@@ -156,7 +226,6 @@ fn run(a: Args) -> Result<()> {
         store.overrides.insert("port".into(), port.into());
     }
 
-    let mut warnings: Vec<String> = warning.into_iter().collect();
     warnings.extend(debug_log.as_ref().err().cloned());
     let upload = app::UploadArgs {
         server: a.upload_server.clone(),
@@ -184,6 +253,13 @@ fn run(a: Args) -> Result<()> {
     loop {
         thread::park();
     }
+}
+
+#[cfg(windows)]
+fn set_console_title(title: &str) {
+    let text: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    // SAFETY: the text ends with a zero and outlives the call.
+    unsafe { windows_sys::Win32::System::Console::SetConsoleTitleW(text.as_ptr()) };
 }
 
 /// The UDP port is taken, most likely by another qsorder. Asks on the console whether to run

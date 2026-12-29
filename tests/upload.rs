@@ -10,6 +10,7 @@ use qsorder::{
         Blocked, Light, Options, Status, Timing, Uploader,
         backfill::OlderView,
         queue::{Content, Queue, Scanned, Site, State},
+        tell_changed,
     },
 };
 use serde_json::json;
@@ -1167,5 +1168,290 @@ fn spaces_and_apostrophes_in_the_contest_go_out_as_they_are() {
             "/v1/recordings/om9aa_de_r9cd_cq%20wpx%20contest_cw_20260530_112333z_14mhz.mp3"
         ]
     );
+    u.stop();
+}
+
+/// Makes a recording full or condensed, so that it has other audio.
+fn recut(u: &Uploader, path: &Path, how: &str) {
+    std::fs::write(path, format!("ID3 {how} {}", path.display())).unwrap();
+    u.on_clip(ClipNews::Changed { path });
+}
+
+fn md5(path: &Path) -> String {
+    qsorder::upload::queue::md5_file(path).unwrap().0
+}
+
+fn on_site(s: &Station, path: &Path) -> Option<String> {
+    s.server.state().files.get(&path.file_name().unwrap().to_string_lossy().to_lowercase()).cloned()
+}
+
+/// The requests about one recording, in their order.
+fn requests(s: &Station, path: &Path) -> Vec<&'static str> {
+    let name = path.file_name().unwrap().to_string_lossy().to_lowercase();
+    let about = |r: &support::fake_server::Seen| {
+        r.path.ends_with(&name) || (r.route == "check" && String::from_utf8_lossy(&r.body).contains(&name))
+    };
+    s.server.state().seen.iter().filter(|r| about(r)).map(|r| r.route).collect()
+}
+
+#[test]
+fn the_site_has_each_recording_as_it_is_now() {
+    let s = Station::new("recut");
+    let u = s.uploader();
+    let clip = s.clip("UT0UM");
+    u.on_clip(ClipNews::Saved { path: &clip, silent: false });
+    until("the upload", || done(&u, &clip));
+    for how in ["full", "condensed again"] {
+        recut(&u, &clip, how);
+        until(how, || done(&u, &clip) && on_site(&s, &clip) == Some(md5(&clip)));
+    }
+    let again = ["delete", "check", "put"];
+    assert_eq!(requests(&s, &clip), [&["put"], &again[..], &again[..]].concat());
+    let st = status(&u);
+    assert_eq!((st.shared, st.done_today, st.queued, st.conflict, st.rejected), (1, 1, 0, 0, 0), "one QSO");
+    // Nothing has changed.
+    u.on_clip(ClipNews::Changed { path: &clip });
+    // One that never was in the queue is not sent because of this.
+    recut(&u, &s.clip("NEVER"), "full");
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!((requests(&s, &clip).len(), s.server.seen("put").len()), (7, 3));
+    u.stop();
+}
+
+#[test]
+fn a_recording_changed_before_or_while_it_is_sent() {
+    let s = Station::new("recut-early");
+    let u = s.uploader_with(Some(1));
+    let sent = s.clip("W1AW");
+    u.enqueue(&sent, true);
+    until("the upload", || done(&u, &sent));
+    let first = md5(&sent);
+
+    s.server.state().put_delay = Duration::from_millis(400);
+    let (going, waiting, back) = (s.clip("G3AAA"), s.clip("OK1ABC"), sent);
+    u.enqueue(&going, true);
+    until("the next upload", || u.state_of(&going) == Some(State::Uploading));
+    thread::sleep(Duration::from_millis(150)); // it has been read
+    u.enqueue(&waiting, true);
+    for how in ["full", "condensed", "full again"] {
+        for clip in [&going, &waiting, &back] {
+            recut(&u, clip, how);
+        }
+    }
+    // Back to what it was when it was sent.
+    let body: Vec<u8> = b"ID3".iter().copied().chain(b"W1AW".iter().copied().cycle().take(3000)).collect();
+    std::fs::write(&back, body).unwrap();
+    u.on_clip(ClipNews::Changed { path: &back });
+    assert_eq!(md5(&back), first);
+    let all = [&going, &waiting, &back];
+    until("all of them", || all.iter().all(|c| done(&u, c) && on_site(&s, c) == Some(md5(c))));
+    assert_eq!(requests(&s, &going), ["put", "delete", "check", "put"]);
+    assert_eq!(requests(&s, &waiting), ["put"], "only the last version");
+    assert_eq!(requests(&s, &back), ["put", "check"], "the site has it already");
+    let st = status(&u);
+    assert_eq!((st.shared, st.queued, st.conflict, st.rejected), (3, 0, 0, 0));
+    u.stop();
+}
+
+#[test]
+fn a_copy_from_elsewhere_stays_on_the_site() {
+    let s = Station::new("recut-dropbox");
+    let u = s.uploader();
+    let clips = ["W1AW", "G3AAA"].map(|c| s.clip(c));
+    for c in &clips {
+        u.enqueue(c, true);
+    }
+    until("the uploads", || clips.iter().all(|c| done(&u, c)));
+    // The site fetches both from the station's Dropbox too; one of them only from there.
+    {
+        let mut st = s.server.state();
+        st.others = st.files.clone();
+        st.files.retain(|name, _| name.starts_with("w1aw"));
+    }
+    let before = clips.each_ref().map(|c| std::fs::read(c).unwrap());
+    for c in &clips {
+        recut(&u, c, "full");
+    }
+    until("the answers", || s.server.seen("check").len() == 2 && status(&u).queued == 0);
+    for c in &clips {
+        assert_eq!(requests(&s, c), ["put", "delete", "check"], "not sent, so nothing is refused");
+    }
+    assert_eq!(s.log_has("the site keeps the version that it got first"), 1, "told once");
+    let is_shared = || (status(&u).shared, status(&u).queued, status(&u).conflict) == (2, 0, 0);
+    assert!(is_shared(), "the QSOs are on the site");
+    for (c, body) in clips.iter().zip(&before) {
+        std::fs::write(c, body).unwrap();
+        u.on_clip(ClipNews::Changed { path: c });
+    }
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!((s.server.seen("put").len(), s.server.seen("delete").len()), (2, 2), "the site has these");
+    assert!(is_shared());
+    recut(&u, &clips[0], "full");
+    until("the answer", || s.server.seen("check").len() == 3 && is_shared());
+    assert_eq!(s.server.seen("put").len(), 2);
+
+    // Refused at first: the site has a recording of another station under this name.
+    let other = s.clip("OK1ABC");
+    let name = other.file_name().unwrap().to_string_lossy().to_lowercase();
+    s.server.state().others.insert(name, "0123456789abcdef0123456789abcdef".into());
+    u.enqueue(&other, true);
+    until("the conflict", || u.state_of(&other) == Some(State::Conflict));
+    recut(&u, &other, "full");
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(requests(&s, &other), ["put"], "that one is left alone");
+    u.stop();
+}
+
+#[test]
+fn a_line_lost_between_removing_and_sending() {
+    let s = Station::new("recut-lost");
+    let u = s.uploader();
+    let clip = s.clip("UT0UM");
+    u.enqueue(&clip, true);
+    until("the upload", || done(&u, &clip));
+    s.server.script("put", [Answer::dropped()]);
+    recut(&u, &clip, "full");
+    until("the next try", || done(&u, &clip));
+    assert_eq!(on_site(&s, &clip), Some(md5(&clip)));
+
+    // And qsorder ends before the next try.
+    s.server.state().broken = Some("ut0um".into());
+    recut(&u, &clip, "condensed");
+    until("the failed upload", || s.server.seen("put").iter().any(|p| p.body_md5 == md5(&clip)));
+    assert_eq!(on_site(&s, &clip), None);
+    u.stop();
+    drop(u);
+    s.server.state().broken = None;
+    let u = s.uploader();
+    until("the upload after the start", || done(&u, &clip));
+    assert_eq!((on_site(&s, &clip), status(&u).shared), (Some(md5(&clip)), 1));
+    u.stop();
+}
+
+#[test]
+fn a_recording_stays_on_the_site_until_there_is_room_for_the_new_one() {
+    let s = Station::new("recut-room");
+    let u = s.uploader();
+    let clip = s.clip("UT0UM");
+    u.enqueue(&clip, true);
+    until("the upload", || done(&u, &clip));
+    let set = |upload: bool| {
+        let cfg = Config { upload, ..s.engine.cfg() };
+        s.engine.set_cfg(cfg);
+    };
+
+    // With uploads off nothing is sent, also not later.
+    set(false);
+    recut(&u, &clip, "full");
+    set(true);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(requests(&s, &clip), ["put"]);
+    u.stop();
+    drop(u);
+
+    s.server.state().me = me(true, unix_now() - 10, json!({ "k3it": 0 }), serde_json::Value::Null);
+    let u = s.uploader();
+    recut(&u, &clip, "condensed");
+    until("the block", || status(&u).blocked == Some(Blocked::NoCredits));
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(requests(&s, &clip), ["put"]);
+    assert!(on_site(&s, &clip).is_some());
+    s.server.state().me = me(true, unix_now() - 10, json!({ "k3it": 0 }), json!({ "paid": 100, "packs": [] }));
+    until("the new one", || done(&u, &clip));
+    assert_eq!(on_site(&s, &clip), Some(md5(&clip)));
+    u.stop();
+}
+
+#[test]
+fn recordings_to_be_replaced_wait_when_the_site_wants_no_questions() {
+    let s = Station::new("recut-limit");
+    let u = s.uploader_with(Some(1));
+    until("the scan at start", || status(&u).older.done);
+    let clips = ["W1AW", "G3AAA"].map(|c| s.clip(c));
+    for c in &clips {
+        u.enqueue(c, true);
+    }
+    until("the uploads", || clips.iter().all(|c| done(&u, c)));
+    s.server.script("check", [Answer::error(429, "rate-limited").header("Retry-After", "3600")]);
+    recut(&u, &clips[0], "full");
+    // Its old version was gone already, so the new one goes all the same.
+    until("the first", || on_site(&s, &clips[0]) == Some(md5(&clips[0])));
+    recut(&u, &clips[1], "full");
+    let live = s.clip("OK1ABC");
+    u.enqueue(&live, true);
+    until("the live one", || done(&u, &live));
+    until("the wait", || status(&u).rest_secs.is_some_and(|s| s > 3000));
+    assert_eq!(requests(&s, &clips[1]), ["put"], "still there");
+    assert_eq!((status(&u).queued, status(&u).paused_secs, s.log_has("busy")), (1, None, 0));
+    u.stop();
+}
+
+#[test]
+fn recordings_changed_from_the_command_line() {
+    let s = Station::new("recut-told");
+    let config = s.dir.join("config.json");
+    let clips = ["W1AW", "G3AAA"].map(|c| s.write("CQWW_2025", &clip_name(c), c.as_bytes()));
+    let tell = |files: &[PathBuf]| tell_changed(&config, Some(&s.server.url), files).unwrap();
+    assert!(!tell(&clips), "nothing was ever uploaded");
+    for c in &clips {
+        std::fs::write(c, b"ID3 condensed").unwrap();
+    }
+    let u = s.uploader();
+    for c in &clips {
+        u.enqueue(c, true);
+    }
+    until("the uploads", || clips.iter().all(|c| done(&u, c)));
+    std::fs::write(&clips[0], b"ID3 full").unwrap();
+    // The folder can be written in another way.
+    #[cfg(unix)]
+    let named = {
+        std::os::unix::fs::symlink(s.dir.join("rec"), s.dir.join("link")).unwrap();
+        s.dir.join("link").join("CQWW_2025").join(clip_name("W1AW"))
+    };
+    #[cfg(not(unix))]
+    let named = clips[0].clone();
+    assert!(!tell(&[]) && tell(&[named]));
+    until("the first", || on_site(&s, &clips[0]) == Some(md5(&clips[0])));
+    u.stop();
+    drop(u);
+
+    // While qsorder does not run, one after the other.
+    for (c, how) in clips.iter().zip(["ID3 condensed again", "ID3 full too"]) {
+        std::fs::write(c, how).unwrap();
+        assert!(tell(std::slice::from_ref(c)));
+    }
+    let u = s.uploader();
+    until("both", || clips.iter().all(|c| done(&u, c) && on_site(&s, c) == Some(md5(c))));
+    until("nothing left to tell", || {
+        !std::fs::read_dir(&s.dir)
+            .unwrap()
+            .any(|f| f.unwrap().file_name().to_string_lossy().starts_with("upload-changed"))
+    });
+    u.stop();
+}
+
+#[test]
+fn a_recording_changed_and_corrected() {
+    let s = Station::new("recut-corrected");
+    let u = s.uploader();
+    let clips = ["W1AW", "G3AAA"].map(|c| s.clip(c));
+    for c in &clips {
+        u.enqueue(c, true);
+    }
+    until("the uploads", || clips.iter().all(|c| done(&u, c)));
+    // Both changes before anything can be sent.
+    s.server.state().put_delay = Duration::from_millis(300);
+    s.server.state().broken = Some("_de_".into());
+    recut(&u, &clips[0], "full");
+    let fixed = correct(&u, &clips[0], "W1AX");
+    // The other way round, and back to its name.
+    let wrong = correct(&u, &clips[1], "G3AAB");
+    recut(&u, &wrong, "full");
+    let right = correct(&u, &wrong, "G3AAA");
+    s.server.state().broken = None;
+    until("both", || [&fixed, &right].iter().all(|c| done(&u, c) && on_site(&s, c) == Some(md5(c))));
+    until("only these", || s.server.files().len() == 2);
+    let st = status(&u);
+    assert_eq!((st.shared, st.queued, st.conflict, st.rejected), (2, 0, 0, 0));
     u.stop();
 }

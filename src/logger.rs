@@ -31,6 +31,8 @@ pub struct Status {
     pub light: Light,
     /// What the light means, and what to do about it.
     pub text: String,
+    /// The logger tells when it transmits, which condensed recordings need.
+    pub radio: bool,
 }
 
 /// What has come on the port.
@@ -42,6 +44,8 @@ pub struct Heard {
     other: Option<(Instant, String)>,
     /// The last one about a QSO.
     qso: Option<Instant>,
+    /// Whether one told what a radio does.
+    radio: bool,
 }
 
 impl Heard {
@@ -54,11 +58,18 @@ impl Heard {
     }
 
     pub fn packet(&mut self, p: &Packet, now: Instant) {
-        match p {
-            Packet::New(_) | Packet::Corrected(_) => self.qso = Some(now),
-            // Whoever sent it chose the name.
-            Packet::Other(name) => self.other = Some((now, name.chars().take(30).collect())),
-        }
+        let name = match p {
+            Packet::New(_) | Packet::Corrected(_) => {
+                self.qso = Some(now);
+                return;
+            }
+            Packet::Lookup(_) => "lookupinfo",
+            Packet::Radio(_) => "RadioInfo",
+            Packet::Other(name) => name,
+        };
+        self.radio |= matches!(p, Packet::Radio(_));
+        // Whoever sent it chose the name.
+        self.other = Some((now, name.chars().take(30).collect()));
     }
 
     pub fn status(&self, port: u16, now: Instant) -> Status {
@@ -78,19 +89,19 @@ impl Heard {
             (None, Some((t, name))) => (
                 Light::On,
                 format!(
-                    "The logger is heard ({name}, {}), but no QSO yet. If one was logged, tick Contact in N1MM+: {SETUP}",
+                    "The logger is heard ({name}, {}), but no QSO yet. If one was logged, check Contact in N1MM+: {SETUP}",
                     ago(*t)
                 ),
             ),
             (None, None) => (
                 Light::Off,
                 format!(
-                    "Nothing heard from the logger yet. In N1MM+, tick Contact in {SETUP}, sent to this computer and \
+                    "Nothing heard from the logger yet. In N1MM+, check Contact in {SETUP}, sent to this computer and \
                      port {port}"
                 ),
             ),
         };
-        Status { light, text }
+        Status { light, text, radio: self.radio }
     }
 }
 
@@ -111,7 +122,7 @@ mod tests {
         };
         let (light, text) = status(&heard, start);
         assert_eq!(light, Light::Off);
-        assert!(text.contains("tick Contact") && text.ends_with("port 12060"), "{text}");
+        assert!(text.contains("check Contact") && text.ends_with("port 12060"), "{text}");
 
         let packet = |xml: &str| read(xml, Utc::now()).unwrap();
         heard.packet(&packet("<RadioInfo><Freq>1402500</Freq></RadioInfo>"), start);
@@ -127,6 +138,11 @@ mod tests {
         assert_eq!(last(min(35)).0, Light::Live);
         assert_eq!(last(min(36)), (Light::Quiet, "Last QSO from the logger: 30 min ago".into()));
         assert_eq!(last(min(6 + 200)).1, "Last QSO from the logger: 3 h ago");
+
+        assert!(!heard.status(12060, start).radio, "it did not say whether it transmits");
+        let radio = "<RadioInfo><RadioNr>1</RadioNr><IsTransmitting>False</IsTransmitting></RadioInfo>";
+        heard.packet(&packet(radio), start);
+        assert!(heard.status(12060, start).radio);
 
         heard.port(12061, false);
         assert_eq!(status(&heard, start).0, Light::Stopped);

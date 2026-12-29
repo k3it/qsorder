@@ -16,8 +16,8 @@ first.
    the settings and move to their place later.
 4. **Cut missed QSOs out of the hourly files.** With `--continuous`, the audio of every QSO is
    there, also of those missed because of a wrong port or clock. A command could cut them out with
-   the times in the contest's log. For this the hourly files must say to the second when they begin;
-   now their names have only the minute.
+   the times in the contest's log. The hourly files say when they begin, and `src/full.rs` cuts
+   recordings out of them already, for those that were condensed.
 5. **The clock is set while a QSO waits for its last seconds.** Its recording is then cut that much
    too early or too late, or is lost after a big step. The ring could keep a few older time marks
    and use the one that fits.

@@ -74,8 +74,10 @@ pub struct State {
     /// Valid keys; clear it to revoke them all.
     pub keys: HashSet<String>,
     next_key: u32,
-    /// Files the site holds: name → md5.
+    /// Files the site holds from this PC: name → md5.
     pub files: HashMap<String, String>,
+    /// Files it holds from elsewhere, a Dropbox say: this PC cannot remove them.
+    pub others: HashMap<String, String>,
     /// Codes the site knows: `Code::account` for a registration code, else a backfill grant.
     pub codes: HashMap<String, Code>,
     /// The account this PC is on, by the codes' account names.
@@ -309,7 +311,7 @@ fn default_answer(
                 return Answer::error(400, "hash-mismatch");
             }
             let counted = if s.me["metering"]["on"] == true { "free" } else { "none" };
-            match s.files.get(&name) {
+            match s.files.get(&name).or(s.others.get(&name)) {
                 Some(have) if *have == md5 => Answer::new(
                     200,
                     json!({ "status": "already-indexed", "basename": name, "counted": "none", "left": s.left }),
@@ -334,7 +336,7 @@ fn default_answer(
                 let md5 = item["md5"].as_str().unwrap_or_default();
                 if md5.len() != 32 || !md5.bytes().all(|b| b.is_ascii_hexdigit()) {
                     invalid.push(name);
-                } else if s.files.get(&name).is_some_and(|h| h == md5) {
+                } else if [&s.files, &s.others].iter().any(|f| f.get(&name).is_some_and(|h| h == md5)) {
                     present.push(name);
                 }
             }

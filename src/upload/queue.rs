@@ -43,7 +43,8 @@ pub enum State {
     Conflict,
     /// Refused for good (by the site, or because the file is gone).
     Rejected,
-    /// Was done, but the QSO was corrected in the log: it goes again under its new name.
+    /// Was finished, but the QSO was corrected in the log, so it goes again under its new name, or the
+    /// recording was cut anew, so it goes again as it is now.
     Replaced,
 }
 
@@ -69,6 +70,10 @@ pub struct Job {
     #[serde(default)]
     pub md5: String,
     pub size: u64,
+    /// MD5 of the audio that the site may have under this name from this computer, which this job is to
+    /// replace; empty if there is none.
+    #[serde(default)]
+    pub replaces: String,
     /// A clip just recorded; `false` for older recordings (backfill), which go after live ones.
     pub live: bool,
     pub state: State,
@@ -93,6 +98,7 @@ impl Job {
             basename: n.basename,
             md5: n.md5,
             size: n.size,
+            replaces: String::new(),
             live: n.live,
             state: State::Pending,
             attempts: 0,
@@ -195,10 +201,21 @@ struct Mem {
     done_on: Option<(NaiveDate, usize)>,
     /// What is in `REMOVALS`.
     removals: BTreeMap<String, String>,
+    /// Jobs whose files were cut anew while they were being sent.
+    changed: HashSet<u64>,
 }
 
 impl Mem {
-    /// Takes back a finished upload.
+    /// Takes back a finished job, which is `Replaced` now.
+    fn take_back(&mut self, job: &Job) {
+        match job.state {
+            State::Conflict => self.conflict -= 1,
+            State::Rejected => self.rejected -= 1,
+            State::Done => self.not_done(job),
+            _ => {}
+        }
+    }
+
     fn not_done(&mut self, job: &Job) {
         self.done -= 1;
         let day = DateTime::from_timestamp_millis(job.updated_at).map(|t| t.date_naive());
@@ -400,6 +417,9 @@ impl Queue {
                     added.push(false);
                     continue;
                 }
+                // What the site has from a job that could not replace it is still to be replaced.
+                let left = newest.as_ref().filter(|j| matches!(j.state, State::Pending | State::Rejected));
+                let replaces = left.map(|j| j.replaces.clone()).unwrap_or_default();
                 // Not one being sent right now: that one finishes as it is.
                 if let Some(mut old) = newest.filter(|j| mem.open.get(&j.id).is_some_and(|o| o.state == State::Pending))
                 {
@@ -411,7 +431,7 @@ impl Queue {
                 }
                 last_id += 1;
                 last_ms = ms(now).max(last_ms + 1);
-                let job = Job::new(last_id, n, last_ms);
+                let job = Job { replaces, ..Job::new(last_id, n, last_ms) };
                 // Corrected back to what it was.
                 if mem.removals.contains_key(&job.basename) {
                     removals.remove(job.basename.as_str())?;
@@ -439,7 +459,7 @@ impl Queue {
         let mut mem = lock(&self.mem);
         let mut removals = mem.removals.clone();
         let tx = self.db.begin_write()?;
-        let (old, state, job) = {
+        let (old, finished, job) = {
             let mut jobs = tx.open_table(JOBS)?;
             let mut paths = tx.open_table(PATHS)?;
             let mut table = tx.open_table(REMOVALS)?;
@@ -448,23 +468,36 @@ impl Queue {
             // That it is being sent is only known in memory.
             let state = mem.open.get(&id).map_or(old.state, |j| j.state);
             let new = New { live: old.live, ..new };
+            // Its turn may have come just when the file got its new name.
+            let missed = state == State::Rejected && old.last_error.as_deref() == Some(FILE_MISSING);
+            let finished = state == State::Done || missed;
             // Names that it had before wait for this one now.
-            if matches!(state, State::Uploading | State::Done) && old.basename != new.basename {
+            let there = matches!(state, State::Uploading | State::Done) || !old.replaces.is_empty();
+            if there && old.basename != new.basename {
                 removals.insert(old.basename.clone(), new.basename.clone());
             }
             removals.values_mut().filter(|n| **n == old.basename).for_each(|n| n.clone_from(&new.basename));
-            let job = if state == State::Pending {
+            let mut job = if state == State::Pending {
                 paths.remove(path_key(from))?;
-                Some(Job { created_at: old.created_at, ..Job::new(id, new, ms(now)) })
+                let (created_at, replaces) = (old.created_at, old.replaces.clone());
+                Some(Job { created_at, replaces, ..Job::new(id, new, ms(now)) })
             } else {
                 again.then(|| Job::new(mem.last_id + 1, new, ms(now).max(mem.last_ms + 1)))
             };
-            if state == State::Done {
+            if finished {
                 let replaced = Job { state: State::Replaced, ..old.clone() };
                 jobs.insert(id, serde_json::to_vec(&replaced)?.as_slice())?;
             }
-            if let Some(job) = &job {
-                removals.remove(&job.basename); // corrected back to what it was
+            if let Some(job) = &mut job {
+                // Corrected back to what it was. If it was cut anew meanwhile, the site has other audio.
+                if removals.remove(&job.basename).is_some()
+                    && job.replaces.is_empty()
+                    && let Some(id) = paths.get(path_key(&job.path))?.map(|g| g.value())
+                    && let Some(sent) = jobs.get(id)?.and_then(|b| decode(id, b.value()))
+                    && sent.md5 != job.md5
+                {
+                    job.replaces = sent.md5;
+                }
                 jobs.insert(job.id, serde_json::to_vec(job)?.as_slice())?;
                 paths.insert(path_key(&job.path), job.id)?;
             }
@@ -474,17 +507,70 @@ impl Queue {
                     table.insert(name.as_str(), new.as_str())?;
                 }
             }
-            (old, state, job)
+            (old, finished, job)
         };
         tx.commit().context("saving the upload queue")?;
         mem.removals = removals;
-        if state == State::Done {
-            mem.not_done(&old);
+        if finished {
+            mem.take_back(&old);
         }
         if let Some(job) = job {
             mem.put(job);
         }
         Ok(())
+    }
+
+    /// The clip at `path`, if it was in the queue, has other audio now, with this MD5 and size. One still
+    /// waiting goes out as it is now. One that the site has goes again, to replace that. One being sent is
+    /// only noted: see `changed_meanwhile`. Returns whether there is something to send.
+    pub fn changed(&self, path: &Path, md5: String, size: u64, now: DateTime<Utc>) -> Result<bool> {
+        let mut mem = lock(&self.mem);
+        let tx = self.db.begin_write()?;
+        let (old, job) = {
+            let mut jobs = tx.open_table(JOBS)?;
+            let mut paths = tx.open_table(PATHS)?;
+            let Some(id) = paths.get(path_key(path))?.map(|g| g.value()) else { return Ok(false) };
+            let Some(old) = jobs.get(id)?.and_then(|b| decode(id, b.value())) else { return Ok(false) };
+            // That it is being sent is only known in memory.
+            let old = mem.open.get(&id).cloned().unwrap_or(old);
+            if old.state == State::Uploading {
+                mem.changed.insert(id);
+                return Ok(false);
+            }
+            if old.md5 == md5 {
+                return Ok(false);
+            }
+            let job = if old.state == State::Pending {
+                // A try that failed may have reached the site all the same.
+                let tried = old.replaces.is_empty() && old.last_error.is_some();
+                let replaces = if tried { old.md5.clone() } else { old.replaces.clone() };
+                Job { md5, size, replaces, attempts: 0, updated_at: ms(now), ..old.clone() }
+            } else {
+                let replaces = match old.state {
+                    State::Conflict | State::Rejected => old.replaces.clone(),
+                    _ => old.md5.clone(),
+                };
+                if old.state == State::Conflict && replaces.is_empty() {
+                    return Ok(false); // the site has the recording of another station
+                }
+                let new = New { path: old.path.clone(), basename: old.basename.clone(), md5, size, live: old.live };
+                let replaced = Job { state: State::Replaced, ..old.clone() };
+                jobs.insert(id, serde_json::to_vec(&replaced)?.as_slice())?;
+                Job { replaces, ..Job::new(mem.last_id + 1, new, ms(now).max(mem.last_ms + 1)) }
+            };
+            jobs.insert(job.id, serde_json::to_vec(&job)?.as_slice())?;
+            paths.insert(path_key(&job.path), job.id)?;
+            (old, job)
+        };
+        tx.commit().context("saving the upload queue")?;
+        mem.take_back(&old);
+        mem.put(job);
+        Ok(true)
+    }
+
+    /// Whether the file of this job was cut anew while it was being sent. Says so once.
+    pub fn changed_meanwhile(&self, id: u64) -> bool {
+        lock(&self.mem).changed.remove(&id)
     }
 
     /// Names to remove from the site, at most `most`: those that are not on their way there now,
@@ -856,6 +942,90 @@ mod tests {
         // A file that had another name meanwhile can be queued again.
         assert!(q.enqueue(&t.clip("W1AW", "W1AW"), false).unwrap());
         assert!(!q.to_be_removed(&site_name("W1AW")));
+    }
+
+    #[test]
+    fn a_clip_cut_anew_goes_again() {
+        let t = Tmp::new("changed");
+        let q = t.queue();
+        let a = t.clip("W1AW", "one");
+        let mut later = Utc::now();
+        // The clip is `body` now.
+        let mut cut = |q: &Queue, body: &str| {
+            later += TimeDelta::seconds(1);
+            let (md5, size) = md5_file(&t.clip("W1AW", body)).unwrap();
+            q.changed(&a, md5, size, later).unwrap()
+        };
+        let md5 = |body: &str| Md5::digest(body).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let next = |q: &Queue| q.next(Utc::now() + TimeDelta::minutes(1), false).unwrap();
+        let counts = |q: &Queue| {
+            let c = q.counts();
+            (c.pending, c.done, c.done_today, c.conflict, c.rejected)
+        };
+        assert!(!cut(&q, "one"), "never queued");
+        q.enqueue(&a, false).unwrap();
+        // Waiting: it goes as it is now, in the same place.
+        assert!(!cut(&q, "one") && cut(&q, "three"));
+        let q = twice(&t, q, |q| {
+            let j = next(q);
+            assert_eq!((j.id, j.md5, j.size, j.replaces.as_str(), j.live), (1, md5("three"), 5, "", false));
+        });
+        // One try failed, but the site may have it.
+        q.set(&next(&q), State::Pending, Some("offline".into())).unwrap();
+        assert!(cut(&q, "one") && cut(&q, "four"));
+        assert_eq!((next(&q).id, next(&q).md5, next(&q).replaces), (1, md5("four"), md5("three")));
+
+        // Being sent: noted for later.
+        let job = q.claim(Utc::now() + TimeDelta::minutes(1), false).unwrap();
+        assert!(!cut(&q, "five5"));
+        q.set(&job, State::Done, None).unwrap();
+        assert!(q.changed_meanwhile(1) && !q.changed_meanwhile(1));
+        assert_eq!(counts(&q), (0, 1, 1, 0, 0));
+        // Sent: a new job, and the QSO counts once.
+        assert!(cut(&q, "five5"));
+        let q = twice(&t, q, |q| {
+            assert_eq!((next(q).id, next(q).replaces, counts(q)), (2, md5("four"), (1, 0, 0, 0, 0)));
+        });
+        assert!(!q.enqueue(&a, true).unwrap(), "it is in the queue already");
+        // Too long, say: the site still has what it had.
+        q.set(&next(&q), State::Rejected, Some("too long".into())).unwrap();
+        assert!(cut(&q, "four"));
+        let q = twice(&t, q, |q| assert_eq!((next(q).replaces, counts(q)), (md5("four"), (1, 0, 0, 0, 0))));
+        // It has the old one from elsewhere too.
+        q.set(&next(&q), State::Conflict, None).unwrap();
+        assert!(cut(&q, "six"));
+        assert_eq!((next(&q).replaces, counts(&q)), (md5("four"), (1, 0, 0, 0, 0)));
+
+        // Under a new name the old one is removed, and what it has does not matter there. Back again, it does.
+        correct(&t, &q, "W1AW", "W1AX", true);
+        assert!(q.to_be_removed(&site_name("W1AW")));
+        correct(&t, &q, "W1AX", "W1AW", true);
+        let q = twice(&t, q, |q| {
+            assert_eq!((next(q).basename, next(q).replaces), (site_name("W1AW"), md5("four")));
+            assert!(!q.to_be_removed(&site_name("W1AW")));
+        });
+        q.set(&next(&q), State::Done, None).unwrap();
+        // Cut anew while it had another name.
+        correct(&t, &q, "W1AW", "W1AY", true);
+        let y = t.clip("W1AY", "seven");
+        assert!(q.changed(&y, md5("seven"), 5, Utc::now()).unwrap());
+        assert_eq!(next(&q).replaces, "");
+        std::fs::remove_file(&y).unwrap();
+        q.renamed(&y, new(&t.clip("W1AW", "seven"), true), true, Utc::now()).unwrap();
+        assert_eq!(next(&q).replaces, md5("W1AW"), "what was sent under this name");
+
+        // The site has the recording of another station.
+        q.set(&next(&q), State::Done, None).unwrap();
+        let b = t.clip("G4XYZ", "one");
+        q.enqueue(&b, true).unwrap();
+        q.set(&next(&q), State::Conflict, None).unwrap();
+        assert!(!q.changed(&b, md5("two"), 3, Utc::now()).unwrap());
+        assert_eq!(counts(&q), (0, 1, 1, 1, 0));
+
+        // Saved by an older version.
+        let mut old = serde_json::to_value(Job::new(1, new(&b, true), 7)).unwrap();
+        old.as_object_mut().unwrap().remove("replaces").unwrap();
+        assert_eq!(serde_json::from_value::<Job>(old).unwrap().replaces, "");
     }
 
     #[test]

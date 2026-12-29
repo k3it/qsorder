@@ -6,16 +6,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use anyhow::{Context, Result};
+use clap::Parser;
 use qsorder::{
     app,
-    config::{self, Store},
+    config::Store,
     engine::{Alert, Engine},
     web::{RESTARTED, RESTARTED_IN_TRAY, WINDOW_HIDDEN},
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use serde_json::{Map, Value};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
 };
 use tauri::{
@@ -28,6 +29,13 @@ use tauri_plugin_notification::NotificationExt;
 
 const TITLE: &str = "qsorder";
 
+#[derive(Parser)]
+struct Args {
+    /// Config file for this run, to give each of several copies its own settings.
+    #[arg(long)]
+    config: Option<PathBuf>,
+}
+
 fn main() {
     if let Err(e) = run() {
         message(MessageLevel::Error, &format!("qsorder could not start:\n\n{e:#}"));
@@ -36,26 +44,26 @@ fn main() {
 }
 
 fn run() -> Result<()> {
+    let args = Args::try_parse()?;
     let restarted = std::env::var_os(RESTARTED);
     // Restarted while the window was in the tray (the GUI in a browser, which reconnects by
     // itself): the window stays there.
     let in_tray = restarted.as_deref().is_some_and(|v| v == RESTARTED_IN_TRAY);
     WINDOW_HIDDEN.store(in_tray, Ordering::SeqCst);
     let restarted = restarted.is_some();
-    let file = config::default_file();
-    let first_run = !file.exists();
-    let (mut store, warning) = Store::load(file, Map::new());
+    let (mut store, mut warnings) = Store::open(args.config, Map::new());
+    let first_run = !store.file.exists();
     let debug_log = app::init_log(&store, store.effective()?.debug);
     if first_run {
         choose_folder(&store)?;
     }
     check_port(&mut store, restarted)?;
 
-    let mut warnings: Vec<String> = warning.into_iter().collect();
     warnings.extend(debug_log.err());
     let started = app::start(store, true, restarted, warnings, app::UploadArgs::default())?;
     let url = started.gui_url.context("the GUI did not start")?;
     let engine = started.engine;
+    let title = engine.cfg().title();
 
     let e = Arc::clone(&engine);
     tauri::Builder::default()
@@ -84,22 +92,22 @@ fn run() -> Result<()> {
                     }
                     ours
                 })
-                .title(format!("{TITLE} {}", env!("CARGO_PKG_VERSION")))
+                .title(format!("{title} {}", env!("CARGO_PKG_VERSION")))
                 .inner_size(w, h)
                 .min_inner_size(640.0, 480.0)
                 .center()
                 .visible(!in_tray)
                 .build()?;
-            tray(a.handle(), Arc::clone(&e))?;
+            tray(a.handle(), Arc::clone(&e), &title)?;
             // The window is usually in the tray or behind the logger, so problems that cost
             // recordings are also shown as system notifications. A lost audio input stays in the
             // tray icon's tooltip.
             let handle = a.handle().clone();
             e.set_on_alert(move |about, text| {
                 let tip = match about {
-                    Alert::InputLost => Some("qsorder: NOT RECORDING, no audio input"),
-                    Alert::InputAway => Some("qsorder: recording from another audio input"),
-                    Alert::InputBack => Some(TITLE),
+                    Alert::InputLost => Some(format!("{title}: NOT RECORDING, no audio input")),
+                    Alert::InputAway => Some(format!("{title}: recording from another audio input")),
+                    Alert::InputBack => Some(title.clone()),
                     _ => None,
                 };
                 if tip.is_some()
@@ -107,7 +115,7 @@ fn run() -> Result<()> {
                 {
                     t.set_tooltip(tip).ok();
                 }
-                if let Err(e) = handle.notification().builder().title(TITLE).body(text).show() {
+                if let Err(e) = handle.notification().builder().title(&title).body(text).show() {
                     log::warn!("no notification: {e}");
                 }
             });
@@ -131,7 +139,7 @@ fn run() -> Result<()> {
 }
 
 /// The tray icon and its menu.
-fn tray(a: &AppHandle, engine: Arc<Engine>) -> tauri::Result<()> {
+fn tray(a: &AppHandle, engine: Arc<Engine>, title: &str) -> tauri::Result<()> {
     let show = MenuItem::with_id(a, "show", "Show qsorder", true, None::<&str>)?;
     let snap = MenuItem::with_id(a, "snap", "Snap buffer", true, None::<&str>)?;
     let folder = MenuItem::with_id(a, "folder", "Open recordings folder", true, None::<&str>)?;
@@ -139,7 +147,7 @@ fn tray(a: &AppHandle, engine: Arc<Engine>) -> tauri::Result<()> {
     let line = PredefinedMenuItem::separator(a)?;
     let menu = Menu::with_items(a, &[&show, &snap, &folder, &line, &exit])?;
     let mut tray = TrayIconBuilder::with_id("tray")
-        .tooltip(TITLE)
+        .tooltip(title)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(move |a, event| match event.id.as_ref() {
