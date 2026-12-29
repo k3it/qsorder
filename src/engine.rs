@@ -1242,16 +1242,17 @@ mod tests {
     #[test]
     fn qsos_logged_while_a_restart_waits_are_recorded() {
         let tmp = Tmp::new("restart");
-        let cfg = Config { pre: 1, post: 2, dir: tmp.0.clone(), ..Config::default() };
+        let cfg = Config { pre: 1, post: 3, dir: tmp.0.clone(), ..Config::default() };
         let e = Engine::new(cfg, Arc::new(Mutex::new(Ring::new(8000, 60))));
         let qso = |call: &str| e.on_packet(packet(Utc::now(), call).as_bytes(), Utc::now());
         let has = |text: &str| texts(&e).iter().any(|t| t.contains(text));
-        // The times have whole seconds: FIRST ends 1.5 s after it is logged, SECOND 2.5 s after that.
+        // The times have whole seconds, and a clip is saved half a second after its end: FIRST 3 s after it
+        // is logged, and SECOND, if it got all of its audio, 2 s after FIRST.
         run_until(&e, "half a second", || (500..550).contains(&Utc::now().timestamp_subsec_millis()));
         qso("FIRST");
         let (me, t) = (Arc::clone(&e), Instant::now());
         let restart = thread::spawn(move || me.shutdown(false));
-        run_until(&e, "the next second", || t.elapsed() > Duration::from_millis(700));
+        run_until(&e, "the second after the next", || t.elapsed() > Duration::from_millis(1600));
         qso("SECOND");
         assert!(has("QSO SECOND"));
         run_until(&e, "the restart", || restart.is_finished());
@@ -1261,7 +1262,7 @@ mod tests {
         assert_eq!(files.len(), 2, "{:?}", texts(&e));
         assert!(files.iter().all(|f| f.is_file()));
         // SECOND did not get all of its audio: the restart waits for FIRST only.
-        assert!(t.elapsed() < Duration::from_millis(2800), "{:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_millis(4700), "{:?}", t.elapsed());
         qso("THIRD");
         assert!(has("THIRD not recorded: qsorder is shutting down"));
     }
