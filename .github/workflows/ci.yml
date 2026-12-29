@@ -10,12 +10,22 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels the run of the one before. Runs on master and of tags all finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Pull requests use an Intel Mac: GitHub is often short of Apple Silicon ones (macos-latest), and
+        # their jobs then wait, or are cancelled. Master and releases stay on Apple Silicon.
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -24,7 +34,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: ${{ matrix.os == 'macos-latest' && 'x86_64-apple-darwin' || '' }}
+          targets: ${{ startsWith(matrix.os, 'macos') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       - uses: Swatinem/rust-cache@v2
       - name: Version with the build number
         # After rust-cache: its key hashes the Cargo files, which this changes on every commit.
@@ -39,8 +49,9 @@ jobs:
       - name: Universal macOS binary (Apple Silicon and Intel)
         if: runner.os == 'macOS'
         run: |
-          cargo build --release --locked --target x86_64-apple-darwin
-          lipo -create -output qsorder-universal target/release/qsorder target/x86_64-apple-darwin/release/qsorder
+          if [ "$(uname -m)" = arm64 ]; then other=x86_64-apple-darwin; else other=aarch64-apple-darwin; fi
+          cargo build --release --locked --target "$other"
+          lipo -create -output qsorder-universal target/release/qsorder "target/$other/release/qsorder"
           mv qsorder-universal target/release/qsorder
           lipo -info target/release/qsorder
       - uses: actions/upload-artifact@v4
@@ -53,8 +64,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # ubuntu-22.04: an older glibc, so the AppImage runs on more distributions.
-        os: [windows-latest, macos-latest, ubuntu-22.04]
+        os:
+          - windows-latest
+          - ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }} # as above
+          - ubuntu-22.04 # an older glibc, so the AppImage runs on more distributions
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
