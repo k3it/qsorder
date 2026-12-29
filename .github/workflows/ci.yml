@@ -89,7 +89,14 @@ jobs:
           sudo apt-get install -y libasound2-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
             librsvg2-dev libxdo-dev libssl-dev file
       - name: Tauri CLI
+        if: matrix.os != 'macos-26-intel'
         run: cargo install tauri-cli --version "^2" --locked
+      # Master caches nothing for Intel Macs, where building it takes over 15 minutes.
+      - name: Tauri CLI, ready-made
+        if: matrix.os == 'macos-26-intel'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2
       - name: Check
         working-directory: src-tauri
         run: |
