@@ -1,14 +1,21 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use qsorder::{
     app, audio,
     config::{self, Store},
     console,
     engine::Level,
+    full::{self, Hours},
+    upload,
     web::RESTARTED,
 };
 use serde_json::{Map, Value};
-use std::{path::PathBuf, sync::Arc, thread, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 
 /// Records N1MM Logger+ contest QSOs: keeps a rolling audio buffer and saves an MP3 around each
 /// logged contact.
@@ -26,6 +33,16 @@ struct Args {
     /// Seconds recorded before the QSO is logged [default: 25].
     #[arg(short = 'b', long)]
     pre: Option<u32>,
+    /// Cut each recording to its own QSO, with what N1MM tells about its radio (tick Radio in its
+    /// Broadcast Data). --pre and --delay are then the most that is kept.
+    #[arg(long)]
+    condensed: bool,
+    /// Seconds kept before the first sign of a QSO in a condensed recording [default: 4].
+    #[arg(long)]
+    lead: Option<u32>,
+    /// Seconds kept after the log entry in a condensed recording, if N1MM does not send the TU [default: 5].
+    #[arg(long)]
+    tail: Option<u32>,
     /// Deprecated 2.x option: total clip length (sets --pre to this minus --delay).
     #[arg(short = 'l', long, hide = true)]
     buffer_length: Option<u32>,
@@ -84,6 +101,13 @@ struct Args {
     /// Also upload the older QSO recordings in this folder that the site does not have yet.
     #[arg(long, value_name = "DIR")]
     upload_backfill: Option<PathBuf>,
+    /// Make condensed recordings full again, from the hourly files of --continuous, and exit: a file, or a
+    /// folder with all in it.
+    #[arg(long, value_name = "PATH", conflicts_with = "short")]
+    full: Option<PathBuf>,
+    /// Make them condensed again, and exit.
+    #[arg(long, value_name = "PATH")]
+    short: Option<PathBuf>,
     /// Upload server, for testing (its key and queue are kept apart from the real ones).
     #[arg(long, hide = true)]
     upload_server: Option<String>,
@@ -97,6 +121,9 @@ impl Args {
             ("name", self.name.clone().map(Value::from)),
             ("post", self.delay.map(Value::from)),
             ("pre", self.pre.map(Value::from)),
+            ("condensed", flag(self.condensed)),
+            ("lead", self.lead.map(Value::from)),
+            ("tail", self.tail.map(Value::from)),
             ("device", self.device.clone().map(Value::from)),
             ("hot_key", self.hot_key.map(|c| c.to_string().into())),
             ("continuous", flag(self.continuous)),
@@ -125,9 +152,43 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if let Some(path) = a.full.as_ref().or(a.short.as_ref()) {
+        let config = a.config.clone().unwrap_or_else(config::default_file);
+        return switch(path, a.full.is_some(), &config, a.upload_server.as_deref());
+    }
     let result = run(a);
     console::flush(Duration::from_secs(1)); // what led to the error, before the error
     result
+}
+
+/// Makes the recordings in `path` full, or condensed again, and leaves word for the uploader of the qsorder
+/// with this config file.
+fn switch(path: &Path, full: bool, config: &Path, server: Option<&str>) -> Result<()> {
+    let files = full::condensed_in(path).with_context(|| path.display().to_string())?;
+    let (mut hours, mut done, mut failed) = (Hours::default(), vec![], 0);
+    for file in &files {
+        match hours.switch(file, full) {
+            Ok(Some(secs)) => {
+                println!("{secs:4.0} s  {}", file.display());
+                done.push(file.clone());
+            }
+            Ok(None) => {}
+            Err(e) => {
+                failed += 1;
+                println!("not changed: {}: {e:#}", file.display());
+            }
+        }
+    }
+    let how = if full { "full" } else { "condensed" };
+    let (count, kept) = (done.len(), files.len() - done.len() - failed);
+    println!("{count} recordings are {how} now, {kept} were before, {failed} could not be changed");
+    match upload::tell_changed(config, server, &done) {
+        Ok(true) => println!("If they are on the site, qsorder replaces them there while it runs with uploads on"),
+        Ok(false) => {}
+        Err(e) => println!("The copies on the site stay as they are: {e:#}"),
+    }
+    anyhow::ensure!(failed == 0, "{failed} of {} recordings stay as they were", files.len());
+    Ok(())
 }
 
 /// Records until the program is stopped; returns only when it could not start.

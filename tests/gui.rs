@@ -5,6 +5,7 @@ mod support;
 use qsorder::{
     audio::Capture,
     config::Store,
+    dropbox::Dropbox,
     engine::{Clip, Engine, Level},
     ring::Ring,
     upload::{Options, Timing, Uploader},
@@ -113,6 +114,44 @@ fn turning_uploads_on_needs_the_confirmation() {
 }
 
 #[test]
+fn turning_uploads_on_asks_about_dropbox_first() {
+    let s = setup("dropbox");
+    let (inside, outside) = (s.dir.join("Dropbox/Apps/QsoRecording"), s.dir.join("rec"));
+    std::fs::create_dir_all(&inside).unwrap();
+    let info = s.dir.join("info.json");
+    std::fs::write(&info, json!({ "personal": { "path": s.dir.join("Dropbox") } }).to_string()).unwrap();
+    s.engine.dropbox.set(Dropbox::at(info)).ok().unwrap();
+    let set = |patch: Value| s.post("/api/config", patch).0;
+    let config = || -> Value { serde_json::from_str(&s.get("/api/config")).unwrap() };
+    let told = || s.engine.events_since(0).iter().filter(|e| e.text.contains("the Dropbox folder")).count();
+    assert_eq!(config()["dropbox"], false);
+
+    assert_eq!(set(json!({ "dir": inside })), 200);
+    assert_eq!(config()["dropbox"], true);
+    let (status, text) = s.post("/api/upload/enable", json!({}));
+    assert_eq!((status, text.as_str()), (409, "dropbox"));
+    assert_eq!((config()["config"]["upload"].clone(), told()), (json!(false), 0));
+
+    // Another folder, or turned on all the same.
+    assert_eq!(set(json!({ "dir": outside })), 200);
+    assert_eq!(s.post("/api/upload/enable", json!({})).0, 200);
+    s.post("/api/upload/disable", json!({}));
+    assert_eq!(set(json!({ "dir": inside })), 200);
+    assert_eq!(set(json!({ "upload": true })), 400, "no way around the question");
+    assert_eq!(s.post("/api/upload/enable", json!({ "anyway": true })).0, 200);
+    assert_eq!(config()["config"]["upload"], true);
+
+    // Uploads that are on stay on, and the log tells once.
+    for dir in [&outside, &inside, &outside, &inside] {
+        assert_eq!(set(json!({ "dir": dir })), 200);
+        assert_eq!(config()["config"]["upload"], true);
+    }
+    assert_eq!(told(), 1);
+    let log = s.remote("/api/status")["events"].to_string();
+    assert!(!log.contains(&*s.dir.to_string_lossy()), "{log}");
+}
+
+#[test]
 fn the_logger_light_shows_what_comes_in() {
     let s = setup("logger");
     let light = |v: Value| v["logger"]["light"].as_str().unwrap().to_owned();
@@ -192,10 +231,13 @@ fn codes_switch_accounts_only_when_asked_and_add_backfill() {
 #[test]
 fn other_computers_cannot_act() {
     let s = setup("remote");
-    for action in ["enable", "disable", "connect", "disconnect", "buy", "rescan", "queue-older", "contact"] {
+    let uploads = ["enable", "disable", "connect", "disconnect", "buy", "rescan", "queue-older", "contact"];
+    for action in
+        uploads.map(|a| format!("upload/{a}")).into_iter().chain(["clip/1/full".into(), "clip/1/short".into()])
+    {
         let r = s
             .agent
-            .post(format!("{}/api/upload/{action}?key=remotekey123", s.url))
+            .post(format!("{}/api/{action}?key=remotekey123", s.url))
             .header("X-Forwarded-For", "192.0.2.7")
             .send("{}")
             .unwrap();
@@ -239,7 +281,7 @@ fn a_player_can_seek_in_a_recording() {
     s.engine.log(
         Level::Info,
         "saved".into(),
-        Some(Clip { call, band, mode, contest, secs: Some(1.0), peak_db: Some(0.0), path }),
+        Some(Clip { call, band, mode, contest, secs: Some(1.0), peak_db: Some(0.0), full: None, path }),
     );
     let id = s.engine.events_since(0)[0].id;
     let get = |range: &str| {
@@ -258,6 +300,25 @@ fn a_player_can_seek_in_a_recording() {
     assert_eq!((whole.status().as_u16(), &whole.headers()["Accept-Ranges"]), (200, &"bytes".parse().unwrap()));
     let r = s.agent.get(format!("{}/clip/{}", s.url, id + 1)).call().unwrap();
     assert_eq!(r.status().as_u16(), 404);
+}
+
+#[test]
+fn a_recording_that_cannot_be_made_full_says_why() {
+    let s = setup("switch");
+    let path = s.dir.join("a.mp3");
+    std::fs::write(&path, "0123456789").unwrap();
+    let word = String::new;
+    let (call, band, mode, contest) = ("DL1ABC".into(), word(), word(), word());
+    let clip = Clip { call, band, mode, contest, secs: Some(1.0), peak_db: Some(0.0), full: None, path: path.clone() };
+    s.engine.log(Level::Info, "saved".into(), Some(clip));
+    assert_eq!(s.status()["events"][0]["clip"]["full"], Value::Null, "the page shows no icon");
+    let post = |what: &str| s.post(&format!("/api/clip/{what}"), json!({}));
+    assert_eq!(post("1/full"), (409, "this recording was never condensed".into()));
+    assert_eq!(post("2/short"), (409, "this recording is not in the list any more".into()));
+    for nonsense in ["1/longer", "1", "x/full", "1/full/2"] {
+        assert_eq!(post(nonsense).0, 404, "{nonsense}");
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
 }
 
 #[test]

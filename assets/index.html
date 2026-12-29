@@ -146,6 +146,15 @@ h3 { margin: 0; font-size: 13px; }
   background: none; border: 0; border-bottom: 1px solid var(--face); cursor: pointer;
 }
 .card:hover { background: var(--face-2); }
+#clips li { display: flex; }
+#clips .card { flex: 1; min-width: 0; }
+/* Condensed or full; the column is there only if a recording has one. */
+.cut { display: none; flex: none; place-items: center; width: 34px; padding: 0; background: none; border: 0; border-bottom: 1px solid var(--face); color: var(--dim); }
+.cuts .cut { display: grid; }
+.cut svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+button.cut { cursor: pointer; }
+button.cut:hover:not(:disabled) { background: var(--face-2); color: var(--text); }
+button.cut:disabled { cursor: default; opacity: .4; }
 .card:focus-visible { outline-offset: -3px; }
 .card.current { background: var(--current); }
 .card b { min-width: 9ch; }
@@ -221,7 +230,7 @@ legend { padding: 0 5px; font-weight: 700; color: var(--accent); }
 #ask { max-width: min(440px, calc(100vw - 20px)); padding: 0; color: var(--text); }
 #ask::backdrop { background: rgba(0,0,0,.35); }
 #ask p { margin: 4px 2px 8px; }
-#ask .row { justify-content: flex-end; }
+#ask .row { justify-content: flex-end; flex-wrap: wrap; }
 </style>
 <script>
 // Before first paint, so the theme never flashes.
@@ -312,6 +321,7 @@ systemDark.onchange = applyTheme;
       <div class="hint">Makes individual QSO audio indexed and available at qsorder.hamradiomap.com. Hotkey, Snapped audio buffer and continuous recordings are not uploaded.</div>
       <div id="up-off" class="hint warn" hidden>Uploads are not possible this run; see the log.</div>
       <div id="up-lock" class="hint" hidden>Set on the command line for this run.</div>
+      <div id="up-dropbox" class="hint warn" hidden>The output folder is in the Dropbox folder that the site reads, so each QSO gets there two ways. It counts once, but one way is enough: untick this, or choose another output folder in Config. With both, a search box on your QRZ page shows only the Dropbox recordings, unless this PC and the Dropbox are connected to the same account.</div>
       <div id="up-more" class="body" style="padding:0;gap:8px">
         <fieldset>
           <legend>This PC</legend>
@@ -396,18 +406,25 @@ addEventListener('keydown', e => {
 });
 
 /** Asks a question in the page: true for `yes`. The browser's own confirm() and prompt() do
-    nothing in the desktop app on macOS. With `value`, shows a text to copy instead. */
-function ask(title, text, yes, value) {
+    nothing in the desktop app on macOS. With `value`, shows a text to copy instead. `more` puts
+    other answers in place of Cancel, `{ answer: button }`, and one of them may be the result. With
+    `tell`, there is nothing to answer. */
+function ask(title, text, yes, { value, more = {}, tell } = {}) {
   const d = $('ask');
+  const others = Object.entries(more).map(([answer, t]) => el('button', { className: 'btn', value: answer }, t));
   $('ask-title').textContent = title;
   $('ask-text').textContent = text;
   $('ask-value').hidden = value === undefined;
   $('ask-value').value = value ?? '';
   $('ask-yes').textContent = yes;
-  $('ask-no').hidden = value !== undefined;
+  $('ask-no').hidden = tell || value !== undefined || others.length > 0;
+  $('ask-yes').after(...others);
   return new Promise(done => {
     d.returnValue = '';
-    d.addEventListener('close', () => done(d.returnValue === 'yes'), { once: true });
+    d.addEventListener('close', () => {
+      others.forEach(b => b.remove());
+      done(d.returnValue in more ? d.returnValue : d.returnValue === 'yes');
+    }, { once: true });
     d.showModal();
     if (value !== undefined) $('ask-value').select();
   });
@@ -427,7 +444,7 @@ $('copy').onclick = async () => {
     $('copy').textContent = 'Copied';
     setTimeout(() => $('copy').textContent = 'Copy link', 1500);
   } catch {
-    ask('Secret link', 'Copy this link. Anyone who has it can watch and listen.', 'Close', secretLink);
+    ask('Secret link', 'Copy this link. Anyone who has it can watch and listen.', 'Close', { value: secretLink });
   }
 };
 
@@ -678,6 +695,8 @@ function showPeak(db) {
 const ICON = {
   play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>',
   pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>',
+  condensed: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h7M6 8.5 9.5 12 6 15.5M22 12h-7M18 8.5 14.5 12 18 15.5M12 5v14"/></svg>',
+  full: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 12H3M6 8.5 2.5 12 6 15.5M14 12h7M18 8.5 21.5 12 18 15.5"/></svg>',
 };
 const NAMES = { HOTKEY: 'Manual', CONTINUOUS: 'Continuous' };
 const audio = $('audio');
@@ -692,27 +711,57 @@ function label(clip) {
   if (clip.peak_db !== null && clip.peak_db < -60) badges.push(el('span', { className: 'badge warn', title: 'Check the input device' }, 'silent?'));
   if (!(clip.call in NAMES)) badges.push(...[`${clip.band} MHz`, clip.mode, clip.contest].map(t => el('span', { className: 'badge' }, t)));
   clip.name.textContent = callOf(clip);
+  clip.len.textContent = clip.secs === null ? 'hourly file' : `${Math.round(clip.secs)} s`;
   clip.badges.replaceChildren(...badges);
+  showCut(clip);
   clip.up = null; // showUpload adds it
+}
+
+/** The icon of a recording that was condensed: on this computer, a button that makes it full or condensed. */
+function showCut(clip) {
+  const { cut, full } = clip, button = cut.tagName === 'BUTTON';
+  if (full === null) return;
+  $('clips').classList.add('cuts');
+  cut.innerHTML = ICON[full ? 'full' : 'condensed'];
+  cut.title = [full ? 'Full recording' : 'Condensed recording', button && (full ? 'Click to condense it again' : 'Click for the full one'),
+    button && info.dropbox && 'The site keeps the version that it got first through Dropbox'].filter(Boolean).join('. ') + '.';
+  cut.ariaLabel = `${callOf(clip)}: ${button ? (full ? 'condense it again' : 'make it full') : cut.title}`;
+}
+
+async function switchCut(clip) {
+  clip.cut.disabled = true;
+  try {
+    const r = await post(`/api/clip/${clip.id}/${clip.full ? 'short' : 'full'}`);
+    // The new length and icon come with the status.
+    if (!r.ok) await ask(callOf(clip), `Not changed: ${await r.text()}.`, 'Close', { tell: true });
+  } catch { /* the status line shows it */ } finally {
+    clip.cut.disabled = false;
+  }
 }
 
 function correctClip({ id, clip }) {
   const c = clips.find(c => c.id === id);
   if (!c) return;
+  const other = c.full !== clip.full;
   label(Object.assign(c, clip));
-  if (c === current) showNow();
+  if (c !== current) return;
+  showNow();
+  if (other) load(c, !audio.paused); // another file now
 }
 
 function addClip(e) {
   const badges = el('span', { className: 'badges grow' }), name = el('b'), disc = el('span', { className: 'disc' });
-  const card = el('button', { className: 'card', type: 'button' }, disc, name, badges,
-    el('span', { className: 'len mono' }, e.clip.secs === null ? 'hourly file' : `${Math.round(e.clip.secs)} s`),
+  const len = el('span', { className: 'len mono' });
+  const card = el('button', { className: 'card', type: 'button' }, disc, name, badges, len,
     el('time', { className: 'mono' }, e.time.slice(6) + 'Z'));
-  const clip = { ...e.clip, id: e.id, card, disc, name, badges };
+  const may = e.clip.full !== null && !document.body.classList.contains('remote');
+  const cut = may ? el('button', { className: 'cut', type: 'button' }) : el('span', { className: 'cut' });
+  const clip = { ...e.clip, id: e.id, card, disc, name, badges, len, cut };
   label(clip);
   card.onclick = () => current === clip ? toggle() : play(clip);
+  if (may) cut.onclick = () => switchCut(clip);
   clips.unshift(clip);
-  $('clips').prepend(el('li', {}, card));
+  $('clips').prepend(el('li', {}, card, cut));
   if (clips.length > 500) { clips.pop(); $('clips').lastChild.remove(); }
 }
 
@@ -723,12 +772,15 @@ function showNow() {
 
 function play(clip) {
   current = clip;
-  audio.src = `/clip/${clip.id}?b=${boot}`;
   $('player').hidden = false;
   showNow();
-  $('seek').value = 0;
-  audio.play().catch(() => {});
+  load(clip, true);
   showPlayer();
+}
+function load(clip, playing) {
+  audio.src = `/clip/${clip.id}?b=${boot}&full=${clip.full}`;
+  $('seek').value = 0;
+  if (playing) audio.play().catch(() => {});
 }
 function toggle() {
   audio.paused ? audio.play().catch(() => {}) : audio.pause();
@@ -830,6 +882,7 @@ async function pollStatus() {
       const logger = $('logger');
       logger.hidden = s.exiting || s.restarting;
       logger.dataset.light = s.logger.light;
+      if (radioHeard !== s.logger.radio) { radioHeard = s.logger.radio; showCondensed(); }
       if (logger.title !== s.logger.text) logger.title = logger.ariaLabel = s.logger.text;
       if (clockTrouble !== s.clock) { clockTrouble = s.clock; tick(); }
     } catch {
@@ -853,6 +906,9 @@ const GROUPS = {
   'Record': [
     num('pre', 'Before the QSO log entry', 'seconds', '', 600),
     num('post', 'After the QSO log entry', 'seconds', 'Audio is saved after this delay.', 600),
+    { name: 'condensed', label: 'Condensed', type: 'checkbox', hint: 'Cut each recording to its own QSO. The times above are then the most that is kept.' },
+    { ...num('lead', 'Kept before its first sign', 'seconds', '', 600), condensed: true },
+    { ...num('tail', 'Kept after its log entry', 'seconds', 'Unless N1MM sends the TU: then it ends with that.', 600), condensed: true },
     { name: 'continuous', label: 'Continuous', type: 'checkbox', hint: 'Also record hourly files.' },
   ],
   'Audio': [
@@ -906,7 +962,8 @@ for (const [title, fields] of Object.entries(GROUPS)) {
       control = el('span', { className: 'browse' }, id, pick);
     } else if (f.unit || f.prefix) control = el('span', { className: 'unit' }, f.prefix ?? '', id, f.unit ?? '');
     else control = el('span', {}, id);
-    set.append(el('div', { className: 'field' }, el('label', { htmlFor: id.id }, f.label), control, ...(f.type === 'checkbox' ? [] : [f.note])));
+    f.row = el('div', { className: 'field' }, el('label', { htmlFor: id.id }, f.label), control, ...(f.type === 'checkbox' ? [] : [f.note]));
+    set.append(f.row);
   }
   $('groups').append(set);
 }
@@ -975,6 +1032,7 @@ function showConfig(next, keepEdits = false) {
   const rate = FIELDS.find(f => f.name === 'rate'), high = config.rate > info.defaults.rate;
   rate.note.classList.toggle('warn', high);
   if (high) rate.note.textContent = `Higher than needed: radio filters pass 3 kHz or less, and ${info.defaults.rate} Hz already records up to 5.5 kHz. The MP3 bitrate is fixed, so a higher rate can make clips sound worse. ${info.locked.includes('rate') ? rate.note.textContent : ''}`;
+  showCondensed();
   setDevice($('input'), config.device);
   $('input').disabled = info.locked.includes('device');
   $('file').textContent = info.file;
@@ -984,6 +1042,18 @@ function showConfig(next, keepEdits = false) {
   showFolders();
   $('up-on').disabled = upLocked;
   $('up-lock').hidden = !upLocked;
+  $('up-dropbox').hidden = !(config.upload && info.dropbox);
+}
+let radioHeard = true; // whether N1MM tells when it transmits
+/** Shows the settings of condensed recordings when they are on, and what they lack. */
+function showCondensed() {
+  const f = FIELDS.find(f => f.name === 'condensed'), on = config.condensed;
+  for (const f of FIELDS) if (f.condensed) f.row.hidden = !on;
+  f.warn ??= f.row.appendChild(el('span', { className: 'hint warn' }));
+  f.warn.textContent = !on ? '' : [
+    !radioHeard && 'N1MM has not told yet when it transmits: tick Radio in Config > Configure Ports > Broadcast Data, or recordings stay longer.',
+    !config.continuous && 'Without Continuous, a condensed recording cannot be made full again.',
+  ].filter(Boolean).join(' ');
 }
 const loadConfig = async () => showConfig(await (await get('/api/config')).json());
 const loadInputs = async () => { inputs = await (await get('/api/inputs')).json(); };
@@ -1155,6 +1225,24 @@ async function uploadAction(action, body = {}) {
   return r.json();
 }
 
+/** Turns uploads on, unless the recordings go to the site through Dropbox and that is to stay so. */
+async function turnOn(body) {
+  try {
+    return await uploadAction('enable', body);
+  } catch (err) {
+    if (err.status !== 409) throw err;
+  }
+  const way = await ask('Share QSOs', 'The site gets your recordings already: the output folder is in the Dropbox folder that it reads. One way is enough. With both, a search box on your QRZ page shows only the Dropbox recordings, unless this PC and the Dropbox are connected to the same account.',
+    'Stay with Dropbox', { more: { folder: 'Choose another output folder…', anyway: 'Turn on anyway' } });
+  if (way === 'anyway') return turnOn({ anyway: true });
+  if (way !== 'folder') return;
+  const r = await post('/api/browse');
+  if (r.status === 204) return upMsg('No folder was chosen, so uploads stay off. The output folder can also be changed in Config.');
+  if (!r.ok) throw new Error(await r.text());
+  if (!await save({ dir: (await r.json()).dir })) throw new Error($('msg').textContent);
+  return turnOn();
+}
+
 $('up-on').addEventListener('change', async e => {
   const box = $('up-on'), want = box.checked;
   upMsg();
@@ -1165,8 +1253,8 @@ $('up-on').addEventListener('change', async e => {
   }
   box.disabled = true;
   try {
-    await uploadAction(want ? 'enable' : 'disable');
-    await loadConfig();
+    await (want ? turnOn() : uploadAction('disable'));
+    await loadConfig(); // ticks or unticks the box, whatever was answered
   } catch (err) {
     box.checked = !want;
     upMsg(err.message, true);

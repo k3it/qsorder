@@ -48,6 +48,77 @@ fn feeder(ring: Arc<Mutex<Ring>>) {
     });
 }
 
+/// Waits until `done`; false if that takes more than `secs`.
+fn within(secs: u64, done: impl Fn() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while !done() && Instant::now() < end {
+        thread::sleep(Duration::from_millis(20));
+    }
+    done()
+}
+
+#[test]
+fn condensed_recordings_end_with_the_tu() {
+    let dir = std::env::temp_dir().join(format!("qsorder-e2e-condensed-{}", std::process::id()));
+    let cfg = Config { condensed: true, lead: 1, tail: 1, dir: dir.clone(), ..Config::default() };
+    let ring = Arc::new(Mutex::new(Ring::new(RATE, cfg.buffer_secs())));
+    feeder(Arc::clone(&ring));
+    let engine = Engine::new(cfg, ring);
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let e = Arc::clone(&engine);
+    thread::spawn(move || e.listen(&sock, None));
+    let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let send = |p: String| tx.send_to(p.as_bytes(), addr).unwrap();
+    // The name of the computer is that of the contact packet.
+    let radio = |sending: &str, key: &str| {
+        send(format!(
+            "<RadioInfo><app>N1MM</app><StationName>POBEGUNCHIK</StationName><RadioNr>1</RadioNr><Freq>1402500</Freq>\
+             <IsTransmitting>{sending}</IsTransmitting><FunctionKeyCaption>{key}</FunctionKeyCaption></RadioInfo>"
+        ))
+    };
+    let qso = |call: &str, run: &str| {
+        send(packet(Utc::now(), call).replace("<IsRunQSO>0", &format!("<IsRunQSO>{run}")));
+    };
+    let clips = || -> Vec<_> { engine.events_since(0).into_iter().filter_map(|e| Some((e.clip?, e.text))).collect() };
+    let nap = |ms| thread::sleep(Duration::from_millis(ms));
+    nap(3000);
+
+    // The exchange, and the TU behind it without a pause.
+    radio("True", "F2 Exch");
+    nap(1200);
+    radio("True", "F3 Tu");
+    nap(20);
+    qso("UT0UM", "1");
+    nap(700);
+    radio("False", "");
+    assert!(within(3, || clips().len() == 1), "not saved soon after the TU: {}", engine.pending());
+    let (clip, text) = clips().remove(0);
+    // 1 s before the exchange, 1.2 + 0.7 s of messages, 0.5 s after the TU.
+    let secs = clip.secs.unwrap();
+    assert!((3.2..3.9).contains(&secs), "{text}");
+    assert!(text.contains(" (from own message to end of TU) peak "), "{text}");
+    // 32 kbps are 4 kB a second.
+    let size = std::fs::metadata(&clip.path).unwrap().len() as f32;
+    assert!((size / 4000.0 - secs).abs() < 0.5, "{size} bytes for {secs} s");
+
+    // The next one with a microphone: from the last TU to 1 s after its log entry, in whole seconds.
+    nap(2000);
+    qso("G4XYZ", "1");
+    assert!(within(5, || clips().len() == 2), "{:?}", clips());
+    let (clip, text) = clips().remove(1);
+    assert!(text.contains(" (from last QSO to after the log entry) "), "{text}");
+    assert!((3.0..6.5).contains(&clip.secs.unwrap()), "{text}");
+
+    // Quitting saves one that waits at once, with what is known.
+    qso("DL1ABC", "1");
+    assert!(within(2, || engine.pending() == 1));
+    let quit = Instant::now();
+    engine.shutdown(true);
+    assert!(quit.elapsed() < Duration::from_secs(1) && clips().len() == 3, "{:?}", clips());
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn records_qsos_from_udp() {
     let dir = std::env::temp_dir().join(format!("qsorder-e2e-{}", std::process::id()));
@@ -120,10 +191,7 @@ fn records_qsos_from_udp() {
     let old = format!("<oldtimestamp>{}</oldtimestamp><oldcall>UT0UM</oldcall>", now.format("%Y-%m-%d %H:%M:%S"));
     send(packet(now, "UT0UM").replace("contactinfo", "contactdelete"));
     send(packet(now, "UT0UN").replace("</contactinfo>", &format!("{old}</contactinfo>")).replace("info>", "replace>"));
-    let end = Instant::now() + Duration::from_secs(10);
-    while expect[0].exists() && Instant::now() < end {
-        thread::sleep(Duration::from_millis(20));
-    }
+    within(10, || !expect[0].exists());
     assert!(fixed.is_file() && expect[1].is_file());
     assert_eq!(files(year_dir("OKOMDX_DX"), ""), 2, "still one file for each QSO");
 
@@ -144,10 +212,7 @@ fn records_qsos_from_udp() {
     // never do.
     let lower = |p: &PathBuf| p.file_name().unwrap().to_string_lossy().to_lowercase();
     let want = [lower(&expect[1]), lower(&fixed)]; // G4XYZ sorts first
-    let end = Instant::now() + Duration::from_secs(10);
-    while server.files() != want && Instant::now() < end {
-        thread::sleep(Duration::from_millis(20));
-    }
+    within(10, || server.files() == want);
     thread::sleep(Duration::from_millis(200));
     assert_eq!(server.files(), want);
     let puts = server.seen("put");

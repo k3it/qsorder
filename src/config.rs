@@ -28,6 +28,12 @@ pub struct Config {
     pub pre: u32,
     /// Seconds of audio kept after the QSO timestamp (the delay before writing).
     pub post: u32,
+    /// Cut each recording to its own QSO, as far as the logger tells where that begins and ends.
+    /// Then `pre` and `post` are only the most that is kept.
+    pub condensed: bool,
+    /// Seconds kept before the first sign of a QSO, and after its log entry, when it is condensed.
+    pub lead: u32,
+    pub tail: u32,
     /// Input device: index, name or part of the name. `None` is the system default.
     pub device: Option<String>,
     pub so2r: bool,
@@ -95,6 +101,9 @@ impl Default for Config {
             name: String::new(),
             pre: 25,
             post: 20,
+            condensed: false,
+            lead: 4,
+            tail: 5,
             device: None,
             so2r: false,
             continuous: false,
@@ -130,7 +139,8 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.pre <= MAX_ROLL && self.post <= MAX_ROLL, "recording times are limited to {MAX_ROLL} s");
+        let times = [self.pre, self.post, self.lead, self.tail];
+        ensure!(times.iter().all(|t| *t <= MAX_ROLL), "recording times are limited to {MAX_ROLL} s");
         ensure!(self.pre + self.post > 0, "the clip length is zero");
         ensure!(RATES.contains(&self.rate), "MP3 sample rate must be one of {RATES:?}");
         ensure!(self.hot_key.is_ascii_alphanumeric(), "the hotkey must be a letter or digit");

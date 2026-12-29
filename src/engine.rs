@@ -4,10 +4,13 @@ use crate::{
     clock::Clocks,
     config::Config,
     console, crash,
+    cut::{self, Cut, History, Qso},
+    dropbox::Dropbox,
     encode::{self, Channels, DEFAULT_ARTIST, Mp3, Tags, write_clip},
+    full::{self, Hours, Mark},
     logger::{self, Heard},
     n1mm::{self, Contact, Correction, Dedup, Packet},
-    ring::{Frame, Ring, peak_db},
+    ring::{Frame, Ring, frames_to_time, peak_db},
     udp,
 };
 use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
@@ -43,6 +46,8 @@ pub struct Clip {
     /// Length and peak level; `None` while a continuous file is being written.
     pub secs: Option<f32>,
     pub peak_db: Option<f32>,
+    /// Of one that was condensed: whether it is full now.
+    pub full: Option<bool>,
     #[serde(skip)]
     pub path: PathBuf,
 }
@@ -80,6 +85,8 @@ const SLOW_DISK: Duration = Duration::from_secs(30);
 /// Seconds until the continuous recording tries again after a failure, longer each time: a full
 /// disk must not fill the log or leave a file for each try.
 const RETRY: [u32; 5] = [2, 5, 10, 30, 60];
+/// The hourly file ends, and another one begins, if its time is off by more than this.
+const JUMP: TimeDelta = TimeDelta::seconds(2);
 /// Tests run faster.
 const SECOND: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
 const MINUTE: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 60_000 });
@@ -90,6 +97,8 @@ pub enum ClipNews<'a> {
     Saved { path: &'a Path, silent: bool },
     /// Its QSO was corrected in the log, so it has another name now.
     Renamed { from: &'a Path, to: &'a Path },
+    /// It was condensed and is full now, or the other way round.
+    Changed { path: &'a Path },
 }
 
 /// What is done about QSO clips.
@@ -151,12 +160,16 @@ pub struct Engine {
     closed: Condvar,
     /// Files being written, so two clips never share a name.
     writing: Mutex<HashSet<PathBuf>>,
+    /// Held while a written recording is renamed, or made full or condensed.
+    changing: Mutex<()>,
     /// Edits of QSOs whose recordings are written. The first is being dealt with.
     corrections: Mutex<VecDeque<Correction>>,
     /// Continuous recording is asked to end its file and pause, and confirms with `paused`.
     hold: AtomicBool,
     paused: AtomicBool,
     continuous_running: AtomicBool,
+    /// How the time goes in the hourly file that is being written.
+    tape: Mutex<Option<Tape>>,
     /// Told about each QSO clip once it is written (the uploader).
     on_qso_clip: OnceLock<ClipHook>,
     /// Called with messages that must not wait until somebody looks at the GUI.
@@ -167,6 +180,20 @@ pub struct Engine {
     senders: Mutex<Senders>,
     heard: Mutex<Heard>,
     clocks: Mutex<Clocks>,
+    /// What the logger tells about its radios, for condensed recordings.
+    history: Mutex<History>,
+    /// Dropbox on this computer; tests set another one before it is used.
+    pub dropbox: OnceLock<Dropbox>,
+    /// The log has told that recordings go to the site through Dropbox too.
+    dropbox_told: AtomicBool,
+}
+
+/// Which audio goes into a clip.
+enum Part {
+    /// From the first time to the second one.
+    Fixed(DateTime<Utc>, DateTime<Utc>),
+    /// What belongs to this QSO, as far as the logger tells.
+    Condensed(cut::Source, Qso),
 }
 
 /// The clips that wait for the end of their audio, or are being written.
@@ -215,12 +242,45 @@ fn sender(ip: IpAddr) -> IpAddr {
     if own { Ipv4Addr::LOCALHOST.into() } else { ip }
 }
 
+/// When the frames of an hourly file were captured. A sound card's clock is off by up to a second in an
+/// hour, and the file follows that clock. The recordings cut meanwhile get their times from here too,
+/// so they agree with it to the sample.
+#[derive(Clone, Copy)]
+struct Tape {
+    ring: u64,
+    rate: u32,
+    /// The first frame in the file, and its time.
+    frame: u64,
+    time: DateTime<Utc>,
+}
+
+impl Tape {
+    fn time_at(&self, frame: u64) -> DateTime<Utc> {
+        self.time + frames_to_time(frame as i64 - self.frame as i64, self.rate)
+    }
+}
+
+/// A frame of a ring.
+#[derive(Clone, Copy)]
+struct At {
+    ring: u64,
+    frame: u64,
+}
+
+/// Audio from the ring for the hourly file.
+struct New {
+    frames: Vec<Frame>,
+    /// Where it begins, and how much was lost before that.
+    at: Tape,
+    lost: u64,
+}
+
 /// The hourly file of the continuous recording.
 struct Hourly {
     mp3: Mp3,
     path: PathBuf,
     hour: u32,
-    rate: u32,
+    tape: Tape,
     since: Instant,
     /// It holds audio, and is listed in the GUI.
     listed: bool,
@@ -250,13 +310,18 @@ pub fn clip_path(c: &Contact) -> PathBuf {
     contest_dir(&c.contest, c.time).join(sanitize(&name))
 }
 
+/// Where the hourly files of a year are, in the output folder.
+pub fn hourly_dir(dir: &Path, year: i32) -> PathBuf {
+    dir.join(format!("AUDIO_{year}"))
+}
+
 fn contest_dir(contest: &str, time: DateTime<Utc>) -> PathBuf {
     sanitize(&format!("{contest}_{}", time.year())).into()
 }
 
 /// The tags of a logged contact's recording: it is filed under the operator's call and the contest.
 fn tags_of<'a>(c: &'a Contact, title: &'a str, year: &'a str) -> Tags<'a> {
-    Tags { title, artist: &c.mycall, album: &c.contest, year, run: c.run }
+    Tags { title, artist: &c.mycall, album: &c.contest, year, run: c.run, times: "" }
 }
 
 impl Engine {
@@ -269,10 +334,12 @@ impl Engine {
             clips: Mutex::default(),
             closed: Condvar::new(),
             writing: Mutex::default(),
+            changing: Mutex::default(),
             corrections: Mutex::default(),
             hold: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             continuous_running: AtomicBool::new(false),
+            tape: Mutex::default(),
             on_qso_clip: OnceLock::new(),
             on_alert: OnceLock::new(),
             alerts: Mutex::default(),
@@ -280,7 +347,26 @@ impl Engine {
             senders: Mutex::default(),
             heard: Mutex::default(),
             clocks: Mutex::default(),
+            history: Mutex::default(),
+            dropbox: OnceLock::new(),
+            dropbox_told: AtomicBool::new(false),
         })
+    }
+
+    /// Whether `path`, a recording or the output folder, is in a folder that the site reads through
+    /// Dropbox.
+    pub fn in_dropbox(&self, path: &Path) -> bool {
+        self.dropbox.get_or_init(Dropbox::here).holds(path)
+    }
+
+    /// Tells once, if uploads are on, that the recordings go to the site through Dropbox too.
+    pub fn warn_of_dropbox(&self) {
+        let cfg = self.cfg();
+        if cfg.upload && self.in_dropbox(&cfg.dir) && !self.dropbox_told.swap(true, Ordering::SeqCst) {
+            let text = "the output folder is in the Dropbox folder that the site reads, so each QSO gets there two \
+                        ways. One is enough: turn off Share QSOs, or choose another output folder in Config";
+            self.log(Level::Warn, text.into(), None);
+        }
     }
 
     pub fn cfg(&self) -> Config {
@@ -426,6 +512,9 @@ impl Engine {
             Some(Packet::New(c)) if lock(&self.dedup).is_new(data) => self.on_contact(c, sender(from), now),
             // The same one twice does no harm, and a QSO may be changed back and forth.
             Some(Packet::Corrected(c)) => self.on_correction(c, sender(from)),
+            // Noted even if recordings are not condensed now: that may change before the next QSO.
+            Some(Packet::Radio(r)) => lock(&self.history).radio(sender(from), &r, now),
+            Some(Packet::Lookup(l)) => lock(&self.history).lookup(sender(from), &l),
             _ => log::debug!("ignored packet: {text}"),
         }
     }
@@ -455,9 +544,15 @@ impl Engine {
             self.log(Level::Info, format!("QSO {what}"), None);
             *lock(&self.last_qso) = Some(Instant::now());
             lock(&self.senders).sent(&c, from);
-            let end = c.time + TimeDelta::seconds(cfg.post as i64);
-            let start = c.time - TimeDelta::seconds(cfg.pre as i64);
-            self.clip(start, end, c, ch, true);
+            let source = (from, c.computer.clone(), c.radio);
+            let logged = Qso { log: c.time, came: now, run: c.run == Some(true) };
+            lock(&self.history).logged(&source, logged);
+            let part = if cfg.condensed {
+                Part::Condensed(source, logged)
+            } else {
+                Part::Fixed(c.time - TimeDelta::seconds(cfg.pre as i64), c.time + TimeDelta::seconds(cfg.post as i64))
+            };
+            self.clip(part, c, ch, true);
             self.compare(age);
         }
     }
@@ -487,14 +582,15 @@ impl Engine {
             original: true,
             run: None,
             id: String::new(),
+            computer: String::new(),
         };
         let start = now - TimeDelta::seconds((cfg.pre + cfg.post) as i64);
-        self.clip(start, now, c, Channels::Stereo, false);
+        self.clip(Part::Fixed(start, now), c, Channels::Stereo, false);
     }
 
-    /// Writes `[start, end)` to the contact's file once the wall clock has passed `end`. `qso`:
-    /// a logged contact, not a hotkey or Snap clip.
-    fn clip(self: &Arc<Self>, start: DateTime<Utc>, end: DateTime<Utc>, c: Contact, ch: Channels, qso: bool) {
+    /// Writes this part of the audio to the contact's file once the wall clock has passed its end.
+    /// `qso`: a logged contact, not a hotkey or Snap clip.
+    fn clip(self: &Arc<Self>, part: Part, c: Contact, ch: Channels, qso: bool) {
         let mut clips = lock(&self.clips);
         if clips.closed {
             drop(clips);
@@ -509,7 +605,7 @@ impl Engine {
         let me = Arc::clone(self);
         let text = failed.clone();
         let started = thread::Builder::new().name("clip".into()).spawn(move || {
-            let written = crash::catch(|| me.write(start, end, id, ch, qso));
+            let written = crash::catch(|| me.write(part, id, ch, qso));
             let mut clips = lock(&me.clips);
             let last = clips.waiting.remove(&id);
             match (written, last) {
@@ -530,14 +626,36 @@ impl Engine {
         }
     }
 
-    /// Waits for `end`, then writes the clip that waits as `id`. Returns its contact as it was then,
-    /// if there is a file.
-    fn write(&self, start: DateTime<Utc>, end: DateTime<Utc>, id: u64, ch: Channels, qso: bool) -> Option<Contact> {
+    /// The times of a clip, and what decided about them. For a condensed one, this waits until the
+    /// logger has told enough.
+    fn cut(&self, part: Part) -> Cut {
+        let (source, qso) = match part {
+            Part::Fixed(start, end) => return Cut { start, end, why: String::new(), full: None },
+            Part::Condensed(source, qso) => (source, qso),
+        };
+        loop {
+            let cfg = self.cfg();
+            // When quitting, with what is known: nothing more will come.
+            let quits = lock(&self.clips).closed;
+            let latest = qso.log + TimeDelta::seconds(cfg.post as i64);
+            let now = if quits { latest } else { Utc::now() };
+            if let Some(cut) = lock(&self.history).cut(&source, &qso, &cfg, now) {
+                return cut;
+            }
+            self.nap(Duration::from_millis(100));
+        }
+    }
+
+    /// Waits for the end of a clip, then writes it. It waits as `id`. Returns its contact as it was
+    /// then, if there is a file.
+    fn write(&self, part: Part, id: u64, ch: Channels, qso: bool) -> Option<Contact> {
+        let Cut { start, end, why, full } = self.cut(part);
         // Half a second of margin so the capture callback has delivered `end`.
         self.nap((end + TimeDelta::milliseconds(500) - Utc::now()).to_std().unwrap_or_default());
         let c = lock(&self.clips).waiting.get(&id)?.clone();
         let rel = clip_path(&c);
-        let (frames, rate) = self.read_span(start, end);
+        let (frames, rate, from) = self.read_span(start, end);
+        let mark = full.and_then(|full| self.mark(from, frames.len(), full));
         let secs = frames.len() as f32 / rate as f32;
         // Of what goes into the file: with SO2R, the other radio's channel says nothing about it.
         let db = peak_db(frames.iter().flat_map(|f| ch.of(f)));
@@ -551,7 +669,8 @@ impl Engine {
             Err(anyhow::anyhow!("no audio captured"))
         } else {
             let year = end.year().to_string();
-            let mut tags = tags_of(&c, &title, &year);
+            let times = mark.map_or(String::new(), |m| m.text());
+            let mut tags = Tags { times: &times, ..tags_of(&c, &title, &year) };
             if !qso {
                 (tags.artist, tags.album) = (DEFAULT_ARTIST, "");
             }
@@ -561,7 +680,8 @@ impl Engine {
         match res {
             Ok(()) => {
                 let level = if silent { Level::Warn } else { Level::Info };
-                let text = format!("saved {secs:.0}s peak {db:.0} dBFS{warn} {shown}");
+                let why = if why.is_empty() { why } else { format!(" ({why})") };
+                let text = format!("saved {secs:.0}s{why} peak {db:.0} dBFS{warn} {shown}");
                 if silent {
                     self.notify(
                         Alert::Silent,
@@ -569,7 +689,8 @@ impl Engine {
                     );
                 }
                 let (call, band, mode, contest) = (c.call.clone(), c.band.clone(), c.mode.clone(), c.contest.clone());
-                let clip = Clip { call, band, mode, contest, secs: Some(secs), peak_db: Some(db), path };
+                let full = mark.map(|m| m.is_full);
+                let clip = Clip { call, band, mode, contest, secs: Some(secs), peak_db: Some(db), full, path };
                 let hook = qso.then(|| self.on_qso_clip.get()).flatten();
                 let file = hook.is_some().then(|| clip.path.clone());
                 self.log(level, text, Some(clip));
@@ -648,6 +769,7 @@ impl Engine {
     /// Gives the recording of a QSO that was corrected in the log the name and tags it should have.
     /// Only if it is certain which one it is.
     fn rename(&self, fix: &Correction) {
+        let _one_at_a_time = lock(&self.changing);
         let (c, dir) = (&fix.contact, self.cfg().dir);
         let to = dir.join(clip_path(c));
         if c.call == fix.old_call && c.time == fix.old_time && to.exists() {
@@ -680,7 +802,10 @@ impl Engine {
         }
         let path = self.claim(to);
         let year = c.time.year().to_string();
-        let renamed = encode::rename_clip(from, &path, &tags_of(c, &title, &year));
+        // The site takes a Dropbox file for the same recording under a new name only if nothing in it
+        // has changed. With new tags it would keep the wrong call's recording beside the right one.
+        let tags = (!self.in_dropbox(from)).then(|| tags_of(c, &title, &year));
+        let renamed = encode::rename_clip(from, &path, tags.as_ref());
         lock(&self.writing).remove(&path);
         let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
         if let Err(e) = renamed {
@@ -705,21 +830,69 @@ impl Engine {
         }
     }
 
+    /// Makes a condensed recording full, from the hourly files, or condensed again. `id`: the event that
+    /// announced it. If that is not possible, it stays as it is, and the error says why.
+    pub fn switch(&self, id: u64, full: bool) -> anyhow::Result<()> {
+        let _one_at_a_time = lock(&self.changing);
+        let path = self.clip_file(id).ok_or_else(|| anyhow::anyhow!("this recording is not in the list any more"))?;
+        let switched = Hours::default().switch(&path, full)?;
+        // If the command line has done it, the list does not know that yet.
+        let span = Mark::of(&path).map(|m| if full { m.full } else { m.part });
+        let secs = switched.or(span.map(|(a, b)| (b - a).as_seconds_f32())).unwrap_or_default();
+        let mut changed = None;
+        if let Some(clip) = lock(&self.events).iter_mut().find(|e| e.id == id).and_then(|e| e.clip.as_mut()) {
+            (clip.secs, clip.full) = (Some(secs), Some(full));
+            changed = Some(Corrected { id, clip: clip.clone() });
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let how = if full { "full now" } else { "condensed again" };
+        self.add_event(Level::Info, format!("{how}, {secs:.0}s: {name}"), None, changed);
+        if let Some(f) = self.on_qso_clip.get()
+            && switched.is_some()
+        {
+            f(ClipNews::Changed { path: &path });
+        }
+        Ok(())
+    }
+
+    /// The times for the tags of a condensed recording with `len` frames of audio, the first one `from`.
+    /// `full`: the span of a normal one. `None` if the audio input was replaced meanwhile.
+    fn mark(&self, from: At, len: usize, full: (DateTime<Utc>, DateTime<Utc>)) -> Option<Mark> {
+        let tape = *lock(&self.tape);
+        let ring = lock(&self.ring);
+        if ring.id() != from.ring {
+            return None;
+        }
+        let tape = tape.filter(|t| t.ring == ring.id());
+        let time = |frame| tape.map_or_else(|| ring.time_at(frame), |t| Some(t.time_at(frame)));
+        // Before qsorder was started, there was nothing to record.
+        let first = ring.frame_at(full.0)?.max(ring.oldest()).min(from.frame);
+        let starts = time(from.frame)?;
+        Some(Mark {
+            part: (starts, time(from.frame + len as u64)?),
+            full: (time(first)?, time(ring.frame_at(full.1)?)?),
+            is_full: false,
+            starts,
+        })
+    }
+
     /// Sleeps for `d`, or until qsorder quits.
     fn nap(&self, d: Duration) {
         drop(self.closed.wait_timeout_while(lock(&self.clips), d, |c| !c.closed));
     }
 
     /// Copies the audio captured between `start` and `end`, a couple of seconds at a time, so
-    /// the capture callback never waits long for the ring.
-    fn read_span(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> (Vec<Frame>, u32) {
+    /// the capture callback never waits long for the ring. Returns the rate and the place of the first
+    /// frame with it.
+    fn read_span(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> (Vec<Frame>, u32, At) {
         let (mut from, to, rate, id) = {
             let ring = lock(&self.ring);
             match (ring.frame_at(start), ring.frame_at(end)) {
-                (Some(a), Some(b)) => (a, b.min(ring.written()), ring.rate(), ring.id()),
-                _ => return (Vec::new(), ring.rate()),
+                (Some(a), Some(b)) => (a.max(ring.oldest()), b.min(ring.written()), ring.rate(), ring.id()),
+                _ => return (Vec::new(), ring.rate(), At { ring: ring.id(), frame: 0 }),
             }
         };
+        let at = At { ring: id, frame: from };
         let mut frames = Vec::with_capacity(to.saturating_sub(from) as usize);
         while from < to {
             let ring = lock(&self.ring);
@@ -735,7 +908,7 @@ impl Engine {
             from += chunk.len() as u64;
             frames.extend(chunk);
         }
-        (frames, rate)
+        (frames, rate, at)
     }
 
     /// Reserves `path`, or `<name>_2.mp3`, `<name>_3.mp3`... if it exists or another clip is
@@ -855,7 +1028,7 @@ impl Engine {
             if on && Instant::now() < retry {
                 continue;
             }
-            let (frames, rate, oldest) = {
+            let new = {
                 let ring = lock(&self.ring);
                 if ring.id() != ring_id {
                     (ring_id, cursor) = (ring.id(), ring.oldest()); // device switched to another rate
@@ -863,15 +1036,17 @@ impl Engine {
                 if cur.is_none() && !on {
                     cursor = ring.written();
                 }
-                (ring.read(cursor, ring.written()), ring.rate(), ring.oldest())
+                let (frame, rate) = (cursor.max(ring.oldest()), ring.rate());
+                let at = Tape { ring: ring_id, rate, frame, time: ring.time_at(frame).unwrap_or(now) };
+                New { frames: ring.read(cursor, ring.written()), at, lost: frame - cursor }
             };
-            match self.write_hourly(&mut cur, on, &frames, rate, now, &cfg) {
+            match self.write_hourly(&mut cur, on, &new, now, &cfg) {
                 Ok(()) => {
-                    if oldest > cursor {
-                        let lost = (oldest - cursor) as f32 / rate as f32;
+                    if new.lost > 0 {
+                        let lost = new.lost as f32 / new.at.rate as f32;
                         self.log(Level::Warn, format!("continuous: lost {lost:.1}s of audio"), None);
                     }
-                    cursor = cursor.max(oldest) + frames.len() as u64;
+                    cursor = new.at.frame + new.frames.len() as u64;
                     if cur.as_ref().is_none_or(|h| h.since.elapsed() > MINUTE) {
                         failures = 0;
                     }
@@ -898,25 +1073,38 @@ impl Engine {
         }
     }
 
-    /// Adds `frames` to the hourly file `cur`, and begins and ends files as needed.
+    /// Adds `new` audio to the hourly file `cur`, and begins and ends files as needed. In a file, the
+    /// time goes on evenly from its beginning: recordings are cut out of it later.
     fn write_hourly(
         &self,
         cur: &mut Option<Hourly>,
         on: bool,
-        frames: &[Frame],
-        rate: u32,
+        new: &New,
         now: DateTime<Utc>,
         cfg: &Config,
     ) -> anyhow::Result<()> {
-        if let Some(h) = cur.take_if(|h| h.hour != now.hour() || h.rate != rate) {
+        // Also a file of its own after the clock was set, or an outage longer than the ring.
+        let jumped = |h: &Hourly| (h.tape.time_at(new.at.frame) - new.at.time).abs() > JUMP;
+        if let Some(h) = cur.take_if(|h| h.hour != now.hour() || h.tape.ring != new.at.ring || jumped(h)) {
             h.mp3.finish()?;
         }
-        if (on || cur.is_some()) && !frames.is_empty() {
+        if (on || cur.is_some()) && !new.frames.is_empty() {
             let h = match cur {
-                Some(h) => h,
-                None => cur.insert(Hourly::create(rate, now, cfg)?),
+                Some(h) => {
+                    // Silence in place of what was lost.
+                    let second = vec![[0; 2]; new.at.rate as usize];
+                    for from in (0..new.lost).step_by(second.len()) {
+                        h.mp3.write(&second[..second.len().min((new.lost - from) as usize)])?;
+                    }
+                    h
+                }
+                None => {
+                    let h = cur.insert(Hourly::create(new.at, now, cfg)?);
+                    *lock(&self.tape) = Some(h.tape);
+                    h
+                }
             };
-            h.mp3.write(frames)?;
+            h.mp3.write(&new.frames)?;
             if !std::mem::replace(&mut h.listed, true) {
                 let path = h.path.clone();
                 let shown = path.strip_prefix(&cfg.dir).unwrap_or(&path);
@@ -928,12 +1116,14 @@ impl Engine {
                     contest: String::new(),
                     secs: None,
                     peak_db: None,
+                    full: None,
                     path,
                 };
                 self.log(Level::Info, text, Some(clip));
             }
         }
         if !on && let Some(h) = cur.take() {
+            *lock(&self.tape) = None;
             self.log(Level::Info, "continuous: stopped".into(), None);
             h.mp3.finish()?;
         }
@@ -942,18 +1132,19 @@ impl Engine {
 }
 
 impl Hourly {
-    fn create(rate: u32, now: DateTime<Utc>, cfg: &Config) -> anyhow::Result<Self> {
-        let dir = cfg.dir.join(format!("AUDIO_{}", now.year()));
+    /// Its first frame is the one of `tape`.
+    fn create(tape: Tape, now: DateTime<Utc>, cfg: &Config) -> anyhow::Result<Self> {
+        let dir = hourly_dir(&cfg.dir, now.year());
         let mut path = dir.join(format!("CONTEST_AUDIO_{}Z.mp3", now.format("%Y%m%d_%H%M")));
         if path.exists() {
             // Restarted within the same minute: don't overwrite the first file.
             path = dir.join(format!("CONTEST_AUDIO_{}Z.mp3", now.format("%Y%m%d_%H%M%S")));
         }
         let year = now.year().to_string();
-        let title = "Qsorder Contest Recording";
-        let tags = Tags { title, artist: DEFAULT_ARTIST, album: "", year: &year, run: None };
-        let mp3 = Mp3::create(&path, rate, cfg.rate, Channels::Stereo, &tags)?;
-        Ok(Self { mp3, path, hour: now.hour(), rate, since: Instant::now(), listed: false })
+        let (title, times) = ("Qsorder Contest Recording", full::starts(tape.time));
+        let tags = Tags { title, artist: DEFAULT_ARTIST, album: "", year: &year, run: None, times: &times };
+        let mp3 = Mp3::create(&path, tape.rate, cfg.rate, Channels::Stereo, &tags)?;
+        Ok(Self { mp3, path, hour: now.hour(), tape, since: Instant::now(), listed: false })
     }
 }
 
@@ -1370,6 +1561,28 @@ mod tests {
     }
 
     #[test]
+    fn a_correction_leaves_a_file_in_dropbox_as_it_is() {
+        let tmp = Tmp::new("corrected-dropbox");
+        let now = Utc::now();
+        let e = quick_engine(&tmp, now);
+        let dir = tmp.0.join("Dropbox/Apps/QsoRecording");
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = tmp.0.join("info.json");
+        let home = serde_json::json!({ "personal": { "path": tmp.0.join("Dropbox") } });
+        std::fs::write(&info, home.to_string()).unwrap();
+        e.dropbox.set(Dropbox::at(info)).ok().unwrap();
+        e.set_cfg(Config { dir, ..e.cfg() });
+        e.on_packet(packet(now, "W1AW").as_bytes(), now);
+        settle(&e);
+        let before = std::fs::read(&e.qso_clips()[0].1).unwrap();
+        e.on_packet(edit((now, "W1AW"), (now, "W1AX")).as_bytes(), now);
+        corrected(&e);
+        let after = &e.qso_clips()[0].1;
+        assert!(after.to_string_lossy().contains("W1AX_de_"), "{:?}", texts(&e));
+        assert!(std::fs::read(after).unwrap() == before, "the site's sync takes it for a renamed file");
+    }
+
+    #[test]
     fn a_dead_so2r_channel_is_silent() {
         let tmp = Tmp::new("so2r");
         let cfg = Config { pre: 1, post: 0, so2r: true, dir: tmp.0.clone(), ..Config::default() };
@@ -1412,6 +1625,119 @@ mod tests {
         let c = Arc::clone(&e);
         thread::spawn(move || c.continuous());
         e
+    }
+
+    #[test]
+    fn a_condensed_recording_becomes_full_from_the_hourly_file() {
+        let tmp = Tmp::new("switch");
+        let cfg = Config { condensed: true, continuous: true, pre: 2, post: 3, lead: 1, tail: 1, ..Config::default() };
+        let e = Engine::new(Config { dir: tmp.0.clone(), ..cfg }, Arc::new(Mutex::new(Ring::new(8000, 60))));
+        let changed = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let told = Arc::clone(&changed);
+        e.set_on_qso_clip(move |news| {
+            if let ClipNews::Changed { path } = news {
+                assert!(path.is_file());
+                told.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        // A sound card whose clock is 3 % slow, so its seconds are not those of the computer.
+        let (feeder, start, stop) = (Arc::clone(&e), Instant::now(), Arc::new(AtomicBool::new(false)));
+        let stopped = Arc::clone(&stop);
+        let feeding = thread::spawn(move || {
+            let mut n = 0;
+            while !stopped.load(Ordering::SeqCst) {
+                let to = (start.elapsed().as_secs_f64() * 8000.0 * 0.97) as u64;
+                let block = (n..to).map(|n| [full::tests::sound(n as f64 / 8000.0); 2]);
+                lock(&feeder.ring).push(block, Utc::now());
+                n = to;
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let c = Arc::clone(&e);
+        thread::spawn(move || c.continuous());
+        thread::sleep(Duration::from_secs(4));
+        let now = Utc::now();
+        e.on_packet(packet(now, "W1AW").as_bytes(), now);
+        let clip = || e.events_since(0).into_iter().filter(|e| e.clip.is_some()).find(|e| e.text.contains("W1AW"));
+        settle(&e);
+        let (id, path) = (clip().unwrap().id, clip().unwrap().clip.unwrap().path);
+        assert_eq!(clip().unwrap().clip.unwrap().full, Some(false));
+        assert!(e.switch(id, true).unwrap_err().to_string().contains("try again"), "the rest is still to come");
+        // When the beeps of the sound card were, by the times in the file: each version tells the same.
+        let phase = || {
+            let starts = Mark::of(&path).unwrap().starts.timestamp_millis() as f64 / 1000.0;
+            // Not one that had begun before the recording did.
+            let (sound, rate) = full::tests::decode(&path);
+            let first = sound.iter().position(|[s, _]| s.unsigned_abs() > 300).unwrap() as f64 / rate as f64;
+            let mut at = full::tests::beeps(&path).0;
+            at.retain(|t| t - first > 0.1);
+            (at.len(), at.iter().map(|t| (t + starts).fract()).collect::<Vec<_>>())
+        };
+        let (few, part) = phase();
+        thread::sleep(((now + TimeDelta::milliseconds(3500)) - Utc::now()).to_std().unwrap_or_default());
+        e.switch(id, true).unwrap();
+        let (more, whole) = phase();
+        assert!(few >= 1 && more > few, "{few}, {more}");
+        for p in part.iter().chain(&whole) {
+            let off = (p - part[0]).abs();
+            assert!(off.min(1.0 - off) < 0.02, "{part:?} {whole:?}");
+        }
+        let news = e.events_since(id).into_iter().rfind(|e| e.corrected.is_some()).unwrap();
+        assert!(news.text.starts_with("full now, 5s: W1AW_de_K3IT"), "{}", news.text);
+        let now_full = news.corrected.unwrap();
+        assert_eq!((now_full.id, now_full.clip.full), (id, Some(true)));
+
+        // A correction in the log changes the name, not the times.
+        let mark = Mark::of(&path).unwrap();
+        e.on_packet(edit((now, "W1AW"), (now, "W1AX")).as_bytes(), now);
+        corrected(&e);
+        let renamed = e.clip_file(id).unwrap();
+        assert!(renamed.to_string_lossy().contains("W1AX_de_") && !path.exists());
+        assert_eq!(Mark::of(&renamed), Some(mark));
+        e.switch(id, false).unwrap();
+        e.switch(id, false).unwrap(); // nothing to do
+        assert_eq!(Mark::of(&renamed).map(|m| m.is_full), Some(false));
+        assert_eq!(changed.load(Ordering::SeqCst), 2, "the uploader is told of each change");
+        assert!(e.switch(9999, true).is_err());
+        stop.store(true, Ordering::SeqCst);
+        feeding.join().unwrap();
+        e.shutdown(true);
+    }
+
+    #[test]
+    fn the_time_in_an_hourly_file_goes_on_evenly() {
+        let tmp = Tmp::new("hourly-time");
+        let cfg = Config { continuous: true, dir: tmp.0.clone(), ..Config::default() };
+        let e = Engine::new(cfg.clone(), Arc::new(Mutex::new(Ring::new(8000, 60))));
+        let now: DateTime<Utc> = "2026-12-29T02:20:00.250Z".parse().unwrap();
+        let mut cur = None;
+        // 10 s of audio, 3.5 s lost, 5 s more.
+        let audio = |from: u64, secs: u64, lost: u64, late: i64| New {
+            frames: (from..from + secs * 8000).map(|n| [full::tests::sound(n as f64 / 8000.0); 2]).collect(),
+            at: Tape {
+                ring: 7,
+                rate: 8000,
+                frame: from,
+                time: now + frames_to_time(from as i64, 8000) + TimeDelta::seconds(late),
+            },
+            lost,
+        };
+        e.write_hourly(&mut cur, true, &audio(0, 10, 0, 0), now, &cfg).unwrap();
+        e.write_hourly(&mut cur, true, &audio(108_000, 5, 28_000, 1), now, &cfg).unwrap();
+        // Then the clock is set by a minute.
+        let later = now + TimeDelta::seconds(80);
+        e.write_hourly(&mut cur, true, &audio(148_000, 4, 0, 61), later, &cfg).unwrap();
+        cur.take().unwrap().mp3.finish().unwrap();
+        let file = |name: &str| hourly_dir(&tmp.0, 2026).join(format!("CONTEST_AUDIO_20261229_{name}Z.mp3"));
+        let beeps = |name: &str| -> Vec<i64> { full::tests::beeps(&file(name)).0.iter().map(|t| *t as i64).collect() };
+        assert_eq!(beeps("0220"), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 14, 15, 16, 17, 18]);
+        assert_eq!(beeps("0221").len(), 4);
+        let starts = |name: &str| {
+            let data = std::fs::read(file(name)).unwrap();
+            full::in_tags(&data).unwrap().1.to_owned()
+        };
+        assert_eq!(starts("0220"), " [starts 20261229T022000.250Z]");
+        assert_eq!(starts("0221"), " [starts 20261229T022119.750Z]");
     }
 
     #[test]

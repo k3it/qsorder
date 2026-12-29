@@ -225,6 +225,16 @@ impl Gui {
                     Err((code, why)) => text(code, why),
                 }
             }
+            (true, p) if p.starts_with("/api/clip/") => {
+                let (id, how) = p["/api/clip/".len()..].split_once('/').unwrap_or_default();
+                match (id.parse(), how) {
+                    (Ok(id), "full" | "short") => match self.engine.switch(id, how == "full") {
+                        Ok(()) => empty(204),
+                        Err(e) => text(409, format!("{e:#}")),
+                    },
+                    _ => empty(404),
+                }
+            }
             (true, "/api/record") => {
                 self.engine.record_now();
                 empty(204)
@@ -296,6 +306,7 @@ impl Gui {
             "updates": self.updates.get().is_some(),
             "file": self.store.file,
             "dir": std::path::absolute(&cfg.dir).unwrap_or(cfg.dir.clone()),
+            "dropbox": self.engine.in_dropbox(&cfg.dir),
         })
     }
 
@@ -321,6 +332,11 @@ impl Gui {
         let bad = |e: anyhow::Error| (400, format!("{e:#}"));
         match action {
             "enable" => {
+                // The page asks what to do, and may send this again with `anyway`.
+                let cfg = self.engine.cfg();
+                if !cfg.upload && body["anyway"] != true && self.engine.in_dropbox(&cfg.dir) {
+                    return Err((409, "dropbox".into()));
+                }
                 let patch = json!({ "upload": true, "upload_consent": Utc::now().to_rfc3339() });
                 self.apply(patch.as_object().expect("an object")).map_err(bad)?;
                 u.poke();
@@ -377,7 +393,10 @@ impl Gui {
     fn update(&self, body: &[u8]) -> anyhow::Result<()> {
         let patch: Map<String, Value> = serde_json::from_slice(body)?;
         // Uploaded clips are public: uploads are turned on through their own confirmation.
-        anyhow::ensure!(!patch.contains_key("upload_consent"), "uploads are turned on in the Upload section");
+        let cfg = self.engine.cfg();
+        let on = !cfg.upload && patch.get("upload") == Some(&true.into());
+        let asks = patch.contains_key("upload_consent") || on && self.engine.in_dropbox(&cfg.dir);
+        anyhow::ensure!(!asks, "uploads are turned on in Share QSOs");
         self.apply(&patch)
     }
 
@@ -390,6 +409,7 @@ impl Gui {
         self.engine.set_cfg(new);
         if folders && let Some(u) = &self.uploader {
             u.start_scan(false).ok(); // not with uploads off
+            self.engine.warn_of_dropbox();
         }
         if let Some(d) = device {
             self.capture.tx.send(Msg::Select(d)).ok();

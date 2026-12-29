@@ -44,6 +44,10 @@ ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_Packaging_Appx", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
 
+# The tests listen to recordings with LAME's decoder, which the program does not have.
+[dev-dependencies]
+mp3lame-sys = { version = "0.1.11", features = ["decoder"] }
+
 # Embeds qsorder.ico into the Windows .exe (see build.rs). Only pulled on Windows hosts.
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1.17"

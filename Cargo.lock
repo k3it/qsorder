@@ -1389,6 +1389,7 @@ dependencies = [
  "log",
  "md-5",
  "mp3lame-encoder",
+ "mp3lame-sys",
  "opusic-c",
  "redb",
  "roxmltree",

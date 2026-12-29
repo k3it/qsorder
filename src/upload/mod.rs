@@ -37,6 +37,8 @@ use std::{
 const MANY: usize = 3;
 /// Names removed from the site at a time, so that uploads do not wait long.
 const REMOVE: usize = 10;
+/// The longest that a stream waits because the site wants no questions about recordings.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 /// How long the uploader waits for things. Tests shorten all of it.
 #[derive(Clone, Debug)]
@@ -145,6 +147,10 @@ struct Inner {
     purchase_until: Option<Instant>,
     /// Failed tries to remove names from the site, and when to try again.
     removal: Option<(usize, Instant)>,
+    /// The site answers no questions about recordings to be replaced before this.
+    ask_from: Option<Instant>,
+    /// The log has told that the site keeps a recording that was to be replaced.
+    kept_told: bool,
     /// When to ask `/v1/me` again because metering starts or a new year begins.
     switch_at: Option<Instant>,
     announced: bool,
@@ -257,8 +263,45 @@ pub struct Uploader {
     older: Mutex<backfill::Older>,
     /// Number of the last scan for older recordings that was started; earlier ones stop.
     scan_no: AtomicU64,
-    /// When the site was last asked about older recordings.
+    /// When the site was last asked which recordings it has.
     last_check: Mutex<Option<Instant>>,
+    /// Names the recordings that the command line has made full or condensed.
+    told: PathBuf,
+}
+
+/// Whether the site can take the new version of a recording that it has.
+enum Room {
+    /// The old one is gone.
+    Free,
+    /// The one it has is the same.
+    Same,
+    /// It has the old one from somewhere else too, so that one stays.
+    Kept,
+}
+
+/// The file that names the changed recordings, next to the settings.
+fn told_file(config_file: &Path, server: &str) -> PathBuf {
+    config_file.with_file_name(format!("upload-changed{}.json", client::suffix(server)))
+}
+
+/// Tells the qsorder with these settings, now or when it starts the next time, that these recordings are
+/// full now, or condensed again. False if it has never had anything to upload.
+pub fn tell_changed(config_file: &Path, server: Option<&str>, files: &[PathBuf]) -> anyhow::Result<bool> {
+    let server = server.unwrap_or(client::SERVER);
+    let queue = config_file.with_file_name(format!("upload-queue{}.redb", client::suffix(server)));
+    if files.is_empty() || !queue.is_file() {
+        return Ok(false);
+    }
+    let told = told_file(config_file, server);
+    let mut all: Vec<PathBuf> =
+        std::fs::read(&told).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    for f in files {
+        all.push(std::path::absolute(f)?);
+    }
+    let part = told.with_extension("part");
+    std::fs::write(&part, serde_json::to_vec(&all)?).with_context(|| part.display().to_string())?;
+    crate::files::rename(&part, &told).with_context(|| told.display().to_string())?;
+    Ok(true)
 }
 
 /// A random number in `[0, 1)`.
@@ -404,6 +447,7 @@ impl Uploader {
             older: Mutex::default(),
             scan_no: AtomicU64::new(0),
             last_check: Mutex::new(None),
+            told: told_file(config_file, &opts.server),
         });
         let u = Arc::clone(&me);
         *lock(&me.thread) = Some(crash::keep_running(&me.engine, "uploading", move || u.run()));
@@ -455,6 +499,54 @@ impl Uploader {
                     self.log(Level::Warn, format!("upload: {} has a new name: {e:#}", from.display()));
                 }
             }
+            ClipNews::Changed { path } => self.changed(path),
+        }
+    }
+
+    /// A recording was made full, or condensed again. The site gets it as it is now, in place of the one
+    /// that it has.
+    fn changed(&self, path: &Path) {
+        let look = || -> anyhow::Result<()> {
+            let path = std::path::absolute(path)?;
+            let file = queue::read_file(&path)?;
+            if self.queue.scanned(&path).is_some_and(|s| s.content == Some(Content::Silent)) {
+                self.pass_over(&path, &file, Content::Silent);
+            }
+            // Found by the last search for older recordings.
+            for f in lock(&self.older).found.iter_mut().filter(|f| f.path == path) {
+                (f.md5, f.size) = (file.md5.clone(), file.size);
+            }
+            let send = self.queue.state_of(&path).is_some() && self.takes_name(&path);
+            if send
+                && self.takes_audio(&path, &file.head)
+                && self.queue.changed(&path, file.md5, file.size, Utc::now())?
+            {
+                self.poke();
+            }
+            Ok(())
+        };
+        if let Err(e) = look() {
+            self.log(Level::Warn, format!("upload: {} has changed: {e:#}", path.display()));
+        }
+    }
+
+    /// Recordings that the command line has made full or condensed.
+    fn look_what_changed(&self) {
+        let Ok(told) = std::fs::read(&self.told) else { return };
+        // The path as the queue has it: the same folder can be written in several ways.
+        let dir = std::path::absolute(self.engine.cfg().dir).unwrap_or_default();
+        let real = dir.canonicalize();
+        let as_queued = |p: &PathBuf| -> Option<PathBuf> {
+            Some(dir.join(p.canonicalize().ok()?.strip_prefix(real.as_ref().ok()?).ok()?))
+        };
+        for path in serde_json::from_slice::<Vec<PathBuf>>(&told).unwrap_or_default() {
+            self.changed(&as_queued(&path).unwrap_or(path));
+        }
+        // More may have been added meanwhile: then all of them once more.
+        if std::fs::read(&self.told).is_ok_and(|now| now == told)
+            && let Err(e) = crate::files::remove(&self.told)
+        {
+            log::warn!("upload: {}: {e}", self.told.display());
         }
     }
 
@@ -571,6 +663,7 @@ impl Uploader {
     /// One look at the settings, the site and the queue. Returns how long to rest.
     fn step(self: &Arc<Self>) -> Duration {
         let idle = self.timing.idle;
+        self.look_what_changed();
         let on = self.engine.cfg().upload;
         let now = Instant::now();
         {
@@ -644,8 +737,13 @@ impl Uploader {
             let (me, client, back) = (Arc::clone(self), client.clone(), job.clone());
             let started = thread::Builder::new().name("upload".into()).spawn(move || {
                 let again = job.clone();
+                let (id, path) = (job.id, job.path.clone());
                 if let Err(e) = crash::catch(|| me.send(&client, job)) {
                     me.not_sent(again, &format!("{e:#}"));
+                }
+                // If it has another name too, that one is in the queue as it is now.
+                if me.queue.changed_meanwhile(id) && path.is_file() {
+                    me.changed(&path);
                 }
                 me.in_flight.fetch_sub(1, Ordering::SeqCst);
                 me.poke();
@@ -899,17 +997,33 @@ impl Uploader {
             return;
         }
         if (!job.md5.is_empty() && file.md5 != job.md5) || file.size != job.size {
-            // Changed since it was queued: queue it again as it is now.
-            let err = match self.queue.enqueue(&job.path, job.live) {
-                Ok(_) => "the file changed, sent again as a new job".to_owned(),
-                Err(e) => format!("{e:#}"),
-            };
-            set(&job, State::Rejected, Some(err));
-            return;
+            // Changed since it was queued: it goes as it is now. If qsorder ended while it was sending
+            // the file as it was, the site may have that.
+            if job.replaces.is_empty() {
+                job.replaces = std::mem::take(&mut job.md5);
+            }
+            (job.md5, job.size) = (file.md5.clone(), file.size);
         }
         if job.md5.is_empty() {
             // Queued before uploads used MD5: take the hash of the file as it is.
             job.md5 = file.md5.clone();
+        }
+        if !job.replaces.is_empty() {
+            match self.make_room(client, &job) {
+                Ok(Room::Free) => {}
+                Ok(Room::Same) => return set(&job, State::Done, None),
+                Ok(Room::Kept) => {
+                    if !std::mem::replace(&mut lock(&self.st).kept_told, true) {
+                        let text =
+                            "the site keeps the version that it got first, through Dropbox or from another station";
+                        self.log(Level::Warn, format!("{name}: {text} (told once)"));
+                    }
+                    // The QSO is there, with the old audio.
+                    job.md5 = std::mem::take(&mut job.replaces);
+                    return set(&job, State::Done, None);
+                }
+                Err(f) => return self.not_replaced(client, job, f),
+            }
         }
         let kbps = self.engine.cfg().upload_max_kbps;
         let start = Instant::now();
@@ -968,9 +1082,16 @@ impl Uploader {
                 self.log(Level::Warn, format!("{name} not uploaded: the site has a different file with this name"));
                 set(&job, State::Conflict, Some("conflict".into()));
             }
-            // The wait first, then the job back, with the wait as its retry time: no other stream
-            // may send it again in between.
-            Err(f @ (Fail::Offline(_) | Fail::Slow)) => {
+            Err(f) => self.not_now(client, job, f),
+        }
+    }
+
+    /// A job could not be sent now, and waits.
+    fn not_now(&self, client: &Client, mut job: Job, f: Fail) {
+        // The wait first, then the job back, with the wait as its retry time: no other stream may
+        // send it again in between.
+        let why = match f {
+            Fail::Offline(_) | Fail::Slow => {
                 let why = if let Fail::Offline(e) = f { e } else { f.to_string() };
                 // Whether the line is down, or only this upload does not work, a small request tells.
                 match self.ask_me(client) {
@@ -983,14 +1104,103 @@ impl Uploader {
                         job.next_attempt_at = self.resume_ms();
                     }
                 }
-                set(&job, State::Pending, Some(why));
+                why
             }
-            Err(f) => {
+            f => {
                 let why = f.to_string();
                 self.failed(f);
                 job.next_attempt_at = self.resume_ms();
-                set(&job, State::Pending, Some(why));
+                why
             }
+        };
+        if let Err(e) = self.queue.set(&job, State::Pending, Some(why)) {
+            self.log(Level::Error, format!("upload: {e:#}"));
+        }
+    }
+
+    /// The recording that a job is to replace could not be removed from the site now. If the site asks to
+    /// wait, or does not like the request, only this job waits.
+    fn not_replaced(&self, client: &Client, mut job: Job, f: Fail) {
+        match f {
+            Fail::Wait { secs, code } if code != "uploads-paused" => {
+                job.next_attempt_at = Some(Utc::now().timestamp_millis() + secs as i64 * 1000);
+                if let Err(e) = self.queue.set(&job, State::Pending, Some(code)) {
+                    self.log(Level::Error, format!("upload: {e:#}"));
+                }
+            }
+            Fail::Refused { .. } | Fail::Mismatch(_) | Fail::Conflict | Fail::OtherAccount => {
+                self.not_now(client, job, Fail::Offline(f.to_string()))
+            }
+            f => self.not_now(client, job, f),
+        }
+    }
+
+    /// Removes the recording that a job is to replace from the site, which never takes other audio under a
+    /// name that it has. It is asked afterwards whether it has the old one from somewhere else too: an
+    /// upload would be refused then, and after many of those the site makes this computer wait.
+    fn make_room(&self, client: &Client, job: &Job) -> Result<Room, Fail> {
+        self.wait_for_turn()?;
+        let there = || {
+            let r = client.check(&[(job.basename.clone(), job.replaces.clone())]);
+            if let Err(Fail::Wait { secs, .. }) = r {
+                lock(&self.st).ask_from = Some(Instant::now() + Duration::from_secs(secs));
+            }
+            r.map(|c| c.present.contains(&job.basename))
+        };
+        // Changed back before the other version was sent.
+        let back = job.md5 == job.replaces;
+        if back && there()? {
+            return Ok(Room::Same);
+        }
+        // What is there stays until there is room for the new one.
+        if self.nothing_left() {
+            return Err(Fail::NoCredits(None));
+        }
+        client.remove(&job.basename)?;
+        if back {
+            return Ok(Room::Free);
+        }
+        match there() {
+            Ok(true) => Ok(Room::Kept),
+            // It answers no more questions now, but the old one is removed: the new one must go.
+            Ok(false) | Err(Fail::Wait { .. }) => Ok(Room::Free),
+            Err(f) => Err(f),
+        }
+    }
+
+    /// Waits until the site may be asked about a recording, as often as it allows. If that takes long, the
+    /// error says how long.
+    fn wait_for_turn(&self) -> Result<(), Fail> {
+        let now = Instant::now();
+        let later = lock(&self.st).ask_from.unwrap_or(now).max(now);
+        if later - now > PATIENCE {
+            return Err(Fail::Wait { secs: (later - now).as_secs() + 1, code: "rate-limited".into() });
+        }
+        let at = {
+            let mut last = lock(&self.last_check);
+            let at = last.map_or(now, |t| t + self.timing.check_every).max(later);
+            *last = Some(at);
+            at
+        };
+        while let Some(rest) = at.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+            if self.stop.load(Ordering::SeqCst) {
+                return Err(Fail::Wait { secs: 0, code: "qsorder is closing".into() });
+            }
+            thread::sleep(rest.min(Duration::from_millis(100)));
+        }
+        Ok(())
+    }
+
+    /// Whether the site would refuse another upload for lack of free and paid ones, as far as is known.
+    fn nothing_left(&self) -> bool {
+        let st = lock(&self.st);
+        if !metering_on_st(&st, Instant::now()) {
+            return false;
+        }
+        match (&st.left, &st.me) {
+            (Some(l), _) if left_newer(&st) => l.free + l.paid + l.backfill == 0,
+            (left, Some(me)) => !has_room(me, left.as_ref(), true),
+            _ => false,
         }
     }
 
@@ -1018,14 +1228,10 @@ impl Uploader {
     }
 
     fn limits_of(&self, st: &Inner, now: Instant) -> (Option<String>, Option<String>) {
-        let left_newer = match (st.left_at, st.me_at) {
-            (Some(l), Some(m)) => l >= m,
-            (l, _) => l.is_some(),
-        };
         limits(&Seen {
             me: st.me.as_ref(),
             left: st.left.as_ref(),
-            left_newer,
+            left_newer: left_newer(st),
             full_free: st.full_free,
             metering_on: metering_on_st(st, now),
         })
@@ -1234,6 +1440,14 @@ fn until(t: i64, now: i64) -> Duration {
 fn metering_on(me: &Me, me_at: Option<Instant>, now: Instant) -> bool {
     let passed = me_at.is_some_and(|at| now >= at + until(me.metering.starts_at, me.server_time));
     me.metering.on || passed
+}
+
+/// Whether the answer to an upload is newer than that of `/v1/me`.
+fn left_newer(st: &Inner) -> bool {
+    match (st.left_at, st.me_at) {
+        (Some(l), Some(m)) => l >= m,
+        (l, _) => l.is_some(),
+    }
 }
 
 fn metering_on_st(st: &Inner, now: Instant) -> bool {
