@@ -1,4 +1,4 @@
-//! The GUI with synthetic band audio and fake QSOs, for working on the page without a radio:
+//! The GUI with synthetic band audio (two receivers, one in each channel) and fake QSOs, for working on the page without a radio:
 //! `cargo run --example gui_demo`, then open http://127.0.0.1:8099/
 
 use chrono::Utc;
@@ -63,7 +63,10 @@ fn main() -> anyhow::Result<()> {
     let ring = Arc::new(Mutex::new(Ring::new(RATE, cfg.buffer_secs())));
     let engine = Engine::new(cfg, Arc::clone(&ring));
 
-    // Pitch (Hz), amplitude, speed (WPM), text. The voice-like signal is a harmonic series.
+    // QSORDER_DEMO_MONO=1: the same audio in both channels, as from a mono input.
+    let mono = std::env::var_os("QSORDER_DEMO_MONO").is_some();
+
+    // Pitch (Hz), amplitude, speed (WPM), text; left and right in turn. The voice-like signal is a harmonic series.
     let signals = [
         (620.0, 0.12, 30.0, "CQ TEST K3IT K3IT  "),
         (905.0, 0.02, 25.0, "TU 5NN 05 UA6LV  "),
@@ -82,22 +85,24 @@ fn main() -> anyhow::Result<()> {
                     let t = i as f64 / RATE as f64;
                     seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                     lp += 0.3 * ((seed >> 16) as f32 / 32768.0 - 1.0 - lp); // receiver-like noise
-                    let mut s = lp * 0.012;
-                    for (hz, amp, dot, keys, env) in &mut signals {
+                    let mut s = [lp * 0.012, lp * 0.004];
+                    for (i, (hz, amp, dot, keys, env)) in signals.iter_mut().enumerate() {
                         let on = keys[(t / *dot) as usize % keys.len()];
                         *env += (if on { *amp } else { 0.0 } - *env) / (0.004 * RATE as f32);
-                        s += *env * ((t * *hz).fract() as f32 * TAU).sin();
+                        s[i % 2] += *env * ((t * *hz).fract() as f32 * TAU).sin();
                     }
                     if t % 24.0 > 14.0 {
                         // A "voice": harmonics of a wandering pitch (phase is its integral).
                         let phase = 140.0 * t - 25.0 / 2.1 * (t * 2.1).cos();
                         let syllable = (t * 11.0).sin().max(0.0) as f32;
                         for h in 3..20 {
-                            s += 0.012 * syllable * ((phase * h as f64).fract() as f32 * TAU).sin();
+                            s[1] += 0.012 * syllable * ((phase * h as f64).fract() as f32 * TAU).sin();
                         }
                     }
-                    let s = (s * 32767.0) as i16;
-                    [s, s]
+                    if mono {
+                        s = [s[0] + s[1]; 2];
+                    }
+                    s.map(|s| (s * 32767.0) as i16)
                 })
                 .collect();
             n = target;

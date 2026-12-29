@@ -124,12 +124,13 @@ impl Ring {
         }
     }
 
-    /// Peak level of the last `frames` frames in dBFS, or silence if they are old: the input gives
-    /// nothing more.
-    pub fn level(&self, frames: u64, now: DateTime<Utc>) -> f32 {
+    /// Peak levels (left, right) of the last `frames` frames in dBFS, or silence if they are old:
+    /// the input gives nothing more.
+    pub fn levels(&self, frames: u64, now: DateTime<Utc>) -> [f32; 2] {
         let old = self.anchor.is_none_or(|(at, _)| (now - at).num_milliseconds() > 1000);
         let from = self.written.saturating_sub(if old { 0 } else { frames });
-        peak_db(self.read(from, self.written).iter().flatten())
+        let frames = self.read(from, self.written);
+        [0, 1].map(|ch| peak_db(frames.iter().map(|f| &f[ch])))
     }
 }
 
@@ -221,8 +222,11 @@ mod tests {
     fn peak_level() {
         let (mut r, t) = (Ring::new(100, 1), Utc::now());
         r.push([[0, 0], [i16::MIN, 5], [0, 0]], t);
-        assert_eq!(r.level(3, t), 0.0);
-        assert!(r.level(1, t) < -90.0);
-        assert!(r.level(3, t + TimeDelta::seconds(2)) < -90.0, "the input has stopped");
+        let [left, right] = r.levels(3, t);
+        assert_eq!(left, 0.0);
+        assert!((-77.0..-76.0).contains(&right), "each channel has its own level: {right}");
+        assert!(r.levels(1, t).iter().all(|db| *db < -90.0));
+        let later = r.levels(3, t + TimeDelta::seconds(2));
+        assert!(later.iter().all(|db| *db < -90.0), "the input has stopped");
     }
 }

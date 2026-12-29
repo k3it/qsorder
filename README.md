@@ -126,7 +126,10 @@ properly. Set `--gui-port 0` to turn the GUI off.
 - The main view: a waterfall of the input (time runs left to right, pitch bottom to top,
   up to half the sampling rate), the input device, **Snap buffer**, a player for this session's
   recordings, and the log. The waterfall is mostly for monitoring the recording level, but sometimes
-  CW can be read by eye. Recordings that look silent are flagged.
+  CW can be read by eye. The left channel is drawn in blue and the right in orange, white where both
+  have a signal; when both are the same (a mono input) it keeps its normal colours. **Channel** shows
+  one of them, or the mix. The peak level below is given for each channel. Recordings that look
+  silent are flagged.
 - The light beside the UDP port in the top bar shows whether the logger is heard: gray while nothing
   has come, blue when N1MM is heard but there was no QSO yet, green when QSOs come in (dark green
   after half an hour without one), and red when the port cannot be used. Hold the mouse over it to see
