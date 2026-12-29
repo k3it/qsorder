@@ -341,7 +341,7 @@ fn another_config_file_is_looked_at_before_the_restart() {
 
     let (status, found) = look(s.dir.join("contest").to_str().unwrap());
     assert_eq!(status, 200);
-    let file = s.dir.join("contest/config.json");
+    let file = s.dir.join("contest").join("config.json");
     assert_eq!(found, json!({ "file": file, "exists": false, "in_use": false, "new_key": false }));
     assert!(!file.exists() && !note.exists(), "only a question so far");
 
