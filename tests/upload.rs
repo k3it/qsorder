@@ -512,7 +512,7 @@ fn a_scan_pauses_while_qsos_are_logged() {
 #[test]
 fn the_backlog_goes_out_on_several_streams_unless_capped() {
     let s = Station::new("streams");
-    let delay = Duration::from_millis(300);
+    let delay = Duration::from_secs(1); // half of it is for a slow machine to start four
     s.server.state().put_delay = delay;
     let u = s.uploader_with(Some(4));
     let clips: Vec<PathBuf> = ["A1", "B2", "C3", "D4", "E5", "F6", "G7", "H8"].iter().map(|c| s.clip(c)).collect();

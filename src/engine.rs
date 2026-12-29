@@ -1636,7 +1636,7 @@ mod tests {
     #[test]
     fn a_condensed_recording_becomes_full_from_the_hourly_file() {
         let tmp = Tmp::new("switch");
-        let cfg = Config { condensed: true, continuous: true, pre: 2, post: 3, lead: 1, tail: 1, ..Config::default() };
+        let cfg = Config { condensed: true, continuous: true, pre: 2, post: 4, lead: 1, tail: 1, ..Config::default() };
         let e = Engine::new(Config { dir: tmp.0.clone(), ..cfg }, Arc::new(Mutex::new(Ring::new(8000, 60))));
         let changed = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let told = Arc::clone(&changed);
@@ -1662,6 +1662,8 @@ mod tests {
         let c = Arc::clone(&e);
         thread::spawn(move || c.continuous());
         thread::sleep(Duration::from_secs(4));
+        // The times in the log have whole seconds. Late in one, the rest would come up to a second sooner.
+        thread::sleep(Duration::from_millis(1000 - u64::from(Utc::now().timestamp_subsec_millis() % 1000)));
         let now = Utc::now();
         e.on_packet(packet(now, "W1AW").as_bytes(), now);
         let clip = || e.events_since(0).into_iter().filter(|e| e.clip.is_some()).find(|e| e.text.contains("W1AW"));
@@ -1680,7 +1682,7 @@ mod tests {
             (at.len(), at.iter().map(|t| (t + starts).fract()).collect::<Vec<_>>())
         };
         let (few, part) = phase();
-        thread::sleep(((now + TimeDelta::milliseconds(3500)) - Utc::now()).to_std().unwrap_or_default());
+        thread::sleep(((now + TimeDelta::milliseconds(5500)) - Utc::now()).to_std().unwrap_or_default());
         e.switch(id, true).unwrap();
         let (more, whole) = phase();
         assert!(few >= 1 && more > few, "{few}, {more}");
@@ -1689,7 +1691,7 @@ mod tests {
             assert!(off.min(1.0 - off) < 0.02, "{part:?} {whole:?}");
         }
         let news = e.events_since(id).into_iter().rfind(|e| e.corrected.is_some()).unwrap();
-        assert!(news.text.starts_with("full now, 5s: W1AW_de_K3IT"), "{}", news.text);
+        assert!(news.text.starts_with("full now, 6s: W1AW_de_K3IT"), "{}", news.text);
         let now_full = news.corrected.unwrap();
         assert_eq!((now_full.id, now_full.clip.full), (id, Some(true)));
 
