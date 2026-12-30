@@ -208,6 +208,8 @@ pub fn start(
         if let Some(u) = updates {
             gui.updates.set(u).ok();
         }
+        let g = Arc::clone(&gui);
+        crash::keep_running(&engine, "the timer of the continuous recording", move || g.continuous_timer());
         crash::keep_running(&engine, "the GUI", move || gui.serve(&listener));
         gui_url = Some(url);
     } else {

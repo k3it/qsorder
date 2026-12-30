@@ -5,7 +5,7 @@
 use crate::{
     audio::{self, Capture, Msg},
     config::{Config, Store},
-    engine::{Engine, Event, lock},
+    engine::{Engine, Event, Level, lock},
     http, live,
     update::{self, Updates},
     upload::{CodeFail, Uploader},
@@ -27,7 +27,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const INDEX: &str = include_str!("../assets/index.html");
@@ -171,6 +171,7 @@ impl Gui {
                     "clock": (!remote).then(|| self.engine.clock_trouble()).flatten(),
                     "update": (!remote).then(|| self.newer_version()).flatten(),
                     "pending": self.engine.pending(),
+                    "continuous": self.engine.cfg().continuous,
                     "restarting": self.restarting.load(Ordering::SeqCst),
                     "exiting": self.exiting.load(Ordering::SeqCst),
                     "events": if remote { self.without_folders(events) } else { events },
@@ -446,6 +447,23 @@ impl Gui {
         Ok(())
     }
 
+    /// Turns the continuous recording off when its time is up, unless the command line turned it on. Runs forever.
+    pub fn continuous_timer(&self) {
+        loop {
+            let cfg = self.engine.cfg();
+            let over = cfg.continuous_until.is_some_and(|t| t <= Utc::now().timestamp());
+            if cfg.continuous && over && !self.store.overrides.contains_key("continuous") {
+                let patch = json!({ "continuous": false, "continuous_until": null });
+                let (level, text) = match self.apply(patch.as_object().expect("an object")) {
+                    Ok(()) => (Level::Info, "continuous: turned off, its time is up".into()),
+                    Err(e) => (Level::Error, format!("continuous: could not be turned off, trying again: {e:#}")),
+                };
+                self.engine.log(level, text, None);
+            }
+            thread::sleep(Duration::from_secs(60));
+        }
+    }
+
     /// Restarts in the background, unless that is already on its way.
     fn start_again(self: &Arc<Self>) {
         if !self.restarting.swap(true, Ordering::SeqCst) {
@@ -469,7 +487,7 @@ impl Gui {
         };
         self.engine.resume();
         self.restarting.store(false, Ordering::SeqCst);
-        self.engine.log(crate::engine::Level::Error, format!("restart failed: {err}"), None);
+        self.engine.log(Level::Error, format!("restart failed: {err}"), None);
     }
 }
 

@@ -29,6 +29,7 @@ struct Setup {
     uploader: Arc<Uploader>,
     server: FakeServer,
     agent: ureq::Agent,
+    gui: Arc<Gui>,
     _rx: mpsc::Receiver<qsorder::audio::Msg>,
 }
 
@@ -56,9 +57,10 @@ fn setup(name: &str) -> Setup {
     let gui = Gui::new(Arc::clone(&engine), capture, store, Some(Arc::clone(&uploader)));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    thread::spawn(move || gui.serve(&listener));
+    let g = Arc::clone(&gui);
+    thread::spawn(move || g.serve(&listener));
     let agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
-    Setup { dir, engine, url, uploader, server, agent, _rx: rx }
+    Setup { dir, engine, url, uploader, server, agent, gui, _rx: rx }
 }
 
 impl Setup {
@@ -440,4 +442,19 @@ fn channels_are_shown_apart() {
         let at = 12 + i * bins;
         assert_eq!((&col[..bins], &col[bins..]), (&left[at..at + bins], &right[at..at + bins]));
     }
+}
+
+#[test]
+fn continuous_turns_off_when_its_time_is_up() {
+    let s = setup("timer");
+    let past = Utc::now().timestamp() - 1;
+    let (status, text) = s.post("/api/config", json!({ "continuous": true, "continuous_until": past }));
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(s.status()["continuous"], true);
+
+    let gui = Arc::clone(&s.gui);
+    thread::spawn(move || gui.continuous_timer());
+    until("it to turn off", || s.status()["continuous"] == false);
+    let saved: Value = serde_json::from_slice(&std::fs::read(s.dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!((&saved["continuous"], &saved["continuous_until"]), (&json!(false), &Value::Null));
 }

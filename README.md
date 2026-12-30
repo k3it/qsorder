@@ -59,7 +59,7 @@ override them for that run.
 | `-R, --sample-rate` | 11025 | MP3 sample rate (32 kbps CBR); [higher is not better](#sampling-rate) |
 | `-S, --so2r` | off | radio 1 = left channel, radio 2 = right channel |
 | `-s / -r` | all | only this network station / radio number |
-| `-C, --continuous` | off | also record hourly files in `AUDIO_<year>/` |
+| `-C, --continuous` | off | also record hourly files in `AUDIO_<year>/`. Turned on in the GUI, it can turn itself off after a while |
 | `-k, --hot-key` | O | Ctrl+Alt+key saves the buffer now (Windows, Linux/X11) |
 | `-P, --port` | 12060 | UDP port the logger broadcasts to |
 | `-p, --path` | see below | output directory: on first run, N1MM's `QsoRecording` folder (in `Documents\N1MM Logger+`) if N1MM+ is installed, otherwise `Documents\qsorder`; saved, change it in Config |

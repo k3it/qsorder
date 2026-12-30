@@ -879,6 +879,7 @@ async function pollStatus() {
       }
       if (s.events.length) { if (atEnd) log.scrollTop = log.scrollHeight; showPlayer(); }
       showUpload(s.upload, s.upload_states ?? {});
+      if (!s.remote && s.continuous !== config.continuous) showConfig(await (await get('/api/config')).json(), true); // its time was up
       $('conn').className = 'dim';
       $('lan').hidden = !s.lan || s.remote; // remote visitors are already on that address
       if (s.lan_url && secretLink !== s.lan_url) {
@@ -1059,6 +1060,10 @@ function showConfig(next, keepEdits = false) {
   const rate = FIELDS.find(f => f.name === 'rate'), high = config.rate > info.defaults.rate;
   rate.note.classList.toggle('warn', high);
   if (high) rate.note.textContent = `Higher than needed: radio filters pass 3 kHz or less, and ${info.defaults.rate} Hz already records up to 5.5 kHz. The MP3 bitrate is fixed, so a higher rate can make clips sound worse. ${info.locked.includes('rate') ? rate.note.textContent : ''}`;
+  if (config.continuous && config.continuous_until && !info.locked.includes('continuous')) {
+    const at = new Date(config.continuous_until * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+    FIELDS.find(f => f.name === 'continuous').note.textContent += ` Turns off ${at}.`;
+  }
   showCondensed();
   setDevice($('input'), config.device);
   $('input').disabled = info.locked.includes('device');
@@ -1088,6 +1093,7 @@ const loadConfig = async () => showConfig(await (await get('/api/config')).json(
 const loadInputs = async () => { inputs = await (await get('/api/inputs')).json(); };
 
 async function save(patch, keepEdits) {
+  if (patch.continuous === false) patch.continuous_until = null;
   try {
     const r = await post('/api/config', JSON.stringify(patch));
     if (!r.ok) throw new Error(await r.text());
@@ -1104,6 +1110,11 @@ async function autosave() {
   if (!Object.keys(patch).length) return;
   const bad = FIELDS.find(f => f.name in patch && (Number.isNaN(patch[f.name]) || !f.input.checkValidity()));
   if (bad) return message(`${bad.label}: ${bad.input.validationMessage || 'enter a number'}`, 'error');
+  if (patch.continuous) {
+    const hours = await ask('Continuous', 'Turn off Continuous automatically after:', '3 days', { more: { 24: '1 day', 168: '1 week', never: 'Never' } });
+    if (!hours) return fill(FIELDS.find(f => f.name === 'continuous'), false); // Esc
+    patch.continuous_until = hours === 'never' ? null : Math.round(Date.now() / 1000) + (hours === true ? 72 : hours) * 3600;
+  }
   if (await save(patch)) flash('Saved.');
 }
 // Opens the native folder picker (served by this local app) and saves the chosen folder.

@@ -39,6 +39,8 @@ pub struct Config {
     pub so2r: bool,
     /// Also record everything into hourly files.
     pub continuous: bool,
+    /// When the GUI turns `continuous` off again, in Unix seconds; `None` leaves it on.
+    pub continuous_until: Option<i64>,
     pub station: Option<u32>,
     pub radio: Option<u32>,
     pub dir: PathBuf,
@@ -105,6 +107,7 @@ impl Default for Config {
             device: None,
             so2r: false,
             continuous: false,
+            continuous_until: None,
             station: None,
             radio: None,
             dir: default_dir(),
