@@ -457,14 +457,16 @@ fn backfill_needs_uploads_on_and_keeps_live_clips_first() {
     cfg.upload = true;
     s.engine.set_cfg(cfg);
 
-    s.server.state().put_delay = Duration::from_millis(50);
+    s.server.state().hold = true;
     let old: Vec<PathBuf> = ["OLD1", "OLD2", "OLD3"].iter().map(|c| s.clip(c)).collect();
     u.backfill(&s.dir.join("TEST_2026")).unwrap();
+    until("the first upload", || s.server.state().held == 1);
     let live = s.clip("LIVE");
     u.enqueue(&live, true);
+    s.server.state().hold = false;
     until("everything", || old.iter().chain([&live]).all(|p| done(&u, p)));
     let order: Vec<String> = s.server.seen("put").iter().map(|p| p.path[15..19].to_owned()).collect();
-    assert!(order.iter().position(|n| n == "live").unwrap() <= 1, "the live clip overtakes the backlog: {order:?}");
+    assert_eq!(order.iter().position(|n| n == "live"), Some(1), "the live clip overtakes the backlog: {order:?}");
     u.stop();
 }
 
@@ -675,21 +677,22 @@ fn corrections_in_the_log_reach_the_site() {
     until("the upload", || done(&u, &sent));
 
     // One more is on its way, and one waits.
-    s.server.state().put_delay = Duration::from_millis(300);
+    s.server.state().hold = true;
     let (going, waiting) = (s.clip("G3AAA"), s.clip("OK1ABC"));
     u.enqueue(&going, true);
-    until("the next upload", || u.state_of(&going) == Some(State::Uploading));
+    until("the next upload", || s.server.state().held == 1);
     u.enqueue(&waiting, true);
     let fixed = [correct(&u, &sent, "W1AX"), correct(&u, &going, "G3AAB"), correct(&u, &waiting, "OK1ABD")];
+    s.server.state().hold = false;
     until("the new names", || fixed.iter().all(|c| done(&u, c)));
     let name = |call: &str| format!("{call}_de_k3it_test_cw_20261215_101010z_14mhz.mp3");
     until("the old ones are gone", || s.server.files() == ["g3aab", "ok1abd", "w1ax"].map(name));
     let puts: Vec<String> = s.server.seen("put").iter().map(|p| p.path["/v1/recordings/".len()..].into()).collect();
     assert!(!puts.contains(&name("ok1abc")), "it never went under its old name: {puts:?}");
-    // The one on its way may or may not have been read when it got its new name.
     let old = puts.iter().filter(|p| [name("w1aw"), name("g3aaa")].contains(p)).count();
-    assert_eq!((puts.len(), s.log_has("removed from the site, it was corrected")), (3 + old, old), "{puts:?}");
-    until("both answers", || s.server.seen("delete").len() == 2);
+    assert_eq!((puts.len(), old), (5, 2), "{puts:?}");
+    until("both answers", || s.log_has("removed from the site, it was corrected") == 2);
+    assert_eq!(s.server.seen("delete").len(), 2);
     assert_eq!((status(&u).shared, status(&u).queued, status(&u).rejected), (3, 0, 0));
     assert_eq!(s.log_has("the file is gone"), 0);
 
@@ -1230,11 +1233,10 @@ fn a_recording_changed_before_or_while_it_is_sent() {
     until("the upload", || done(&u, &sent));
     let first = md5(&sent);
 
-    s.server.state().put_delay = Duration::from_millis(400);
+    s.server.state().hold = true;
     let (going, waiting, back) = (s.clip("G3AAA"), s.clip("OK1ABC"), sent);
     u.enqueue(&going, true);
-    until("the next upload", || u.state_of(&going) == Some(State::Uploading));
-    thread::sleep(Duration::from_millis(150)); // it has been read
+    until("the next upload", || s.server.state().held == 1); // it has been read
     u.enqueue(&waiting, true);
     for how in ["full", "condensed", "full again"] {
         for clip in [&going, &waiting, &back] {
@@ -1246,6 +1248,7 @@ fn a_recording_changed_before_or_while_it_is_sent() {
     std::fs::write(&back, body).unwrap();
     u.on_clip(ClipNews::Changed { path: &back });
     assert_eq!(md5(&back), first);
+    s.server.state().hold = false;
     let all = [&going, &waiting, &back];
     until("all of them", || all.iter().all(|c| done(&u, c) && on_site(&s, c) == Some(md5(c))));
     assert_eq!(requests(&s, &going), ["put", "delete", "check", "put"]);

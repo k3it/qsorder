@@ -68,6 +68,11 @@ pub struct State {
     pub left: Value,
     /// Wait this long before answering an upload.
     pub put_delay: Duration,
+    /// Uploads get no answer while this is set. So a test can do any number of things during one, however
+    /// slow the machine is.
+    pub hold: bool,
+    /// Uploads that are here in full and wait for the end of `hold`.
+    pub held: usize,
     /// Uploads of files with this in their name fail with a server error.
     pub broken: Option<String>,
     pub seen: Vec<Seen>,
@@ -214,25 +219,38 @@ fn handle(conn: TcpStream, st: &Mutex<State>, base: &str) {
         // Take a little of the body, then hang up.
         let mut part = vec![0u8; len.min(100)];
         reader.read_exact(&mut part).ok();
-        record(st, &method, route, &path, headers, part, 0);
+        record(&mut st.lock().unwrap(), &method, route, &path, headers, part, 0);
         conn.shutdown(Shutdown::Both).ok();
         return;
     }
-    let answer = if headers.contains_key("transfer-encoding") {
-        Answer::error(411, "length-required")
-    } else {
+    let no_length = headers.contains_key("transfer-encoding");
+    if !no_length {
         reader.by_ref().take(len as u64).read_to_end(&mut body).ok();
         if route == "put" {
             let delay = st.lock().unwrap().put_delay;
             thread::sleep(delay);
+            st.lock().unwrap().held += 1;
+            while st.lock().unwrap().hold {
+                thread::sleep(Duration::from_millis(5));
+            }
+            st.lock().unwrap().held -= 1;
         }
-        scripted.unwrap_or_else(|| default_answer(st, route, &path, &headers, &body, base))
-    };
-    if route == "put" && answer.status / 100 == 2 {
-        let name = path["/v1/recordings/".len()..].to_ascii_lowercase();
-        st.lock().unwrap().files.insert(name, hex(&body));
     }
-    record(st, &method, route, &path, headers, body, answer.status);
+    // In one step: a test that sees what a request did finds the request in `seen` too.
+    let answer = {
+        let mut s = st.lock().unwrap();
+        let answer = if no_length {
+            Answer::error(411, "length-required")
+        } else {
+            scripted.unwrap_or_else(|| default_answer(&mut s, route, &path, &headers, &body, base))
+        };
+        if route == "put" && answer.status / 100 == 2 {
+            let name = path["/v1/recordings/".len()..].to_ascii_lowercase();
+            s.files.insert(name, hex(&body));
+        }
+        record(&mut s, &method, route, &path, headers, body, answer.status);
+        answer
+    };
     let text = if answer.body.is_null() { String::new() } else { answer.body.to_string() };
     let mut head = format!(
         "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -248,7 +266,7 @@ fn handle(conn: TcpStream, st: &Mutex<State>, base: &str) {
 }
 
 fn record(
-    st: &Mutex<State>,
+    s: &mut State,
     method: &str,
     route: &'static str,
     path: &str,
@@ -267,19 +285,18 @@ fn record(
         at: Instant::now(),
         status,
     };
-    st.lock().unwrap().seen.push(seen);
+    s.seen.push(seen);
 }
 
 /// Answers the way the site does.
 fn default_answer(
-    st: &Mutex<State>,
+    s: &mut State,
     route: &str,
     path: &str,
     headers: &HashMap<String, String>,
     body: &[u8],
     base: &str,
 ) -> Answer {
-    let mut s = st.lock().unwrap();
     if route == "installs" {
         s.next_key += 1;
         let id = format!("id{}", s.next_key);
