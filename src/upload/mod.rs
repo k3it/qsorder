@@ -1289,12 +1289,14 @@ impl Uploader {
         let state = if !st.enabled {
             "Off".to_owned()
         } else if let Some(b) = st.blocked {
-            match b {
-                Blocked::Reconnect => "Reconnect needed",
-                Blocked::Disabled => "This PC's account is disabled",
-                Blocked::NoCredits => "Out of uploads: Buy more",
+            match (b, &st.left) {
+                (Blocked::Reconnect, _) => "Reconnect needed".to_owned(),
+                (Blocked::Disabled, _) => "This PC's account is disabled".to_owned(),
+                (Blocked::NoCredits, Some(l)) if l.qrz => {
+                    format!("Out of uploads: confirm {} on QRZ.com for more", display_call(&l.call))
+                }
+                (Blocked::NoCredits, _) => "Out of uploads: Buy more".to_owned(),
             }
-            .to_owned()
         } else if let Some((u, code)) = paused {
             if code == "uploads-paused" {
                 "Uploads paused by the site; recordings stay queued".to_owned()
@@ -1510,7 +1512,7 @@ mod tests {
     }
 
     fn left(call: &str, free: u64, paid: u64) -> Left {
-        Left { call: call.into(), free, paid, backfill: 0 }
+        Left { call: call.into(), free, paid, backfill: 0, qrz: false }
     }
 
     fn lines(me: Option<&Me>, l: Option<&Left>, metering_on: bool) -> (Option<String>, Option<String>) {

@@ -223,6 +223,7 @@ fn out_of_uploads_blocks_until_the_site_shows_room() {
     u.enqueue(&clip, true);
     until("the block", || status(&u).blocked == Some(Blocked::NoCredits));
     assert_eq!(status(&u).state, "Out of uploads: Buy more");
+    assert!(!status(&u).left.unwrap().qrz);
     assert_eq!(status(&u).light, Light::Stopped);
     assert_eq!(status(&u).limits.as_deref(), Some("0 left"));
     thread::sleep(Duration::from_millis(300));
@@ -232,6 +233,22 @@ fn out_of_uploads_blocks_until_the_site_shows_room() {
     s.server.state().me = me(true, unix_now() - 10, json!({ "k3it": 0 }), json!({ "paid": 100, "packs": [] }));
     until("the upload after buying", || done(&u, &clip));
     assert_eq!(status(&u).blocked, None);
+    u.stop();
+}
+
+#[test]
+fn the_site_can_ask_to_confirm_the_call_instead() {
+    let s = Station::new("confirm");
+    let left = json!({ "error": "no-credits", "left": { "call": "k3it-p", "free": 0, "paid": 0, "qrz": true } });
+    s.server.state().me = me(true, unix_now() - 10, json!({ "k3it-p": 0 }), serde_json::Value::Null);
+    s.server.script("put", [Answer::new(402, left)]);
+    let u = s.uploader();
+    let clip = s.clip("UT0UM");
+    u.enqueue(&clip, true);
+    until("the block", || status(&u).blocked == Some(Blocked::NoCredits));
+    assert_eq!(status(&u).state, "Out of uploads: confirm K3IT/P on QRZ.com for more");
+    s.server.state().me = me(true, unix_now() - 10, json!({ "k3it-p": 20000 }), serde_json::Value::Null);
+    until("the upload after confirming", || done(&u, &clip));
     u.stop();
 }
 
