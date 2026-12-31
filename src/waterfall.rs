@@ -11,6 +11,7 @@ use crate::{
     engine::lock,
     ring::{Frame, Ring},
 };
+use serde::Serialize;
 use std::{f32::consts::TAU, sync::Mutex};
 
 const COLS_PER_SEC: u32 = 100;
@@ -27,6 +28,21 @@ pub struct Columns {
     /// For each column, `bins` bytes for each of the `picks`: lowest frequency first, in 0.5 dB
     /// steps from -120 dBFS.
     pub data: Vec<u8>,
+}
+
+/// Where a QSO is on the waterfall, by the numbers of the columns.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct QsoMark {
+    pub call: String,
+    pub logged: u64,
+    /// Of a condensed recording, once it is written.
+    pub start: Option<u64>,
+    pub end: Option<u64>,
+}
+
+/// The column that begins with this frame, or has it in its first 10 ms.
+pub fn column(frame: u64, rate: u32) -> u64 {
+    frame / (rate / COLS_PER_SEC) as u64
 }
 
 /// What a spectrum is made of: one channel, or a mix.

@@ -97,6 +97,10 @@ opt-in uploader to qsorder.hamradiomap.com.
   call is sent many times, else the first lookup.
 - Every doubt makes a recording longer. If the QSO's time and the packet's arrival are more than 3 s apart, the
   recording gets its normal length.
+- The waterfall marks each QSO: when its packet came, and the start and end of the condensed recording once it is written.
+  `/api/status` gives them as column numbers, from frame numbers of the ring and not from clock times, which
+  would move against the sound by the drift of the sound card. A normal recording has no start and end marks: its
+  limits say nothing about the QSO.
 - `src/full.rs` makes a recording full and condensed again by copying MP3 frames: no decoder, no loss. The times
   of both versions are in the comment tag (`[part A-B, full C-D, now part, starts S]`, always as long, so it is
   changed in place). No database and no packets are needed later, and the times go along when the file is copied or

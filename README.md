@@ -173,7 +173,9 @@ properly. Set `--gui-port 0` to turn the GUI off.
   CW can be read by eye. The left channel is drawn in blue and the right in orange, white where both
   have a signal; when both are the same (a mono input) it keeps its normal colors. **Channel** shows
   one of them, or the mix. The peak level below is given for each channel. Recordings that look
-  silent are flagged.
+  silent are flagged. A dashed line marks when each QSO was logged. With
+  [condensed recordings](#condensed-recordings), two more lines show where the recording starts and ends;
+  they appear once it is saved, if that part is still on the screen.
 - The light beside the UDP port in the top bar shows whether the logger is heard: gray while nothing
   has come, blue when N1MM is heard but there was no QSO yet, green when QSOs come in (dark green
   after half an hour without one), and red when the port cannot be used. Hold the mouse over it to see

@@ -12,6 +12,7 @@ use crate::{
     n1mm::{self, Contact, Correction, Dedup, Packet},
     ring::{Frame, Ring, frames_to_time, peak_db},
     udp,
+    waterfall::{self, QsoMark},
 };
 use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::Serialize;
@@ -73,6 +74,9 @@ pub struct Corrected {
 }
 
 const MAX_EVENTS: usize = 500;
+/// QSOs marked on the waterfall, and for how many seconds: longer than one stays on the widest screen.
+const MAX_MARKS: usize = 20;
+const MARK_SECS: u64 = 40;
 /// Rescoring a contest may send an edit of each QSO.
 const MAX_CORRECTIONS: usize = 20_000;
 /// N1MM timestamps are whole seconds, so a QSO may look up to a second older than it is. Also
@@ -182,10 +186,23 @@ pub struct Engine {
     clocks: Mutex<Clocks>,
     /// What the logger tells about its radios, for condensed recordings.
     history: Mutex<History>,
+    /// The last QSOs, for the waterfall.
+    marked: Mutex<VecDeque<Marked>>,
     /// Dropbox on this computer; tests set another one before it is used.
     pub dropbox: OnceLock<Dropbox>,
     /// The log has told that recordings go to the site through Dropbox too.
     dropbox_told: AtomicBool,
+}
+
+/// A QSO to mark on the waterfall. By frames and not by the time, so that the marks stay where they are
+/// in the sound when the clock of the sound card is a little off.
+struct Marked {
+    /// Its clip.
+    id: u64,
+    contact: Contact,
+    logged: At,
+    /// The first frame of a condensed recording, and the one after the last.
+    span: Option<(u64, u64)>,
 }
 
 /// Which audio goes into a clip.
@@ -348,6 +365,7 @@ impl Engine {
             heard: Mutex::default(),
             clocks: Mutex::default(),
             history: Mutex::default(),
+            marked: Mutex::default(),
             dropbox: OnceLock::new(),
             dropbox_told: AtomicBool::new(false),
         })
@@ -461,6 +479,51 @@ impl Engine {
     /// Clips that are still waiting for their audio or being written.
     pub fn pending(&self) -> usize {
         lock(&self.clips).waiting.len()
+    }
+
+    /// Notes where in the audio a QSO was logged: now.
+    fn mark_logged(&self, id: u64, contact: Contact) {
+        let logged = {
+            let ring = lock(&self.ring);
+            let Some(frame) = ring.frame_at(Utc::now()) else { return };
+            At { ring: ring.id(), frame }
+        };
+        let mut marked = lock(&self.marked);
+        if marked.len() == MAX_MARKS {
+            marked.pop_front();
+        }
+        marked.push_back(Marked { id, contact, logged, span: None });
+    }
+
+    /// Notes where its condensed recording begins, and how many frames it has.
+    fn mark_span(&self, id: u64, from: At, len: usize) {
+        let mut marked = lock(&self.marked);
+        if let Some(m) = marked.iter_mut().find(|m| m.id == id && m.logged.ring == from.ring) {
+            m.span = Some((from.frame, from.frame + len as u64));
+        }
+    }
+
+    /// The QSOs that may still be on the waterfall, oldest first.
+    pub fn qso_marks(&self) -> Vec<QsoMark> {
+        let (id, rate, written) = {
+            let ring = lock(&self.ring);
+            (ring.id(), ring.rate(), ring.written())
+        };
+        let oldest = written.saturating_sub(MARK_SECS * rate as u64);
+        let column = |frame| waterfall::column(frame, rate);
+        let marked = lock(&self.marked);
+        let shown = marked.iter().filter(|m| {
+            let last = m.span.map_or(m.logged.frame, |(_, end)| end.max(m.logged.frame));
+            m.logged.ring == id && last >= oldest
+        });
+        shown
+            .map(|m| QsoMark {
+                call: m.contact.call.clone(),
+                logged: column(m.logged.frame),
+                start: m.span.map(|(start, _)| column(start)),
+                end: m.span.map(|(_, end)| column(end)),
+            })
+            .collect()
     }
 
     /// Prints a console line and keeps it for the GUI.
@@ -600,8 +663,12 @@ impl Engine {
         clips.last_id += 1;
         let id = clips.last_id;
         let failed = format!("FAILED {} {} {}", c.call, c.band, c.mode);
+        let logged = qso.then(|| c.clone());
         clips.waiting.insert(id, c);
         drop(clips);
+        if let Some(c) = logged {
+            self.mark_logged(id, c);
+        }
         let me = Arc::clone(self);
         let text = failed.clone();
         let started = thread::Builder::new().name("clip".into()).spawn(move || {
@@ -656,6 +723,9 @@ impl Engine {
         let rel = clip_path(&c);
         let (frames, rate, from) = self.read_span(start, end);
         let mark = full.and_then(|full| self.mark(from, frames.len(), full));
+        if full.is_some() && !frames.is_empty() {
+            self.mark_span(id, from, frames.len());
+        }
         let secs = frames.len() as f32 / rate as f32;
         // Of what goes into the file: with SO2R, the other radio's channel says nothing about it.
         let db = peak_db(frames.iter().flat_map(|f| ch.of(f)));
@@ -721,6 +791,9 @@ impl Engine {
             return;
         }
         drop(senders);
+        for m in lock(&self.marked).iter_mut().filter(|m| fix.is_about(&m.contact)) {
+            m.contact.clone_from(&fix.contact);
+        }
         let mut clips = lock(&self.clips);
         let Some(c) = clips.waiting.values_mut().find(|c| fix.is_about(c)) else {
             drop(clips);
@@ -1670,6 +1743,12 @@ mod tests {
         settle(&e);
         let (id, path) = (clip().unwrap().id, clip().unwrap().clip.unwrap().path);
         assert_eq!(clip().unwrap().clip.unwrap().full, Some(false));
+        // On the waterfall, the marks are as far apart as the recording is long.
+        let [m] = &e.qso_marks()[..] else { panic!("one QSO") };
+        let (from, to) = (m.start.unwrap(), m.end.unwrap());
+        assert!(from < m.logged && m.logged < to, "{m:?}");
+        let secs = clip().unwrap().clip.unwrap().secs.unwrap();
+        assert!(((to - from) as f32 / 100.0 - secs).abs() < 0.03, "{m:?}, {secs} s");
         assert!(e.switch(id, true).unwrap_err().to_string().contains("try again"), "the rest is still to come");
         // When the beeps of the sound card were, by the times in the file: each version tells the same.
         let phase = || {

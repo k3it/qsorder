@@ -171,6 +171,7 @@ impl Gui {
                     "clock": (!remote).then(|| self.engine.clock_trouble()).flatten(),
                     "update": (!remote).then(|| self.newer_version()).flatten(),
                     "pending": self.engine.pending(),
+                    "marks": self.engine.qso_marks(),
                     "continuous": self.engine.cfg().continuous,
                     "restarting": self.restarting.load(Ordering::SeqCst),
                     "exiting": self.exiting.load(Ordering::SeqCst),

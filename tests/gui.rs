@@ -445,6 +445,45 @@ fn channels_are_shown_apart() {
 }
 
 #[test]
+fn qsos_are_marked_on_the_waterfall() {
+    let s = setup("marks");
+    let push = |secs: usize| lock(&s.engine.ring).push(vec![[1000; 2]; secs * 8000], Utc::now());
+    let now = Utc::now();
+    let time = now.format("%Y-%m-%d %H:%M:%S").to_string();
+    let packet = include_str!("udp-test-packet.xml").replace("2016-04-15 02:47:45", &time);
+    s.engine.on_packet(packet.as_bytes(), now);
+    assert_eq!(s.status()["marks"], json!([]), "there is no audio yet");
+
+    push(5);
+    let packet = packet.replace("UT0UM", "DL1ABC");
+    s.engine.on_packet(packet.as_bytes(), Utc::now());
+    let marks = s.status()["marks"].clone();
+    assert_eq!(marks.as_array().unwrap().len(), 1, "{marks}");
+    // Logged right after the 5 s of audio. Only a condensed recording has a start and an end of the QSO.
+    let logged = marks[0]["logged"].as_u64().unwrap();
+    assert!((500..600).contains(&logged), "{marks}");
+    assert_eq!(marks[0], json!({ "call": "DL1ABC", "logged": logged, "start": null, "end": null }));
+
+    // Corrected in the log.
+    let old = format!("<oldtimestamp>{time}</oldtimestamp><oldcall>DL1ABC</oldcall></contactreplace>");
+    let edit = packet.replace("DL1ABC", "DL1ABD").replace("<contactinfo>", "<contactreplace>");
+    s.engine.on_packet(edit.replace("</contactinfo>", &old).as_bytes(), Utc::now());
+    assert_eq!(s.status()["marks"][0]["call"], "DL1ABD");
+    assert_eq!(s.remote("/api/status")["marks"][0]["call"], "DL1ABD");
+
+    push(50);
+    assert_eq!(s.status()["marks"], json!([]), "long gone from the screen");
+
+    // Another sound card rate: the columns are counted from 0 again.
+    s.engine.on_packet(packet.replace("DL1ABC", "K1ABC").as_bytes(), Utc::now());
+    assert_eq!(s.status()["marks"][0]["call"], "K1ABC");
+    let mut other = Ring::new(16000, 60);
+    other.push(vec![[1000; 2]; 16000], Utc::now());
+    *lock(&s.engine.ring) = other;
+    assert_eq!(s.status()["marks"], json!([]));
+}
+
+#[test]
 fn continuous_turns_off_when_its_time_is_up() {
     let s = setup("timer");
     let past = Utc::now().timestamp() - 1;

@@ -559,7 +559,7 @@ const PALETTE = Uint32Array.from(palette([[2, 6, 18], [10, 30, 92], [20, 96, 176
 const LEFT_COLORS = palette([[1, 3, 9], [0, 34, 86], [0, 80, 165], [10, 125, 230], [60, 175, 255]]);
 const RIGHT_COLORS = palette([[3, 3, 5], [80, 28, 0], [165, 70, 0], [240, 110, 0], [255, 150, 30]]);
 const COLS_PER_SEC = 100, KEEP = 2600, RIGHT = 46, BOTTOM = 16;
-const wf = { next: 0, bins: 0, binHz: 0, shown: [], queue: [], levels: null, credit: 0 };
+const wf = { next: 0, bins: 0, binHz: 0, shown: [], queue: [], levels: null, credit: 0, marks: [] };
 const view = $('wf').getContext('2d'), store = document.createElement('canvas'), pic = store.getContext('2d');
 
 const kHz = hz => `${+(hz / 1000).toFixed(1)} kHz`;
@@ -695,6 +695,35 @@ function drawWaterfall(now) {
     view.fillRect(x, ph, 1, 4);
     view.fillText(`-${s}s`, x - 10, h - 6);
   }
+  drawMarks(pw, ph);
+}
+
+/** The last QSOs: when each was logged, and where its condensed recording begins and ends. */
+function drawMarks(pw, ph) {
+  const right = wf.next - wf.queue.length; // the column that will be drawn next
+  view.font = '12px system-ui, sans-serif';
+  // The labels are at the top, where they hide no CW. `side`: 0 to the right of the line, .5 on it, 1 to the left.
+  const mark = (column, text, side, top, dash) => {
+    const x = pw - (right - column);
+    if (column == null || x < 0 || x >= pw) return;
+    view.strokeStyle = '#ffd166';
+    view.setLineDash(dash);
+    view.beginPath();
+    view.moveTo(x + .5, 0);
+    view.lineTo(x + .5, ph);
+    view.stroke();
+    const width = view.measureText(text).width + 10, left = Math.max(0, Math.min(pw - width, x + 1 - width * side));
+    view.fillStyle = 'rgba(3,16,22,.85)';
+    view.fillRect(left, top, width, 18);
+    view.fillStyle = '#ffd166';
+    view.fillText(text, left + 5, top + 9);
+  };
+  for (const m of wf.marks) {
+    mark(m.start, 'start', 0, 26, []);
+    mark(m.end, 'end', 1, 26, []);
+    mark(m.logged, `QSO logged: ${m.call}`, .5, 4, [5, 4]);
+  }
+  view.setLineDash([]);
 }
 
 for (const id of ['span', 'ch']) remember(id);
@@ -840,7 +869,7 @@ $('seek').oninput = () => { audio.currentTime = $('seek').value; };
 function reset() {
   audio.pause();
   audio.removeAttribute('src');
-  Object.assign(wf, { next: 0, shown: [], queue: [], levels: null });
+  Object.assign(wf, { next: 0, shown: [], queue: [], levels: null, marks: [] });
   clips = []; current = null; lastEvent = 0;
   $('player').hidden = true;
   $('clips').replaceChildren();
@@ -865,6 +894,7 @@ async function pollStatus() {
         await loadConfig();
         continue;
       }
+      wf.marks = s.marks;
       ['peak-left', 'peak-right'].forEach((id, i) => showPeak(id, s.levels_db[i]));
       $('device').textContent = s.device.startsWith('error') ? s.device : `Recording from ${s.device}`;
       $('device').className = s.device.startsWith('error') ? 'error' : 'dim';
