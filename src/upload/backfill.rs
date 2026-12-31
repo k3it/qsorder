@@ -17,7 +17,7 @@ use super::{
     Uploader,
     client::{Assessed, Checked, Fail, Me},
     names,
-    queue::{Content, New, Scanned, Site, State, modified_ms, read_file, read_head},
+    queue::{Content, New, Scanned, Site, State, modified_ms, read_file},
     thousands,
 };
 use crate::{
@@ -196,8 +196,8 @@ pub fn room(found: &[Found], me: &Me, full_free: Option<u64>) -> (u64, u64) {
     (covered, beyond_free.saturating_sub(me.account.as_ref().map_or(0, |a| a.paid)))
 }
 
-fn content_of(path: &Path, head: &[u8]) -> Content {
-    if names::audio_check(path, head).is_ok() { Content::Good } else { Content::Damaged }
+fn content_of(path: &Path, file: &[u8]) -> Content {
+    if names::audio_check(path, file).is_ok() { Content::Good } else { Content::Damaged }
 }
 
 fn now_ms() -> i64 {
@@ -302,7 +302,7 @@ impl Uploader {
                 }
                 _ => match read_file(path) {
                     Ok(c) => {
-                        let content = Some(content_of(path, &c.head));
+                        let content = Some(content_of(path, &c.data));
                         (Scanned { size, modified, md5: c.md5, site: None, checked_at: 0, content }, true)
                     }
                     Err(_) => {
@@ -314,11 +314,11 @@ impl Uploader {
             // Saved before contents were checked. The site's "invalid" may have been meant for a
             // damaged copy with the same name, so a good file is asked about again.
             if entry.content.is_none() && entry.site != Some(Site::Present) {
-                let Ok(head) = read_head(path) else {
+                let Ok(c) = read_file(path) else {
                     sum.skipped_other += 1;
                     continue;
                 };
-                entry.content = Some(content_of(path, &head));
+                entry.content = Some(content_of(path, &c.data));
                 entry.site = entry.site.filter(|s| *s != Site::Invalid);
                 changed = true;
             }

@@ -196,7 +196,8 @@ opt-in uploader to qsorder.hamradiomap.com.
   the sync of the folder: Dropbox would remove the folder from the PC.
 - Each answer is mapped by its `error` code only: success → `done`; refusals and 409 → final;
   hash/length mismatch → retried twice; 401, 403 `account-disabled` and 402 block the queue until
-  `/v1/me` shows the problem is gone; 429/503 wait for `Retry-After`.
+  `/v1/me` shows the problem is gone (402 with `left.qrz`: the call gets more once it is confirmed on
+  QRZ.com, and the page for buying leads there); 429/503 wait for `Retry-After`.
 - After a network error, a timeout or another 5xx, `/v1/me` tells whether the site can be reached.
   If not, the whole queue backs off (30 s, 1, 2, 5, 10, then every 15 min, ±20 %; failures in the
   same outage are one step), and `/v1/me` probes the link before the next file. If it can be reached,
@@ -229,9 +230,11 @@ opt-in uploader to qsorder.hamradiomap.com.
   name, so a bad copy would hide a good one) and kept in `scans` as `invalid` with
   `content: damaged`, so they are read once. A PUT refused with `bad-magic`,
   `ext-magic-mismatch`, `too-small` or `too-large` is kept there too; other rejections are not. An
-  entry without `content` (older versions) gets its first bytes checked once, without a new hash.
-  A file rejected as missing, or after repeated hash or length mismatches, is counted again and can
-  be queued again unchanged.
+  entry without `content` (older versions) is read once more, and keeps its hash.
+  A file rejected as missing, after repeated hash or length mismatches, or because the site takes no
+  more callsigns from this PC (`too-many-calls`) is counted again and can be queued again unchanged.
+- An MP3 is damaged unless its frames follow one another through 90 % of the file, a WAV unless it has
+  a format and audio (`names::audio_check`). The site checks the same.
   A file that cannot be read is not kept and is tried again at the next scan.
 - After a scan, `POST /v1/backfill/assess` sends the missing count, per call, and the QSO date
   range; its `contact_needed`, `threshold` and `contact` (address, subject, body) decide the

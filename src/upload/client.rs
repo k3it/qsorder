@@ -35,6 +35,8 @@ pub struct Left {
     /// Left in the backfill code covering this QSO (else the call's soonest-expiring one); 0
     /// without one.
     pub backfill: u64,
+    /// The call gets more free uploads once it is confirmed on QRZ.com. The page for buying leads there.
+    pub qrz: bool,
 }
 
 /// A backfill code that applies to this computer: uploads of older QSOs that count against it

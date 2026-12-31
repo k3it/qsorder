@@ -367,8 +367,11 @@ fn another_config_file_is_looked_at_before_the_restart() {
 fn older_clip(s: &Setup, folder: &str, call: &str) {
     let dir = s.dir.join(folder).join("TEST_2025");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(format!("{call}_de_K3IT_TEST_CW_20251215_101010Z_14MHz.mp3")), format!("ID3{call:9999}"))
-        .unwrap();
+    std::fs::write(
+        dir.join(format!("{call}_de_K3IT_TEST_CW_20251215_101010Z_14MHz.mp3")),
+        [&b"\xff\xfb\x90\x64"[..], call.as_bytes()].concat(),
+    )
+    .unwrap();
 }
 
 #[test]

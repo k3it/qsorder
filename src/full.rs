@@ -152,6 +152,17 @@ impl Kind {
     }
 }
 
+/// Whether an MP3 file is frames from start to end: they go through 90 % of it, and tags may come
+/// before and after them.
+pub fn is_whole(file: &[u8]) -> bool {
+    let start = encode::tag_len(file);
+    let mut end = start;
+    while let Some((_, len)) = file.get(end..).and_then(Kind::of) {
+        end += len;
+    }
+    end > start && end * 10 >= file.len() * 9
+}
+
 impl Frames {
     /// Up to the first thing that is not one, such as the unfinished end of a file that is being written.
     fn read(path: &Path) -> Result<Frames> {
