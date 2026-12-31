@@ -69,8 +69,7 @@ impl Station {
     /// A QSO clip with contents of its own.
     fn clip(&self, call: &str) -> PathBuf {
         let p = self.dir.join("TEST_2026").join(format!("{call}_de_K3IT_TEST_CW_20261215_101010Z_14MHz.mp3"));
-        let body: Vec<u8> = b"ID3".iter().copied().chain(call.bytes().cycle().take(3000)).collect();
-        std::fs::write(&p, body).unwrap();
+        std::fs::write(&p, clip_body(call)).unwrap();
         p
     }
 }
@@ -79,6 +78,16 @@ impl Drop for Station {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.dir).ok();
     }
+}
+
+/// A frame that is cut off, as at the end of an MP3 file.
+fn mp3(text: &str) -> Vec<u8> {
+    [&b"\xff\xfb\x90\x64"[..], text.as_bytes()].concat()
+}
+
+/// Whole frames, 3 kB.
+fn clip_body(call: &str) -> Vec<u8> {
+    mp3(call).into_iter().chain(call.bytes().cycle()).take(417).collect::<Vec<u8>>().repeat(7)
 }
 
 /// Waits up to 10 s for `f`.
@@ -404,10 +413,10 @@ fn backfill_queues_only_what_the_site_lacks() {
     let audio = s.dir.join("TEST_2026").join("AUDIO_2026");
     std::fs::create_dir_all(&audio).unwrap();
     for name in ["HOTKEY_de_AUDIO_AUDIO_RF_20261215_101010Z_0MHz.mp3", "CONTEST_AUDIO_20261215_1000Z.mp3"] {
-        std::fs::write(audio.join(name), b"ID3 never sent").unwrap();
+        std::fs::write(audio.join(name), b"\xff\xfb\x90\x64 never sent").unwrap();
     }
     let bad = s.dir.join("TEST_2026").join("OK1ABC_de_K3IT_MY+CONTEST_CW_20261215_101010Z_14MHz.mp3");
-    std::fs::write(&bad, b"ID3 a plus in the name").unwrap();
+    std::fs::write(&bad, b"\xff\xfb\x90\x64 a plus in the name").unwrap();
     std::fs::write(s.dir.join("TEST_2026").join("notes.txt"), b"not audio").unwrap();
 
     let sum = u.backfill(&s.dir.join("TEST_2026")).unwrap();
@@ -434,7 +443,7 @@ fn backfill_queues_only_what_the_site_lacks() {
 #[test]
 fn a_backfill_asked_for_at_start_waits_for_the_first_search() {
     let s = Station::new("backfill-start");
-    s.write("CQWW_2025", &clip_name("FOUND"), b"ID3 in the output folder");
+    s.write("CQWW_2025", &clip_name("FOUND"), b"\xff\xfb\x90\x64 in the output folder");
     let old = s.clip("OLD");
     s.server.script("check", [Answer::error(429, "rate-limited").header("Retry-After", "1")]);
     let u = s.uploader();
@@ -496,7 +505,7 @@ fn older_recordings_wait_while_qsos_are_logged() {
 fn a_scan_pauses_while_qsos_are_logged() {
     let s = Station::new("scan-pause");
     let quiet = Duration::from_millis(700);
-    s.write("CQWW_2025", &clip_name("OLD"), b"ID3 an older one");
+    s.write("CQWW_2025", &clip_name("OLD"), b"\xff\xfb\x90\x64 an older one");
     // The site lets it wait a second, and QSOs are logged meanwhile.
     s.server.script("check", [Answer::error(429, "rate-limited").header("retry-after", "1")]);
     let u = s.uploader_timed(Some(4), |t| t.contest = quiet * 2);
@@ -572,7 +581,7 @@ fn older_recordings_are_found_and_queued_only_on_request() {
     std::fs::create_dir_all(&extra).unwrap();
     let clip = |dir: &PathBuf, call: &str| {
         let p = dir.join(format!("{call}_de_K3IT_CQWW_CW_20251129_101010Z_14MHz.mp3"));
-        std::fs::write(&p, format!("ID3 {call}")).unwrap();
+        std::fs::write(&p, mp3(call)).unwrap();
         p
     };
     let on_site = clip(&out, "ONSITE");
@@ -646,7 +655,7 @@ fn a_job_queued_before_md5_goes_out_with_the_md5_of_the_file() {
 }
 
 const MP3: &[u8] = b"\xff\xfb\x90\x64 a bare frame sync";
-const WAV: &[u8] = b"RIFF\x24\x00\x00\x00WAVEfmt more";
+const WAV: &[u8] = b"RIFF\x24\0\0\0WAVEfmt \x04\0\0\0monodata\0\0\0\0";
 
 /// Logs a QSO, as N1MM does. (There is no audio, so it leaves no clip.)
 fn log_qso(s: &Station) {
@@ -773,9 +782,9 @@ fn corrections_queue_nothing_that_was_not_queued() {
     };
     set(false);
     let u = s.uploader();
-    let clip = s.write("CQWW_2025", &clip_name("W1AW"), b"ID3 recorded with uploads off");
+    let clip = s.write("CQWW_2025", &clip_name("W1AW"), b"\xff\xfb\x90\x64 recorded with uploads off");
     u.on_clip(ClipNews::Saved { path: &clip, silent: false });
-    let silent = s.write("CQWW_2025", &clip_name("SILENT"), b"ID3 silent");
+    let silent = s.write("CQWW_2025", &clip_name("SILENT"), b"\xff\xfb\x90\x64 silent");
     u.on_clip(ClipNews::Saved { path: &silent, silent: true });
     set(true);
     let o = scan(&u, false);
@@ -861,7 +870,7 @@ fn damaged_files_are_not_counted_asked_about_or_queued() {
     for (name, body) in DAMAGED {
         s.write("CQWW_2025", name, body);
     }
-    s.write("CQWW_2025", &clip_name("TAGGED"), b"ID3 a tag first");
+    s.write("CQWW_2025", &clip_name("TAGGED"), b"ID3\x03\0\0\0\0\0\x05a tag\xff\xfb\x90\x64 and a frame");
     s.write("CQWW_2025", &clip_name("SYNC"), MP3);
     s.write("CQWW_2025", &clip_name("RIFF").replace(".mp3", ".wav"), WAV);
     let u = s.uploader();
@@ -890,7 +899,7 @@ fn an_empty_copy_does_not_hide_a_good_one() {
     let name = clip_name("UT0UM");
     // One copy sorts before the good one, the other after it.
     s.write("A_2025", &name, b"");
-    let good = s.write("B_2025", &name, b"ID3 good");
+    let good = s.write("B_2025", &name, b"\xff\xfb\x90\x64 good");
     s.write("C_2025", &name, b"");
     let u = s.uploader();
     let o = scan(&u, false);
@@ -912,11 +921,11 @@ fn unchanged_damaged_files_are_read_once_and_repaired_ones_picked_up() {
     assert_eq!(scan(&u, false).damaged, 2);
     // Good contents at the same size and time: seen only if the file were read again.
     let at = mtime(&bad);
-    rewrite(&bad, b"ID3 audio", at);
+    rewrite(&bad, b"\xff\xfb\x90\x64audio", at);
     let o = scan(&u, true);
     assert_eq!((o.missing, o.damaged), (0, 2), "not read again: {o:?}");
-    rewrite(&bad, b"ID3 audio", at + Duration::from_secs(5));
-    rewrite(&empty, b"ID3 repaired", at);
+    rewrite(&bad, b"\xff\xfb\x90\x64audio", at + Duration::from_secs(5));
+    rewrite(&empty, b"\xff\xfb\x90\x64 repaired", at);
     let o = scan(&u, false);
     assert_eq!((o.missing, o.damaged), (2, 0), "{o:?}");
     assert_eq!(u.queue_older().unwrap(), 2);
@@ -928,10 +937,10 @@ fn unchanged_damaged_files_are_read_once_and_repaired_ones_picked_up() {
 fn answers_saved_by_older_versions_are_checked_once() {
     let s = Station::new("old-cache");
     let now = chrono::Utc::now().timestamp_millis();
-    let good = s.write("CQWW_2025", &clip_name("GOOD"), b"ID3 good");
+    let good = s.write("CQWW_2025", &clip_name("GOOD"), b"\xff\xfb\x90\x64 good");
     let bad = s.write("CQWW_2025", &clip_name("TEXT"), b"not audio");
     // The site's answer about an empty copy was applied to this one too.
-    let hidden = s.write("CQWW_2025", &clip_name("HIDDEN"), b"ID3 hidden");
+    let hidden = s.write("CQWW_2025", &clip_name("HIDDEN"), b"\xff\xfb\x90\x64 hidden");
     let md5 = "0123456789abcdef0123456789abcdef"; // not the real one: shows whether a file is hashed again
     let old = |p: &Path, site| {
         let meta = std::fs::metadata(p).unwrap();
@@ -978,7 +987,7 @@ fn files_refused_for_their_content_are_not_counted_again() {
     let u = s.uploader_with(Some(1));
     until("the scan at start", || status(&u).older.done);
     for (i, code) in ["bad-magic", "ext-magic-mismatch", "too-small", "too-large"].into_iter().enumerate() {
-        let clip = s.write("CQWW_2025", &clip_name(&format!("BAD{i}")), format!("ID3 {i}").as_bytes());
+        let clip = s.write("CQWW_2025", &clip_name(&format!("BAD{i}")), &mp3(&i.to_string()));
         s.server.script("put", [Answer::error(if code == "too-large" { 413 } else { 400 }, code)]);
         u.enqueue(&clip, true);
         until("the refusal", || u.state_of(&clip) == Some(State::Rejected));
@@ -988,7 +997,7 @@ fn files_refused_for_their_content_are_not_counted_again() {
     assert!(s.asked().is_empty());
 
     // Other refusals say nothing about the contents.
-    let clip = s.write("CQWW_2025", &clip_name("OTHER"), b"ID3 other");
+    let clip = s.write("CQWW_2025", &clip_name("OTHER"), b"\xff\xfb\x90\x64 other");
     s.server.script("put", [Answer::error(400, "not-a-qso")]);
     u.enqueue(&clip, true);
     until("the refusal", || u.state_of(&clip) == Some(State::Rejected));
@@ -999,7 +1008,7 @@ fn files_refused_for_their_content_are_not_counted_again() {
 #[test]
 fn a_file_missing_for_a_while_is_counted_again() {
     let s = Station::new("gone");
-    let clip = s.write("CQWW_2025", &clip_name("UT0UM"), b"ID3 on a network drive");
+    let clip = s.write("CQWW_2025", &clip_name("UT0UM"), b"\xff\xfb\x90\x64 on a network drive");
     let u = s.uploader();
     assert_eq!(scan(&u, false).missing, 1);
     let away = s.dir.join("away");
@@ -1033,7 +1042,7 @@ fn silent_clips_are_not_uploaded() {
     let u = s.uploader();
     until("the scan at start", || status(&u).older.done);
     let saved = |call: &str, silent| {
-        let path = s.write("CQWW_2025", &clip_name(call), format!("ID3 {call}").as_bytes());
+        let path = s.write("CQWW_2025", &clip_name(call), &mp3(call));
         u.on_clip(ClipNews::Saved { path: &path, silent });
         path
     };
@@ -1062,7 +1071,7 @@ fn a_damaged_file_queued_by_an_older_version_is_not_sent() {
     let s = Station::new("old-queue");
     let clip = s.write("CQWW_2025", &clip_name("EMPTY"), b"");
     // Good when it was queued, damaged since.
-    let since = s.write("CQWW_2025", &clip_name("SINCE"), b"ID3 good");
+    let since = s.write("CQWW_2025", &clip_name("SINCE"), b"\xff\xfb\x90\x64 good");
     {
         let q = s.queue();
         assert!(q.enqueue(&clip, false).unwrap() && q.enqueue(&since, true).unwrap());
@@ -1075,7 +1084,7 @@ fn a_damaged_file_queued_by_an_older_version_is_not_sent() {
     assert_eq!((status(&u).queued, status(&u).rejected), (0, 2));
     assert!(s.server.seen("put").is_empty());
     // Put back as it was: a new job.
-    std::fs::write(&since, b"ID3 good").unwrap();
+    std::fs::write(&since, b"\xff\xfb\x90\x64 good").unwrap();
     u.enqueue(&since, true);
     until("the upload", || done(&u, &since));
     u.stop();
@@ -1084,7 +1093,7 @@ fn a_damaged_file_queued_by_an_older_version_is_not_sent() {
 #[test]
 fn a_refusal_during_a_scan_is_kept() {
     let s = Station::new("refused-during-scan");
-    let clip = s.write("CQWW_2025", &clip_name("UT0UM"), b"ID3 refused");
+    let clip = s.write("CQWW_2025", &clip_name("UT0UM"), b"\xff\xfb\x90\x64 refused");
     // The scan at start has read the file and waits for the site's answer.
     s.server.script("check", [Answer::error(429, "rate-limited").header("Retry-After", "1")]);
     s.server.script("put", [Answer::error(400, "bad-magic")]);
@@ -1103,12 +1112,17 @@ fn a_refusal_during_a_scan_is_kept() {
 #[test]
 fn a_file_garbled_on_the_way_can_be_queued_again() {
     let s = Station::new("garbled");
-    let clip = s.write("CQWW_2025", &clip_name("UT0UM"), b"ID3 garbled");
+    let clip = s.write("CQWW_2025", &clip_name("UT0UM"), b"\xff\xfb\x90\x64 garbled");
     s.server.script("put", (0..3).map(|_| Answer::error(400, "hash-mismatch")));
     let u = s.uploader();
     assert_eq!(scan(&u, false).missing, 1);
     assert_eq!(u.queue_older().unwrap(), 1);
     until("the third mismatch", || u.state_of(&clip) == Some(State::Rejected));
+    assert_eq!(scan(&u, false).missing, 1);
+    // The same when this PC had too many callsigns: the site may take more later.
+    s.server.script("put", [Answer::error(400, "too-many-calls")]);
+    assert_eq!(u.queue_older().unwrap(), 1);
+    until("the refusal", || u.state_of(&clip) == Some(State::Rejected));
     assert_eq!(scan(&u, false).missing, 1);
     assert_eq!(u.queue_older().unwrap(), 1);
     until("the upload", || done(&u, &clip));
@@ -1119,8 +1133,10 @@ fn a_file_garbled_on_the_way_can_be_queued_again() {
 fn a_decimal_comma_in_the_band_goes_out_as_it_is() {
     let s = Station::new("comma");
     // An older recording, and one the site has already.
-    let old = s.write("CQWWSSB_2016", "UY5AR_de_LY4OO_CQWWSSB_LSB_20161030_044115Z_3,5MHz.mp3", b"ID3 old");
-    let have = s.write("CQWWSSB_2016", "UT0UM_de_LY4OO_CQWWSSB_LSB_20161030_044215Z_1,8MHz.mp3", b"ID3 have");
+    let old =
+        s.write("CQWWSSB_2016", "UY5AR_de_LY4OO_CQWWSSB_LSB_20161030_044115Z_3,5MHz.mp3", b"\xff\xfb\x90\x64 old");
+    let have =
+        s.write("CQWWSSB_2016", "UT0UM_de_LY4OO_CQWWSSB_LSB_20161030_044215Z_1,8MHz.mp3", b"\xff\xfb\x90\x64 have");
     let md5 = qsorder::upload::queue::md5_file(&have).unwrap().0;
     s.server.state().files.insert("ut0um_de_ly4oo_cqwwssb_lsb_20161030_044215z_1,8mhz.mp3".into(), md5);
     let u = s.uploader();
@@ -1128,7 +1144,7 @@ fn a_decimal_comma_in_the_band_goes_out_as_it_is() {
     assert_eq!((o.missing, o.calls["LY4OO"]), (1, 1), "{o:?}");
     assert_eq!(u.queue_older().unwrap(), 1);
     until("the older one", || done(&u, &old));
-    let live = s.write("CQWW_2025", "UT0UM_de_LY4OO_CQWW_CW_20251129_101010Z_1,8MHz.mp3", b"ID3 live");
+    let live = s.write("CQWW_2025", "UT0UM_de_LY4OO_CQWW_CW_20251129_101010Z_1,8MHz.mp3", b"\xff\xfb\x90\x64 live");
     u.enqueue(&live, true);
     until("the live one", || done(&u, &live));
     let sent: Vec<String> = s.server.seen("put").into_iter().map(|p| p.path.replace("%2C", ",")).collect();
@@ -1149,9 +1165,10 @@ fn spaces_and_apostrophes_in_the_contest_go_out_as_they_are() {
     let old = s.write(
         "Kubok ''Ataman''_2017",
         "D1WA_de_R9CD_Kubok ''Ataman''_CW_20170317_193559Z_3.516848MHz.mp3",
-        b"ID3 old",
+        b"\xff\xfb\x90\x64 old",
     );
-    let have = s.write("AFRICA DX_2016", "7R7W_de_PD8DX_AFRICA DX_USB_20160917_184344Z_14MHz.mp3", b"ID3 have");
+    let have =
+        s.write("AFRICA DX_2016", "7R7W_de_PD8DX_AFRICA DX_USB_20160917_184344Z_14MHz.mp3", b"\xff\xfb\x90\x64 have");
     let md5 = qsorder::upload::queue::md5_file(&have).unwrap().0;
     s.server.state().files.insert("7r7w_de_pd8dx_africa dx_usb_20160917_184344z_14mhz.mp3".into(), md5);
     let u = s.uploader();
@@ -1159,8 +1176,11 @@ fn spaces_and_apostrophes_in_the_contest_go_out_as_they_are() {
     assert_eq!((o.missing, o.calls["R9CD"]), (1, 1), "{o:?}");
     assert_eq!(u.queue_older().unwrap(), 1);
     until("the older one", || done(&u, &old));
-    let live =
-        s.write("CQ WPX Contest_2026", "OM9AA_de_R9CD_CQ WPX Contest_CW_20260530_112333Z_14MHz.mp3", b"ID3 live");
+    let live = s.write(
+        "CQ WPX Contest_2026",
+        "OM9AA_de_R9CD_CQ WPX Contest_CW_20260530_112333Z_14MHz.mp3",
+        b"\xff\xfb\x90\x64 live",
+    );
     u.enqueue(&live, true);
     until("the live one", || done(&u, &live));
     let sent: Vec<String> = s.server.seen("put").into_iter().map(|p| p.path).collect();
@@ -1178,7 +1198,7 @@ fn spaces_and_apostrophes_in_the_contest_go_out_as_they_are() {
 fn recut(u: &Uploader, path: &Path, how: &str) {
     // As qsorder does it: there is a whole file at any time.
     let part = path.with_extension("part");
-    std::fs::write(&part, format!("ID3 {how} {}", path.display())).unwrap();
+    std::fs::write(&part, mp3(&format!("{how} {}", path.display()))).unwrap();
     qsorder::files::rename(&part, path).unwrap();
     u.on_clip(ClipNews::Changed { path });
 }
@@ -1244,8 +1264,7 @@ fn a_recording_changed_before_or_while_it_is_sent() {
         }
     }
     // Back to what it was when it was sent.
-    let body: Vec<u8> = b"ID3".iter().copied().chain(b"W1AW".iter().copied().cycle().take(3000)).collect();
-    std::fs::write(&back, body).unwrap();
+    std::fs::write(&back, clip_body("W1AW")).unwrap();
     u.on_clip(ClipNews::Changed { path: &back });
     assert_eq!(md5(&back), first);
     s.server.state().hold = false;
@@ -1400,14 +1419,14 @@ fn recordings_changed_from_the_command_line() {
     let tell = |files: &[PathBuf]| tell_changed(&config, Some(&s.server.url), files).unwrap();
     assert!(!tell(&clips), "nothing was ever uploaded");
     for c in &clips {
-        std::fs::write(c, b"ID3 condensed").unwrap();
+        std::fs::write(c, b"\xff\xfb\x90\x64 condensed").unwrap();
     }
     let u = s.uploader();
     for c in &clips {
         u.enqueue(c, true);
     }
     until("the uploads", || clips.iter().all(|c| done(&u, c)));
-    std::fs::write(&clips[0], b"ID3 full").unwrap();
+    std::fs::write(&clips[0], b"\xff\xfb\x90\x64 full").unwrap();
     // The folder can be written in another way.
     #[cfg(unix)]
     let named = {
@@ -1422,7 +1441,7 @@ fn recordings_changed_from_the_command_line() {
     drop(u);
 
     // While qsorder does not run, one after the other.
-    for (c, how) in clips.iter().zip(["ID3 condensed again", "ID3 full too"]) {
+    for (c, how) in clips.iter().zip([mp3("condensed again"), mp3("full too")]) {
         std::fs::write(c, how).unwrap();
         assert!(tell(std::slice::from_ref(c)));
     }
@@ -1476,7 +1495,7 @@ fn a_clip_that_gets_shorter_while_it_is_sent_goes_again_at_once() {
     u.enqueue(&clip, true);
     until("the start", || u.state_of(&clip) == Some(State::Uploading));
     thread::sleep(Duration::from_millis(300));
-    std::fs::write(&clip, "ID3 a shorter one").unwrap();
+    std::fs::write(&clip, mp3("a shorter one")).unwrap();
     u.on_clip(ClipNews::Changed { path: &clip });
     until("the new one", || done(&u, &clip) && on_site(&s, &clip) == Some(md5(&clip)));
     // Not after the 30 s that the site has to answer.

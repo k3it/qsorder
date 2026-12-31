@@ -521,7 +521,7 @@ impl Uploader {
             }
             let send = self.queue.state_of(&path).is_some() && self.takes_name(&path);
             if send
-                && self.takes_audio(&path, &file.head)
+                && self.takes_audio(&path, &file.data)
                 && self.queue.changed(&path, file.md5, file.size, Utc::now())?
             {
                 self.poke();
@@ -569,7 +569,7 @@ impl Uploader {
         }
         // Only what was in the queue goes there under the new name.
         if self.queue.state_of(&from).is_some() {
-            let again = self.takes_name(&path) && self.takes_audio(&path, &file.head);
+            let again = self.takes_name(&path) && self.takes_audio(&path, &file.data);
             let new = New { path, basename, md5: file.md5, size: file.size, live: true };
             self.queue.renamed(&from, new, again, Utc::now())?;
             self.poke();
@@ -585,7 +585,7 @@ impl Uploader {
         let add = || -> anyhow::Result<()> {
             let path = std::path::absolute(path)?;
             let c = queue::read_file(&path).with_context(|| format!("reading {}", path.display()))?;
-            if !self.takes_audio(&path, &c.head) {
+            if !self.takes_audio(&path, &c.data) {
                 return Ok(());
             }
             let basename = names::site_name(&path).context("the file has no usable name")?;
@@ -612,9 +612,9 @@ impl Uploader {
         skip.is_none()
     }
 
-    /// Whether the site takes a file that begins with `head`. The log tells if it does not.
-    fn takes_audio(&self, path: &Path, head: &[u8]) -> bool {
-        let skip = names::audio_check(path, head).err();
+    /// Whether the site takes a file with these contents. The log tells if it does not.
+    fn takes_audio(&self, path: &Path, file: &[u8]) -> bool {
+        let skip = names::audio_check(path, file).err();
         if let Some(skip) = &skip {
             self.not_taken(Level::Warn, path, skip);
         }
@@ -1003,7 +1003,7 @@ impl Uploader {
             return;
         }
         // Queued by an older version, or damaged since.
-        if let Err(skip) = names::audio_check(&job.path, &file.head) {
+        if let Err(skip) = names::audio_check(&job.path, &file.data) {
             self.pass_over(&job.path, &file, Content::Damaged);
             // With the hash of the file as it is, so it can be queued again once repaired.
             (job.md5, job.size) = (file.md5, file.size);

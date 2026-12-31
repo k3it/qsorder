@@ -1,5 +1,6 @@
 //! Which recordings may be uploaded: QSO clips only, under names the site accepts.
 
+use crate::full;
 use std::{fmt, path::Path};
 
 /// Why a file is not uploaded.
@@ -14,7 +15,7 @@ pub enum Skip {
     /// The site accepts only letters, digits, `.`, `_` and `-`, a decimal comma in the band, and
     /// spaces and apostrophes in the contest (N1MM contest names may have more).
     BadChars,
-    /// The contents are not what the name says: empty, zeroed, or something else renamed.
+    /// The contents are not what the name says: empty, zeroed, cut to pieces, or something else renamed.
     BadAudio,
 }
 
@@ -91,19 +92,34 @@ pub fn upload_check(path: &Path) -> Result<(), Skip> {
     Ok(())
 }
 
-/// How much of a file's start `audio_check` needs.
-pub const HEAD_BYTES: usize = 12;
-
-/// Passes files that start like the MP3 or WAV their name says, as the site requires. `head` is
-/// the file's first `HEAD_BYTES` (all of a shorter file).
-pub fn audio_check(path: &Path, head: &[u8]) -> Result<(), Skip> {
+/// Passes files that are what their name says, an MP3 or a WAV, with the audio in them from start to
+/// end, as the site requires.
+pub fn audio_check(path: &Path, file: &[u8]) -> Result<(), Skip> {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let ok = match ext.as_str() {
-        "mp3" => head.starts_with(b"ID3") || matches!(head, [0xFF, b, ..] if b & 0xE0 == 0xE0),
-        "wav" => head.len() >= HEAD_BYTES && head.starts_with(b"RIFF") && &head[8..12] == b"WAVE",
+        "mp3" => full::is_whole(file),
+        "wav" => wav_is_whole(file),
         _ => false,
     };
     if ok { Ok(()) } else { Err(Skip::BadAudio) }
+}
+
+/// The format of the audio, and then the audio.
+fn wav_is_whole(file: &[u8]) -> bool {
+    let Some(mut rest) = file.strip_prefix(b"RIFF").and_then(|f| f.get(4..)?.strip_prefix(b"WAVE")) else {
+        return false;
+    };
+    let mut format = false;
+    while let Some((h, more)) = rest.split_first_chunk::<8>() {
+        match &h[..4] {
+            b"data" => return format,
+            b"fmt " => format = true,
+            _ => {}
+        }
+        let len = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as usize;
+        rest = more.get(len.saturating_add(len % 2)..).unwrap_or_default();
+    }
+    false
 }
 
 /// The station's call and the QSO time (Unix seconds, UTC) of a clip, from its site name. The
@@ -177,27 +193,35 @@ mod tests {
 
     #[test]
     fn contents_match_the_extension() {
-        let wav = b"RIFF\x24\x00\x00\x00WAVE";
+        // Frames of 104 bytes: 32 kbit/s at 44.1 kHz, and at 22.05 kHz.
+        let frame = |head: &[u8]| [head, &[7; 100]].concat();
+        let (mpeg1, mpeg2) = (frame(b"\xff\xfb\x10\x00"), frame(b"\xff\xf3\x40\xc0"));
+        let tag = b"ID3\x03\0\0\0\0\0\x04tags";
+        let wav = b"RIFF\x24\0\0\0WAVEfmt \x03\0\0\0abc\0data\0\0\0\0";
         let cases: &[(&str, &[u8], bool)] = &[
-            ("a.mp3", b"ID3\x04", true),
-            ("a.MP3", b"\xff\xfb\x90", true),
-            ("a.mp3", b"\xff\xe0", true),
-            ("a.mp3", b"\xff\xdf\x90", false),
+            ("a.mp3", &mpeg1.repeat(9), true),
+            ("a.MP3", &[&tag[..], &mpeg2.repeat(9)].concat(), true),
+            ("a.mp3", &[&mpeg1.repeat(20)[..], b"TAG", &[0; 125]].concat(), true),
+            ("a.mp3", &mpeg1.repeat(9)[..900], true), // the last frame is cut off
+            ("a.mp3", &[&mpeg1.repeat(9)[..], &[0; 200]].concat(), false),
+            ("a.mp3", tag, false),
+            ("a.mp3", b"ID3\x03\0\0\x7f\x7f\x7f\x7fa tag longer than the file", false),
+            ("a.mp3", b"\xff\xe0", false),
             ("a.mp3", b"\xff", false),
-            ("a.mp3", b"ID", false),
             ("a.mp3", b"", false),
-            ("a.mp3", &[0; 12], false),
+            ("a.mp3", &[0; 3000], false),
             ("a.mp3", b"some text...", false),
             ("a.mp3", wav, false),
             ("a.wav", wav, true),
             ("a.WAV", wav, true),
-            ("a.wav", &wav[..11], false),
-            ("a.wav", b"RIFF\x24\x00\x00\x00AVI ", false),
-            ("a.wav", b"ID3\x04", false),
+            ("a.wav", &wav[..24], false), // no audio
+            ("a.wav", b"RIFF\x24\0\0\0WAVEdata\0\0\0\0", false),
+            ("a.wav", b"RIFF\x24\0\0\0AVI fmt \0\0\0\0data\0\0\0\0", false),
+            ("a.wav", &mpeg1.repeat(9), false),
             ("a.wav", b"", false),
         ];
-        for (name, head, good) in cases {
-            assert_eq!(audio_check(Path::new(name), head).is_ok(), *good, "{name} {head:?}");
+        for (name, file, good) in cases {
+            assert_eq!(audio_check(Path::new(name), file).is_ok(), *good, "{name} {file:?}");
         }
     }
 

@@ -229,9 +229,11 @@ opt-in uploader to qsorder.hamradiomap.com.
   name, so a bad copy would hide a good one) and kept in `scans` as `invalid` with
   `content: damaged`, so they are read once. A PUT refused with `bad-magic`,
   `ext-magic-mismatch`, `too-small` or `too-large` is kept there too; other rejections are not. An
-  entry without `content` (older versions) gets its first bytes checked once, without a new hash.
-  A file rejected as missing, or after repeated hash or length mismatches, is counted again and can
-  be queued again unchanged.
+  entry without `content` (older versions) is read once more, and keeps its hash.
+  A file rejected as missing, after repeated hash or length mismatches, or because the site takes no
+  more callsigns from this PC (`too-many-calls`) is counted again and can be queued again unchanged.
+- An MP3 is damaged unless its frames follow one another through 90 % of the file, a WAV unless it has
+  a format and audio (`names::audio_check`). The site checks the same.
   A file that cannot be read is not kept and is tried again at the next scan.
 - After a scan, `POST /v1/backfill/assess` sends the missing count, per call, and the QSO date
   range; its `contact_needed`, `threshold` and `contact` (address, subject, body) decide the

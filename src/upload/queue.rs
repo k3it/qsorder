@@ -5,7 +5,6 @@
 //!
 //! Only unfinished jobs and the counts are held in memory; finished jobs stay on disk.
 
-use super::names::HEAD_BYTES;
 use crate::engine::lock;
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -111,10 +110,10 @@ impl Job {
     }
 
     /// Whether the same file may be queued again: it was rejected for something that may have passed
-    /// (a network drive that was offline, a transfer garbled on the way), or it had another name for
-    /// a while.
+    /// (a network drive that was offline, a transfer garbled on the way, a limit of the site), or it
+    /// had another name for a while.
     fn may_try_again(&self) -> bool {
-        let passing = [FILE_MISSING, "hash-mismatch", "length-mismatch"];
+        let passing = [FILE_MISSING, "hash-mismatch", "length-mismatch", "too-many-calls"];
         match self.state {
             State::Rejected => self.last_error.as_deref().is_some_and(|e| passing.contains(&e)),
             State::Replaced => true,
@@ -141,7 +140,7 @@ pub struct Scanned {
     pub content: Option<Content>,
 }
 
-/// What a file holds, by its first bytes or by the site's refusal.
+/// What a file holds, by its contents or by the site's refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Content {
@@ -266,8 +265,7 @@ pub struct Contents {
     pub size: u64,
     /// Modification time before reading, Unix ms.
     pub modified: i64,
-    /// The first `names::HEAD_BYTES`, or all of a shorter file.
-    pub head: Vec<u8>,
+    pub data: Vec<u8>,
 }
 
 /// A file's modification time, Unix ms (0 if there is none).
@@ -279,25 +277,10 @@ pub fn modified_ms(meta: &Metadata) -> i64 {
 pub fn read_file(path: &Path) -> std::io::Result<Contents> {
     let mut f = std::fs::File::open(path)?;
     let modified = modified_ms(&f.metadata()?);
-    let (mut hash, mut buf, mut size, mut head) = (Md5::new(), vec![0u8; 64 * 1024], 0u64, vec![]);
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        head.extend(buf[..n].iter().take(HEAD_BYTES - head.len()));
-        hash.update(&buf[..n]);
-        size += n as u64;
-    }
-    let md5 = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    Ok(Contents { md5, size, modified, head })
-}
-
-/// Only the first `names::HEAD_BYTES` of a file.
-pub fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut head = vec![];
-    std::fs::File::open(path)?.take(HEAD_BYTES as u64).read_to_end(&mut head)?;
-    Ok(head)
+    let mut data = vec![];
+    f.read_to_end(&mut data)?;
+    let md5 = Md5::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
+    Ok(Contents { md5, size: data.len() as u64, modified, data })
 }
 
 /// MD5 (lower-case hex) and length of a file.
